@@ -1,7 +1,7 @@
 // 页签 6：待审队列（红绿 Diff）、全库体检（wiki_lint + rp_lint + 小白X 冲突单）、版本时光机（<50ms 回滚）与 Obsidian .zip / 脱敏配置互通
 
 import { buildLegacyConflictChecklist, detectLegacyXiaoBaiXData } from '../migrate/cold-start.js';
-import { exportObsidianZip, importObsidianZip } from '../storage/obsidian-zip.js';
+import { exportObsidianZipWithMeta, importObsidianZip } from '../storage/obsidian-zip.js';
 import { runCombinedLint } from '../write-path/rp-lint.js';
 import { showToast } from './workspace-dialog.js';
 
@@ -33,19 +33,87 @@ function renderLineDiff(before, after) {
     return rows.join('') || '<div class="wc-diff-line wc-muted">（仅空白或顺序微调）</div>';
 }
 
+function formatBytes(n) {
+    const b = Math.max(0, Number(n) || 0);
+    if (b < 1024) return `${b} B`;
+    if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+    return `${(b / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+// 持久保活最近一次导出的 Blob URL（绝不在 1s 后提前 revoke，避免手机 WebView / 系统保存框异步读到 0B 空文件）
+let activeDownloadUrl = '';
+let activeRevokeTimer = null;
+
+function replaceActiveBlobUrl(blob) {
+    if (activeRevokeTimer) {
+        clearTimeout(activeRevokeTimer);
+        activeRevokeTimer = null;
+    }
+    if (activeDownloadUrl) {
+        try { URL.revokeObjectURL(activeDownloadUrl); } catch { /* ignore */ }
+        activeDownloadUrl = '';
+    }
+    activeDownloadUrl = URL.createObjectURL(blob);
+    // 10 分钟后兜底回收，期间随时可由系统下载器读取或手动点击重新下载
+    activeRevokeTimer = setTimeout(() => {
+        activeRevokeTimer = null;
+        if (activeDownloadUrl) {
+            try { URL.revokeObjectURL(activeDownloadUrl); } catch { /* ignore */ }
+            activeDownloadUrl = '';
+        }
+    }, 10 * 60 * 1000);
+    return activeDownloadUrl;
+}
+
 function triggerDownload(blob, filename) {
-    const url = URL.createObjectURL(blob);
+    const url = replaceActiveBlobUrl(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = filename;
+    a.rel = 'noopener';
+    a.style.display = 'none';
     document.body.appendChild(a);
     a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setTimeout(() => a.remove(), 200);
+    return url;
+}
+
+function blobToDataUrl(blob) {
+    return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(reader.error || new Error('读取文件数据失败'));
+        reader.readAsDataURL(blob);
+    });
+}
+
+async function triggerDataUrlDownload(blob, filename) {
+    const dataUrl = await blobToDataUrl(blob);
+    const a = document.createElement('a');
+    a.href = dataUrl;
+    a.download = filename;
+    a.rel = 'noopener';
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => a.remove(), 200);
+}
+
+function canShareFile(blob, filename) {
+    try {
+        if (typeof navigator === 'undefined' || typeof navigator.share !== 'function' || typeof File === 'undefined') {
+            return false;
+        }
+        const file = new File([blob], filename, { type: blob.type || 'application/zip' });
+        return typeof navigator.canShare === 'function' ? navigator.canShare({ files: [file] }) : true;
+    } catch {
+        return false;
+    }
 }
 
 export function createReviewHistoryTab(app) {
     let lastLintReport = null;
+    let lastExportArtifact = null; // { filename, blob, url, byteLength, fileCount, wikiCount, rawCount }
 
     return async function renderReviewHistory(container) {
         const settings = app.settingsStore.get();
@@ -266,6 +334,7 @@ export function createReviewHistoryTab(app) {
                 <h3 class="wc-section-title">版本时光机与备份互通</h3>
                 <div class="wc-row">
                     <button type="button" class="wc-btn wc-btn-sm" id="wc-export-zip">导出 Obsidian (.zip)</button>
+                    <button type="button" class="wc-btn wc-btn-sm" id="wc-export-wiki-only">仅导出 Wiki (.zip)</button>
                     <button type="button" class="wc-btn wc-btn-sm" id="wc-import-zip">导入 Obsidian (.zip)</button>
                     <button type="button" class="wc-btn wc-btn-sm" id="wc-export-cfg">导出脱敏配置</button>
                     <button type="button" class="wc-btn wc-btn-sm" id="wc-import-cfg">导入配置</button>
@@ -273,6 +342,7 @@ export function createReviewHistoryTab(app) {
                     <input type="file" id="wc-cfg-file" accept=".json" hidden />
                 </div>
             </div>
+            <div id="wc-export-ready-box" hidden></div>
             <div class="wc-list">
                 ${history.map((c) => {
                     const isHead = head && c.commitId === head.commitId;
@@ -342,16 +412,101 @@ export function createReviewHistoryTab(app) {
             });
         });
 
-        histSec.querySelector('#wc-export-zip').addEventListener('click', async () => {
-            try {
-                const bytes = await exportObsidianZip(app.vcs, app.vaultManager);
-                const charName = (app.getCharacterInfo().characterName || 'vault').replace(/[\\/:*?"<>|]/g, '-');
-                const floor = head?.compiledThrough ?? 0;
-                triggerDownload(new Blob([bytes], { type: 'application/zip' }), `${charName}-F${floor}-vault.zip`);
-                showToast('已导出 Obsidian Vault (.zip)');
-            } catch (err) {
-                showToast(`导出失败：${err.message}`);
+        const exportReadyBox = histSec.querySelector('#wc-export-ready-box');
+        const renderExportReadyBox = () => {
+            if (!exportReadyBox) return;
+            if (!lastExportArtifact) {
+                exportReadyBox.hidden = true;
+                exportReadyBox.innerHTML = '';
+                return;
             }
+            const art = lastExportArtifact;
+            const shareable = canShareFile(art.blob, art.filename);
+            const allowDataUrl = art.byteLength <= 8 * 1024 * 1024;
+            exportReadyBox.hidden = false;
+            exportReadyBox.className = 'wc-banner wc-row';
+            exportReadyBox.style.justifyContent = 'space-between';
+            exportReadyBox.innerHTML = `
+                <div class="wc-grow" style="font-size:13px;">
+                    <strong>已打包就绪：${esc(art.filename)}</strong>
+                    <div class="wc-muted" style="font-size:12px;margin-top:2px;">
+                        实际大小 ${esc(formatBytes(art.byteLength))} · 共 ${art.fileCount} 个文件（Wiki ${art.wikiCount} / 原文 ${art.rawCount}）。若手机端直接下载为 0B，请点右侧「系统分享」或「兼容下载」。
+                    </div>
+                </div>
+                <div class="wc-row" style="flex-shrink:0;">
+                    <a class="wc-btn wc-btn-sm" href="${esc(art.url)}" download="${esc(art.filename)}" rel="noopener" style="text-decoration:none;">重新下载</a>
+                    ${shareable ? '<button type="button" class="wc-btn wc-btn-sm wc-btn-primary" id="wc-export-share">系统分享</button>' : ''}
+                    ${allowDataUrl ? '<button type="button" class="wc-btn wc-btn-sm" id="wc-export-dataurl">兼容下载(防0B)</button>' : ''}
+                </div>
+            `;
+            exportReadyBox.querySelector('#wc-export-share')?.addEventListener('click', async () => {
+                try {
+                    const file = new File([art.blob], art.filename, { type: 'application/zip' });
+                    await navigator.share({ files: [file], title: art.filename });
+                } catch (err) {
+                    if (err?.name !== 'AbortError') {
+                        showToast(`系统分享失败：${err?.message || err}`, 'danger');
+                    }
+                }
+            });
+            exportReadyBox.querySelector('#wc-export-dataurl')?.addEventListener('click', async (ev) => {
+                const btn = ev.currentTarget;
+                btn.disabled = true;
+                const oldText = btn.textContent;
+                btn.textContent = '转换中…';
+                try {
+                    await triggerDataUrlDownload(art.blob, art.filename);
+                    showToast(`已通过兼容模式触发下载（${formatBytes(art.byteLength)}）`);
+                } catch (err) {
+                    showToast(`兼容下载失败：${err?.message || err}`, 'danger');
+                } finally {
+                    btn.disabled = false;
+                    btn.textContent = oldText;
+                }
+            });
+        };
+        renderExportReadyBox();
+
+        const runZipExport = async ({ includeRaw = true, triggerBtn }) => {
+            if (triggerBtn) triggerBtn.disabled = true;
+            const prevLabel = triggerBtn ? triggerBtn.textContent : '';
+            if (triggerBtn) triggerBtn.textContent = '正在打包…';
+            try {
+                const packed = await exportObsidianZipWithMeta(app.vcs, app.vaultManager, { includeRaw });
+                const charName = (app.getCharacterInfo().characterName || 'vault').replace(/[\\/:*?"<>|]/g, '-');
+                const suffix = includeRaw ? 'vault' : 'wiki-only';
+                const filename = `${charName}-F${packed.compiledThrough}-${suffix}.zip`;
+                const blob = new Blob([packed.bytes], { type: 'application/zip' });
+                if (blob.size !== packed.byteLength || blob.size < 22) {
+                    throw new Error(`生成的 Blob 大小异常（${blob.size} B）`);
+                }
+                const url = triggerDownload(blob, filename);
+                lastExportArtifact = {
+                    filename,
+                    blob,
+                    url,
+                    byteLength: packed.byteLength,
+                    fileCount: packed.fileCount,
+                    wikiCount: packed.wikiCount,
+                    rawCount: packed.rawCount
+                };
+                renderExportReadyBox();
+                showToast(`已打包 ${formatBytes(packed.byteLength)}（${packed.fileCount} 个文件）`);
+            } catch (err) {
+                showToast(`导出失败：${err.message}`, 'danger');
+            } finally {
+                if (triggerBtn) {
+                    triggerBtn.disabled = false;
+                    triggerBtn.textContent = prevLabel;
+                }
+            }
+        };
+
+        histSec.querySelector('#wc-export-zip').addEventListener('click', (e) => {
+            runZipExport({ includeRaw: true, triggerBtn: e.currentTarget });
+        });
+        histSec.querySelector('#wc-export-wiki-only').addEventListener('click', (e) => {
+            runZipExport({ includeRaw: false, triggerBtn: e.currentTarget });
         });
         const zipInput = histSec.querySelector('#wc-zip-file');
         histSec.querySelector('#wc-import-zip').addEventListener('click', () => zipInput.click());

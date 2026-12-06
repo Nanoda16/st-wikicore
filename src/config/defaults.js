@@ -168,6 +168,7 @@ export function createDefaultSettings() {
         version: 1,
         enabled: true,
         showQrButton: true,
+        showSendStatusBar: true,
         theme: 'auto', // 'auto' | 'light' | 'dark'
 
         // 1. 调度与运行模式

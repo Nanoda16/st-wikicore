@@ -64,12 +64,27 @@ export function computeSteppedWindow(chatMessages, {
 }
 
 export class ReadPipeline {
-    constructor({ vaultManager, vcs, settingsStore }) {
+    constructor({ vaultManager, vcs, settingsStore, onStage = null }) {
         this.vaultManager = vaultManager;
         this.vcs = vcs;
         this.settingsStore = settingsStore;
         this.aliasMatcher = new AliasMatcher();
         this.lastInspection = null;
+        this._stageListener = typeof onStage === 'function' ? onStage : null;
+    }
+
+    setStageListener(listener) {
+        this._stageListener = typeof listener === 'function' ? listener : null;
+    }
+
+    _emitStage(onStage, stage, detail = {}) {
+        const fn = typeof onStage === 'function' ? onStage : this._stageListener;
+        if (!fn) return;
+        try {
+            fn(stage, detail);
+        } catch {
+            // 状态提示回调异常不得影响主发送管线
+        }
     }
 
     syncAliasMatcher() {
@@ -83,9 +98,11 @@ export class ReadPipeline {
         queryText = '',
         recentMessages = [],
         allMessages = [],
-        compiledThrough = null
+        compiledThrough = null,
+        onStage = null
     } = {}) {
         const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        this._emitStage(onStage, 'retrieve');
         await this.vaultManager.init();
 
         const settings = this.settingsStore.get();
@@ -189,6 +206,7 @@ export class ReadPipeline {
         }
 
         // 按优先级阶梯（点名 > 在场 > 混合检索）+ 同层人物重要度（core > major > minor）排序并截取 topK
+        this._emitStage(onStage, 'assemble', { candidateCount: candidateMap.size });
         const ordered = Array.from(candidateMap.values())
             .sort((a, b) => {
                 if (a.priorityTier !== b.priorityTier) return a.priorityTier - b.priorityTier;
@@ -295,12 +313,14 @@ export class ReadPipeline {
 
     // SillyTavern generate_interceptor 钩子调用入口（异常自动降级，绝不阻塞主模型发送）
     async interceptGeneration(chat, _contextSize, _abort, type, stContext = null) {
+        const isQuiet = type === 'quiet';
         try {
             const settings = this.settingsStore.get();
-            if (!settings.enabled || type === 'quiet') {
+            if (!settings.enabled || isQuiet) {
                 return { bypassed: true };
             }
             if (!Array.isArray(chat) || chat.length === 0) {
+                this._emitStage(null, 'waiting', { bypassed: true });
                 return { bypassed: true };
             }
 
@@ -341,12 +361,26 @@ export class ReadPipeline {
                 );
             }
 
+            this._emitStage(null, 'waiting', {
+                bypassed: false,
+                hitCount: res.inspection?.hits?.length || 0,
+                totalTokens: res.inspection?.totalInjectionTokens || 0,
+                retrieveMs: Math.round(res.inspection?.elapsedMs || 0)
+            });
+
             return {
                 bypassed: false,
                 inspection: res.inspection
             };
         } catch (err) {
             console.error('[ST-WikiCore] generate_interceptor 异常降级放行:', err);
+            if (!isQuiet) {
+                this._emitStage(null, 'waiting', {
+                    bypassed: true,
+                    degraded: true,
+                    error: String(err?.message || err)
+                });
+            }
             return { bypassed: true, error: String(err?.message || err) };
         }
     }

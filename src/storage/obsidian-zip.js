@@ -31,8 +31,8 @@ function buildLogMarkdown(history = []) {
     return lines.join('\n');
 }
 
-// 导出当前 HEAD 为标准 Obsidian Vault .zip（绝不触碰 secrets 表）
-export async function exportObsidianZip(vcs, vaultManager) {
+// 导出当前 HEAD 为标准 Obsidian Vault .zip 并返回元信息（绝不触碰 secrets 表）
+export async function exportObsidianZipWithMeta(vcs, vaultManager, { includeRaw = true, level = 3 } = {}) {
     const head = await vcs.getHeadCommit();
     if (!head) {
         throw new Error('当前没有可导出的记忆库提交');
@@ -41,15 +41,20 @@ export async function exportObsidianZip(vcs, vaultManager) {
     const history = await vcs.getHistory(head.commitId, 60);
 
     const zipEntries = {};
+    let wikiCount = 0;
+    let rawCount = 0;
     for (const [relPath, text] of Object.entries(files)) {
         // 严格只导出 raw/ 与 wiki/，物理杜绝配置或密钥渗入
-        if (relPath.startsWith('raw/') || relPath.startsWith('wiki/')) {
-            zipEntries[relPath] = strToU8(text);
-        }
+        const isWiki = relPath.startsWith('wiki/');
+        const isRaw = relPath.startsWith('raw/');
+        if (!isWiki && !(includeRaw && isRaw)) continue;
+        zipEntries[relPath] = strToU8(typeof text === 'string' ? text : String(text ?? ''));
+        if (isWiki) wikiCount += 1;
+        else if (isRaw) rawCount += 1;
     }
 
     const indexMd = vaultManager?.mainVault ? vaultManager.mainVault.generateIndexMarkdown() : '# Wiki Index\n';
-    zipEntries['index.md'] = strToU8(indexMd);
+    zipEntries['index.md'] = strToU8(String(indexMd ?? '# Wiki Index\n'));
     zipEntries['log.md'] = strToU8(buildLogMarkdown(history));
     zipEntries['AGENTS.md'] = strToU8(buildAgentsGuide({
         vaultId: head.vaultId,
@@ -57,7 +62,29 @@ export async function exportObsidianZip(vcs, vaultManager) {
         compiledThrough: head.compiledThrough
     }));
 
-    return zipSync(zipEntries, { level: 6 });
+    const packed = zipSync(zipEntries, { level });
+    // 拷贝为独立零偏移 Uint8Array，防止某些移动端 WebView 对共享 ArrayBuffer 视图读取异常
+    const bytes = packed instanceof Uint8Array ? packed.slice() : new Uint8Array(packed || 0);
+    if (bytes.byteLength < 22 || bytes[0] !== 0x50 || bytes[1] !== 0x4b) {
+        throw new Error(`ZIP 打包产物异常（${bytes.byteLength} B）`);
+    }
+
+    return {
+        bytes,
+        byteLength: bytes.byteLength,
+        fileCount: Object.keys(zipEntries).length,
+        wikiCount,
+        rawCount,
+        compiledThrough: Number(head.compiledThrough ?? 0),
+        vaultId: head.vaultId || '',
+        commitId: head.commitId || ''
+    };
+}
+
+// 兼容旧签名：导出当前 HEAD 为标准 Obsidian Vault .zip（绝不触碰 secrets 表）
+export async function exportObsidianZip(vcs, vaultManager, options = {}) {
+    const res = await exportObsidianZipWithMeta(vcs, vaultManager, options);
+    return res.bytes;
 }
 
 // 解包 Obsidian .zip，识别新增/修改/删除文件，走 StagingVault 体检并生成 import Commit

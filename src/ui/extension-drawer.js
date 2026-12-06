@@ -26,6 +26,10 @@ export function mountExtensionDrawer({ app, container = null }) {
                     <input type="checkbox" id="wc-ext-qr-toggle" />
                     <span>在 QR 快捷栏显示 WikiCore 入口按钮</span>
                 </label>
+                <label class="checkbox_label wc-ext-check" for="wc-ext-statusbar-toggle">
+                    <input type="checkbox" id="wc-ext-statusbar-toggle" />
+                    <span>发送后在输入栏上方显示检索进度与等待计时条</span>
+                </label>
                 <div class="wc-ext-summary" id="wc-ext-summary">已编译 F0 · 词条 0 · 待审 0</div>
                 <div class="wc-ext-actions">
                     <button type="button" class="menu_button interactable" id="wc-ext-open-ui">打开 WikiCore 工作台</button>
@@ -58,6 +62,7 @@ export function mountExtensionDrawer({ app, container = null }) {
 
     const enabledCb = root.querySelector('#wc-ext-enabled');
     const qrCb = root.querySelector('#wc-ext-qr-toggle');
+    const statusBarCb = root.querySelector('#wc-ext-statusbar-toggle');
     const badgeEl = root.querySelector('#wc-ext-badge');
     const summaryEl = root.querySelector('#wc-ext-summary');
 
@@ -68,6 +73,11 @@ export function mountExtensionDrawer({ app, container = null }) {
 
     qrCb.addEventListener('change', async () => {
         await app.settingsStore.setPath('showQrButton', qrCb.checked);
+        app.syncStatus();
+    });
+
+    statusBarCb.addEventListener('change', async () => {
+        await app.settingsStore.setPath('showSendStatusBar', statusBarCb.checked);
         app.syncStatus();
     });
 
@@ -112,6 +122,7 @@ export function mountExtensionDrawer({ app, container = null }) {
     function update({
         enabled = true,
         showQrButton = true,
+        showSendStatusBar = true,
         compiledThrough = 0,
         validFloorCount = 0,
         pageCount = 0,
@@ -122,6 +133,7 @@ export function mountExtensionDrawer({ app, container = null }) {
         mountIntoHost();
         enabledCb.checked = Boolean(enabled);
         qrCb.checked = showQrButton !== false;
+        statusBarCb.checked = showSendStatusBar !== false;
 
         if (!enabled) {
             badgeEl.textContent = '已停用';

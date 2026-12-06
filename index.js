@@ -13,6 +13,7 @@ import { createAgentTab } from './src/ui/tab-agent.js';
 import { createReviewHistoryTab } from './src/ui/tab-review-history.js';
 import { createWikiEditorTab } from './src/ui/tab-wiki-editor.js';
 import { mountExtensionDrawer } from './src/ui/extension-drawer.js';
+import { mountSendStatusBar } from './src/ui/send-status-bar.js';
 import { mountTopPill, registerNativeQuickReply } from './src/ui/top-pill.js';
 import { WorkspaceDialog } from './src/ui/workspace-dialog.js';
 import { CompileJobQueue } from './src/write-path/job-queue.js';
@@ -29,6 +30,7 @@ export async function bootstrapWikiCoreApp({
     stContextOverride = null,
     pillContainer = null,
     extDrawerContainer = null,
+    statusBarContainer = null,
     fetchImpl = globalThis.fetch,
     forceMemoryStorage = false
 } = {}) {
@@ -119,6 +121,7 @@ export async function bootstrapWikiCoreApp({
         workspace: null,
         topPill: null,
         extDrawer: null,
+        sendStatusBar: null,
         async syncStatus() {
             const settings = settingsStore.get();
             const head = await vcs.getHeadCommit();
@@ -154,12 +157,19 @@ export async function bootstrapWikiCoreApp({
             app.extDrawer?.update({
                 enabled: settings.enabled,
                 showQrButton: settings.showQrButton,
+                showSendStatusBar: settings.showSendStatusBar !== false,
                 compiledThrough,
                 validFloorCount: validFloors,
                 pageCount,
                 pendingReviewCount: qState.pendingReviewCount,
                 needsColdStart,
                 hasApi
+            });
+
+            app.sendStatusBar?.updateConfig({
+                enabled: settings.enabled,
+                showSendStatusBar: settings.showSendStatusBar !== false,
+                theme: settings.theme
             });
 
             app.workspace?.setReviewCount(qState.pendingReviewCount);
@@ -169,6 +179,7 @@ export async function bootstrapWikiCoreApp({
             app.workspace?.applyTheme(settings.theme);
         },
         async handleChatChanged() {
+            app.sendStatusBar?.reset();
             const msgs = getMessages();
             const validFloors = totalFloors(msgs); // 含 /hide 楼：楼层口径统一为 chat 数组位置
             const charInfo = getCharacterInfo();
@@ -217,6 +228,15 @@ export async function bootstrapWikiCoreApp({
     });
     app.extDrawer = extDrawer;
 
+    const sendStatusBar = mountSendStatusBar({
+        container: statusBarContainer,
+        settingsStore
+    });
+    app.sendStatusBar = sendStatusBar;
+    readPipeline.setStageListener((stage, detail) => {
+        sendStatusBar.setStage(stage, detail);
+    });
+
     // 响应队列与版本库变化：
     // - 'log' 事件仅走零重排局部日志追加，绝不重建整页 DOM（彻底根治并发重复卡片、滑动卡死与日志跳顶）
     // - 其他状态变更合并防抖后再同步状态与刷新活跃页签
@@ -246,6 +266,9 @@ export async function bootstrapWikiCoreApp({
 
     // 5. 注册 SillyTavern generate_interceptor 全局钩子与 /wikicore 斜杠命令（兼容 QR 助手直接调用）
     globalThis.stWikiCoreGenerateInterceptor = async function stWikiCoreGenerateInterceptor(chat, contextSize, abort, type) {
+        if (type !== 'quiet' && settingsStore.get().enabled) {
+            sendStatusBar.start({ stage: 'starting' });
+        }
         const res = await readPipeline.interceptGeneration(chat, contextSize, abort, type, getCtx());
         await app.syncStatus();
         return res;
@@ -292,11 +315,45 @@ export async function bootstrapWikiCoreApp({
             app.syncStatus();
             jobQueue.checkAutoTrigger(getMessages()).catch((e) => console.error('[ST-WikiCore] auto trigger err:', e));
         };
+        const onGenStart = (type, _options, dryRun) => {
+            if (dryRun || type === 'quiet') return;
+            sendStatusBar.start({ stage: 'starting' });
+        };
+        const onStreamToken = () => {
+            if (sendStatusBar.getState().active) {
+                sendStatusBar.setStage('streaming');
+            }
+        };
+        const onGenEnded = () => {
+            sendStatusBar.finish('done');
+        };
+        const onGenStopped = () => {
+            sendStatusBar.finish('stopped');
+        };
+        const onMsgReceived = () => {
+            sendStatusBar.finish('done');
+            onMsgMutate();
+        };
+
         if (et.CHAT_CHANGED) es.on(et.CHAT_CHANGED, onChatChange);
-        if (et.MESSAGE_RECEIVED) es.on(et.MESSAGE_RECEIVED, onMsgMutate);
+        if (et.GENERATION_STARTED) es.on(et.GENERATION_STARTED, onGenStart);
+        if (et.STREAM_TOKEN_RECEIVED) es.on(et.STREAM_TOKEN_RECEIVED, onStreamToken);
+        if (et.GENERATION_ENDED) es.on(et.GENERATION_ENDED, onGenEnded);
+        if (et.GENERATION_STOPPED) es.on(et.GENERATION_STOPPED, onGenStopped);
+        if (et.MESSAGE_RECEIVED) es.on(et.MESSAGE_RECEIVED, onMsgReceived);
         if (et.MESSAGE_EDITED) es.on(et.MESSAGE_EDITED, onMsgMutate);
         if (et.MESSAGE_DELETED) es.on(et.MESSAGE_DELETED, onMsgMutate);
         if (et.MESSAGE_SWIPED) es.on(et.MESSAGE_SWIPED, onMsgMutate);
+    }
+
+    // 兜底：若用户点击酒馆停止生成按钮但宿主未派发 GENERATION_STOPPED，确保秒表及时停止
+    if (typeof document !== 'undefined') {
+        document.addEventListener('click', (e) => {
+            const stopBtn = e.target?.closest?.('#mes_stop');
+            if (stopBtn && sendStatusBar.getState().active) {
+                sendStatusBar.finish('stopped');
+            }
+        }, true);
     }
 
     globalThis.__ST_WIKICORE_APP__ = app;

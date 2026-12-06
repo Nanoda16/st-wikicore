@@ -1168,6 +1168,119 @@ async function run() {
         console.log('[v1.1] 12 bugfixes + guards + profile-sync + archive recall tests passed');
     }
 
+    // 9. 输入栏发送状态进度条与实时计时控制器回归测试（v1.1.5）
+    {
+        const {
+            formatElapsedSeconds,
+            createSendStatusController
+        } = await import('../src/ui/send-status-bar.js');
+
+        assert.equal(formatElapsedSeconds(0), '0.0s');
+        assert.equal(formatElapsedSeconds(4240), '4.2s');
+        assert.equal(formatElapsedSeconds(65400), '1m 05.4s');
+
+        let fakeClock = 1000;
+        const snapshots = [];
+        const ctrl = createSendStatusController({
+            now: () => fakeClock,
+            tickIntervalMs: 60000, // 单测中手动推进时钟，不依赖真实定时抖动
+            waitingFallbackMs: 0,
+            autoHideDoneMs: 0,
+            autoHideStopMs: 0,
+            onChange: (snap) => snapshots.push(snap)
+        });
+
+        assert.equal(ctrl.getState().visible, false);
+        ctrl.start({ stage: 'starting' });
+        assert.equal(ctrl.getState().phase, 'starting');
+        assert.equal(ctrl.getState().elapsedText, '0.0s');
+
+        // 20ms 后进入检索与拼装阶段，不重置 startedAt
+        fakeClock += 20;
+        ctrl.setStage('retrieve');
+        assert.equal(ctrl.getState().phase, 'retrieve');
+        assert.equal(ctrl.getState().startedAt, 1000);
+
+        fakeClock += 30;
+        ctrl.setStage('assemble');
+        assert.deepEqual(
+            ctrl.getState().steps.map((s) => s.label),
+            ['检索记忆', '排序拼装中']
+        );
+
+        fakeClock += 50;
+        ctrl.setStage('waiting', { hitCount: 3, totalTokens: 2100, retrieveMs: 80 });
+        assert.equal(ctrl.getState().phase, 'waiting');
+        assert.deepEqual(
+            ctrl.getState().steps.map((s) => s.label),
+            ['检索记忆', '排序拼装', '等待回复中']
+        );
+        assert.equal(ctrl.getState().metaText, '3条·2.1k');
+
+        // 等待主模型 3.1s 后收到首个流式 token
+        fakeClock += 3100;
+        ctrl.setStage('streaming');
+        assert.equal(ctrl.getState().phase, 'streaming');
+        assert.equal(ctrl.getState().ttftMs, 3200);
+        assert.ok(ctrl.getState().metaText.includes('首字 3.2s'));
+
+        // 后续 token 重复触发 streaming 不得重置 ttftMs
+        fakeClock += 500;
+        const prevCount = snapshots.length;
+        ctrl.setStage('streaming');
+        assert.equal(snapshots.length, prevCount, 'streaming 幂等短路不得重复触发渲染');
+        assert.equal(ctrl.getState().ttftMs, 3200);
+
+        // 再过 1.9s 生成结束，总耗时锁定为 5.6s
+        fakeClock += 1900;
+        ctrl.finish('done');
+        assert.equal(ctrl.getState().phase, 'done');
+        assert.equal(ctrl.getState().elapsedText, '5.6s');
+
+        // 重复 finish（如 MESSAGE_RECEIVED + GENERATION_ENDED 同时触发）不得改写最终耗时
+        fakeClock += 2000;
+        assert.equal(ctrl.finish('done'), false);
+        assert.equal(ctrl.getState().elapsedText, '5.6s');
+
+        // 关闭配置开关应立即隐藏并屏蔽后续启动
+        ctrl.setConfig({ showSendStatusBar: false });
+        assert.equal(ctrl.getState().visible, false);
+        assert.equal(ctrl.start({ stage: 'starting' }), false);
+        ctrl.destroy();
+
+        // 验证 ReadPipeline.interceptGeneration 阶段回调顺序及 quiet 静音屏蔽
+        const stages = [];
+        readPipeline.setStageListener((stage, detail) => stages.push({ stage, detail }));
+        const sampleChat = [
+            { is_user: true, mes: '林雪，残月玉佩的线索查得如何了？' }
+        ];
+        await readPipeline.interceptGeneration(sampleChat.slice(), 32000, () => {}, 'normal', null);
+        assert.deepEqual(
+            stages.map((s) => s.stage),
+            ['retrieve', 'assemble', 'waiting'],
+            '正常拦截应依次触发 retrieve -> assemble -> waiting 阶段'
+        );
+
+        stages.length = 0;
+        await readPipeline.interceptGeneration(sampleChat.slice(), 32000, () => {}, 'quiet', null);
+        assert.equal(stages.length, 0, 'quiet 后台静默生成不得触发前台状态条');
+        readPipeline.setStageListener(null);
+
+        // 验证 Obsidian ZIP 打包元信息与「仅导出 Wiki」轻量模式（防大包 0B 与零偏移拷贝）
+        const { exportObsidianZipWithMeta } = await import('../src/storage/obsidian-zip.js');
+        const { unzipSync } = await import('../vendor/fflate.mjs');
+        const fullZip = await exportObsidianZipWithMeta(vcs, vaultManager, { includeRaw: true });
+        assert.ok(fullZip.byteLength > 100 && fullZip.bytes[0] === 0x50 && fullZip.bytes[1] === 0x4b, '完整 ZIP 应有有效 PK 头与非零字节');
+        assert.equal(fullZip.bytes.byteOffset, 0, 'ZIP 字节视图应为零偏移独立 ArrayBuffer');
+        const wikiOnlyZip = await exportObsidianZipWithMeta(vcs, vaultManager, { includeRaw: false });
+        assert.ok(wikiOnlyZip.byteLength > 100 && wikiOnlyZip.rawCount === 0, '仅导出 Wiki 模式不应包含 raw/ 原文');
+        const wikiEntries = unzipSync(wikiOnlyZip.bytes);
+        assert.ok(!Object.keys(wikiEntries).some((k) => k.startsWith('raw/')), '解包仅 Wiki ZIP 不得含 raw/ 文件');
+        assert.ok(Object.keys(wikiEntries).some((k) => k.startsWith('wiki/')), '解包仅 Wiki ZIP 必须含 wiki/ 词条');
+
+        console.log('[v1.1.5] send status bar + zip export meta tests passed');
+    }
+
     vaultManager.dispose();
     console.log('[M2] ALL PIPELINE & ANTI-HALLUCINATION TESTS PASSED ✓');
 }

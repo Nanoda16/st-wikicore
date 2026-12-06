@@ -7,6 +7,7 @@
  */
 
 .wc-root,
+.wc-send-status,
 dialog.wc-workspace {
     color-scheme: light dark;
     --wc-bg: light-dark(#ffffff, #0a0a0c);
@@ -39,6 +40,9 @@ dialog.wc-workspace {
 .wc-root *,
 .wc-root *::before,
 .wc-root *::after,
+.wc-send-status *,
+.wc-send-status *::before,
+.wc-send-status *::after,
 dialog.wc-workspace *,
 dialog.wc-workspace *::before,
 dialog.wc-workspace *::after {
@@ -1530,4 +1534,210 @@ dialog.wc-workspace .wc-agent-perm-select {
 .wc-agent-send {
     min-height: 44px;
     flex-shrink: 0;
+}
+
+/* ===========================
+ * 输入栏上方发送进度与实时等待计时条
+ * =========================== */
+.wc-send-status {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    width: 100%;
+    max-width: 100%;
+    min-height: 30px;
+    margin: 0 0 6px 0;
+    padding: 4px 10px;
+    border-radius: 10px;
+    border: 1px solid var(--wc-border-strong);
+    background: var(--wc-surface);
+    color: var(--wc-ink);
+    font-size: 12px;
+    line-height: 1.35;
+    user-select: none;
+    overflow: hidden;
+}
+
+.wc-send-status[hidden] {
+    display: none !important;
+}
+
+.wc-send-status[data-tone="ok"] {
+    border-color: var(--wc-border);
+    cursor: pointer;
+}
+
+.wc-send-status[data-tone="warn"] {
+    border-color: var(--wc-border);
+    cursor: pointer;
+}
+
+.wc-send-status.wc-send-status-floating {
+    position: fixed;
+    left: 50%;
+    bottom: 74px;
+    transform: translateX(-50%);
+    width: min(680px, calc(100vw - 24px));
+    z-index: 9990;
+    margin: 0;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.16);
+}
+
+.wc-send-status-main {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    flex: 1 1 auto;
+    overflow: hidden;
+}
+
+.wc-send-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--wc-ink);
+    flex-shrink: 0;
+    margin-right: 4px;
+}
+
+.wc-send-dot[data-tone="ok"] {
+    background: var(--wc-ok);
+}
+
+.wc-send-dot[data-tone="warn"] {
+    background: var(--wc-warn);
+}
+
+.wc-send-dot[data-tone="idle"] {
+    background: var(--wc-ink-muted);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+    .wc-send-dot[data-tone="running"] {
+        animation: wc-send-pulse 1.3s ease-in-out infinite;
+    }
+
+    @keyframes wc-send-pulse {
+        0%, 100% { opacity: 1; transform: scale(1); }
+        50% { opacity: 0.35; transform: scale(0.84); }
+    }
+}
+
+.wc-send-brand {
+    font-weight: 600;
+    color: var(--wc-ink);
+    white-space: nowrap;
+    flex-shrink: 0;
+}
+
+.wc-send-sep {
+    color: var(--wc-ink-muted);
+    flex-shrink: 0;
+}
+
+.wc-send-steps {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+
+.wc-send-step {
+    white-space: nowrap;
+    color: var(--wc-ink-muted);
+}
+
+.wc-send-step[data-status="active"] {
+    color: var(--wc-ink);
+    font-weight: 600;
+}
+
+.wc-send-step[data-status="warn"] {
+    color: var(--wc-warn);
+    font-weight: 500;
+}
+
+.wc-send-arrow {
+    color: var(--wc-ink-muted);
+    opacity: 0.65;
+    flex-shrink: 0;
+}
+
+.wc-send-meta {
+    margin-left: 6px;
+    padding-left: 6px;
+    border-left: 1px solid var(--wc-border);
+    color: var(--wc-ink-muted);
+    font-family: var(--wc-mono);
+    font-size: 11px;
+    white-space: nowrap;
+    flex-shrink: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.wc-send-status-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+}
+
+.wc-send-timer {
+    font-family: var(--wc-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--wc-ink);
+    white-space: nowrap;
+    min-width: 38px;
+    text-align: right;
+}
+
+.wc-send-close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--wc-ink-muted);
+    font-size: 14px;
+    line-height: 1;
+    cursor: pointer;
+    flex-shrink: 0;
+}
+
+.wc-send-close:hover {
+    background: var(--wc-hover);
+    color: var(--wc-ink);
+}
+
+@media (max-width: 600px) {
+    .wc-send-status {
+        padding: 4px 8px;
+        gap: 6px;
+        font-size: 11.5px;
+    }
+
+    /* 手机竖屏先隐藏次要元信息，保留完整阶段链与等待秒数 */
+    .wc-send-meta {
+        display: none !important;
+    }
+}
+
+@media (max-width: 360px) {
+    /* 极窄屏才收起前置已完成阶段，确保当前阶段与等待秒数绝不被挤压 */
+    .wc-send-step[data-status="done"]:not(:last-child),
+    .wc-send-step[data-status="done"]:not(:last-child) + .wc-send-arrow {
+        display: none;
+    }
 }

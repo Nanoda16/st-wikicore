@@ -100,6 +100,37 @@
             cursor: pointer;
             padding: 4px 0;
         }
+        #form_sheld {
+            position: fixed;
+            left: 50%;
+            bottom: 12px;
+            transform: translateX(-50%);
+            width: min(820px, calc(100vw - 24px));
+            z-index: 30;
+        }
+        #send_form {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            padding: 8px 10px;
+            border-radius: 12px;
+            border: 1px solid light-dark(rgba(0,0,0,0.14), rgba(255,255,255,0.16));
+            background: light-dark(#ffffff, #141518);
+            box-shadow: 0 4px 20px rgba(0, 0, 0, 0.12);
+        }
+        #send_textarea {
+            flex: 1 1 auto;
+            min-height: 36px;
+            max-height: 80px;
+            padding: 8px 10px;
+            border-radius: 8px;
+            border: 1px solid light-dark(rgba(0,0,0,0.1), rgba(255,255,255,0.12));
+            background: transparent;
+            color: inherit;
+            font: inherit;
+            font-size: 14px;
+            resize: none;
+        }
     </style>
 </head>
 <body>
@@ -119,6 +150,14 @@
         <div class="wc-muted" id="pg-status-line">正在初始化 WASM 引擎与 30 楼测试剧本…</div>
         <section class="pg-chat-list" id="pg-chat-list"></section>
     </main>
+
+    <div id="form_sheld">
+        <form id="send_form">
+            <textarea id="send_textarea" rows="1" placeholder="输入对话测试发送进度与等待计时条…">林雪，残月玉佩上的暗纹有什么发现？</textarea>
+            <button type="button" class="wc-btn wc-btn-primary wc-btn-sm" id="send_but">发送</button>
+            <button type="button" class="wc-btn wc-btn-sm" id="mes_stop" hidden>停止</button>
+        </form>
+    </div>
 
     <script>
         // 阻止 index.js 提前自动挂载，由沙盒注入 Mock TauriTavern Store + Mock OpenAI API 后启动
@@ -170,6 +209,19 @@
             });
         }
 
+        const eventListeners = new Map();
+        const mockEventSource = {
+            on(ev, fn) {
+                if (!eventListeners.has(ev)) eventListeners.set(ev, new Set());
+                eventListeners.get(ev).add(fn);
+            },
+            emit(ev, ...args) {
+                const set = eventListeners.get(ev);
+                if (!set) return;
+                for (const fn of set) fn(...args);
+            }
+        };
+
         const mockStContext = {
             name1: '主角',
             name2: '林雪',
@@ -179,6 +231,18 @@
                 description: '青云宗外门剑修，表面清冷克制，暗中调查血月教渗透并持有残月玉佩。'
             }],
             chat: mockChat,
+            eventSource: mockEventSource,
+            eventTypes: {
+                CHAT_CHANGED: 'chat_changed',
+                GENERATION_STARTED: 'generation_started',
+                STREAM_TOKEN_RECEIVED: 'stream_token_received',
+                GENERATION_ENDED: 'generation_ended',
+                GENERATION_STOPPED: 'generation_stopped',
+                MESSAGE_RECEIVED: 'message_received',
+                MESSAGE_EDITED: 'message_edited',
+                MESSAGE_DELETED: 'message_deleted',
+                MESSAGE_SWIPED: 'message_swiped'
+            },
             chatMetadata: {
                 xiaobaix: {
                     summaries: [
@@ -344,11 +408,41 @@
 
         document.getElementById('pg-open-btn').addEventListener('click', () => app.workspace.open());
 
-        document.getElementById('pg-simulate-send').addEventListener('click', async () => {
-            const copy = mockChat.slice();
+        let simTimers = [];
+        const clearSimTimers = () => {
+            simTimers.forEach((id) => clearTimeout(id));
+            simTimers = [];
+        };
+
+        async function runSimulatedSend() {
+            clearSimTimers();
+            const stopBtn = document.getElementById('mes_stop');
+            stopBtn.hidden = false;
+
+            const userInput = document.getElementById('send_textarea')?.value?.trim() || '林雪，残月玉佩上的暗纹有什么发现？';
+            mockEventSource.emit('generation_started', 'normal', {}, false);
+
+            const copy = mockChat.concat([{ name: '主角', is_user: true, mes: userInput }]);
             const res = await window.stWikiCoreGenerateInterceptor(copy, 32000, () => {}, 'normal');
             document.getElementById('pg-status-line').textContent =
-                `已拦截模拟发送：裁剪后保留 ${copy.length}/${mockChat.length} 楼 · 注入 ${res.inspection?.totalInjectionTokens || 0} tok (${res.inspection?.elapsedMs?.toFixed(2)}ms)`;
+                `已拦截模拟发送：裁剪后保留 ${copy.length}/${mockChat.length + 1} 楼 · 注入 ${res.inspection?.totalInjectionTokens || 0} tok (${res.inspection?.elapsedMs?.toFixed(2)}ms)`;
+
+            // 模拟主模型等待 1.8 秒后输出首字，再过 1.2 秒生成完成
+            simTimers.push(setTimeout(() => {
+                mockEventSource.emit('stream_token_received', '林雪');
+            }, 1800));
+            simTimers.push(setTimeout(() => {
+                stopBtn.hidden = true;
+                mockEventSource.emit('generation_ended', 1);
+            }, 3000));
+        }
+
+        document.getElementById('pg-simulate-send').addEventListener('click', runSimulatedSend);
+        document.getElementById('send_but').addEventListener('click', runSimulatedSend);
+        document.getElementById('mes_stop').addEventListener('click', () => {
+            clearSimTimers();
+            document.getElementById('mes_stop').hidden = true;
+            mockEventSource.emit('generation_stopped');
         });
 
         document.getElementById('pg-inject-review').addEventListener('click', async () => {

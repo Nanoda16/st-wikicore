@@ -18,7 +18,8 @@ export const AGENT_SYSTEM_PROMPT = `你是 WikiCore 的 Wiki 维护助手，负�
 可用工具：
 - list_pages：{"tool":"list_pages","args":{"category":"character"}}，category 可省略，列出页面清单。
 - search_wiki：{"tool":"search_wiki","args":{"query":"关键词"}}，按关键词检索页面。
-- read_page：{"tool":"read_page","args":{"page":"标题或路径"}}，读取整页内容。
+- read_page：{"tool":"read_page","args":{"page":"标题或路径","section":"小节名可选","offset":0}}，读取页面或指定小节，超长页可传 section 或 offset 分页读取。
+- grep_page：{"tool":"grep_page","args":{"page":"标题或路径","pattern":"关键词"}}，在超长页内按关键词检索匹配行及所属小节。
 - read_raw：{"tool":"read_raw","args":{"startFloor":90,"endFloor":130}}，读取指定楼层原始聊天记录。
 - replace_text：{"tool":"replace_text","args":{"page":"标题或路径","oldText":"原文片段","newText":"替换文本"}}，精确替换单处文本。
 - edit_section：{"tool":"edit_section","args":{"page":"标题或路径","heading":"已知事实","content":"新正文"}}，整节重写。
@@ -113,6 +114,7 @@ switch (tool) {
 case 'list_pages': return this._listPages(args);
 case 'search_wiki': return this._search(args);
 case 'read_page': return this._readPage(args);
+case 'grep_page': return this._grepPage(args);
 case 'read_raw': return this._readRaw(args);
 case 'replace_text':
 case 'edit_section':
@@ -143,13 +145,88 @@ return { ok: true, text: rows.length? rows.join('\n'): '（没有命中）'};
 }
 
 async _readPage(args) {
-const page = this._resolvePage(String(args.page || ''));
-if (!page) return { ok: false, text: `找不到页面：${args.page}`};
-const files = await this._headFiles();
-const content = this._latestContentFor(page.relPath, files) ?? '';
+        const page = this._resolvePage(String(args.page || ''));
+        if (!page) return { ok: false, text: `找不到页面：${args.page}` };
+        const files = await this._headFiles();
+        const content = this._latestContentFor(page.relPath, files) ?? '';
         if (!content) return { ok: false, text: `页面「${page.title}」暂时读不到内容` };
-return { ok: true, text: truncate(`# ${page.title}（${page.relPath}）\n\n${content}`, PAGE_READ_BUDGET)};
-}
+
+        const sectionName = String(args.section || '').trim();
+        const offset = Math.max(0, Math.floor(Number(args.offset) || 0));
+
+        // 按指定小节精准读取（解决超长人物页后半段被 7000 字预算截断的问题）
+        if (sectionName) {
+            const parsed = parsePageMarkdown(content);
+            const sec = parsed.sections.find((s) => s.heading === sectionName)
+                || parsed.sections.find((s) => s.heading.includes(sectionName));
+            if (!sec) {
+                const toc = parsed.sections.map((s) => `${s.heading}(${(s.content || '').length}字)`).join('、');
+                return { ok: false, text: `页面「${page.title}」没有小节「${sectionName}」。现有小节：${toc || '无'}` };
+            }
+            const body = String(sec.content || '');
+            const slice = body.slice(offset, offset + PAGE_READ_BUDGET);
+            const hasMore = offset + slice.length < body.length;
+            const tailHint = hasMore
+                ? `\n…（已显示 ${offset}–${offset + slice.length} / 共 ${body.length} 字，可用 offset=${offset + slice.length} 或 grep_page 续读）`
+                : '';
+            return {
+                ok: true,
+                text: `# ${page.title} · ## ${sec.heading}（${page.relPath}，共 ${body.length} 字）\n\n${slice}${tailHint}`
+            };
+        }
+
+        // 未指定小节且全文超预算时，先给小节目录再给分页片段，引导按需读节或页内检索
+        if (content.length > PAGE_READ_BUDGET || offset > 0) {
+            const parsed = parsePageMarkdown(content);
+            const tocLines = parsed.sections.map((s) => {
+                const len = (s.content || '').length;
+                const linesCount = (s.content || '').split('\n').filter((l) => l.trim().startsWith('- ')).length;
+                return `${s.heading}(${linesCount}条/${len}字)`;
+            });
+            const header = `# ${page.title}（${page.relPath}，全文共 ${content.length} 字）\n小节目录：${tocLines.join(' | ') || '无'}\n\n`;
+            const bodyBudget = Math.max(2000, PAGE_READ_BUDGET - header.length);
+            const slice = content.slice(offset, offset + bodyBudget);
+            const hasMore = offset + slice.length < content.length;
+            const tailHint = hasMore
+                ? `\n…（已显示 ${offset}–${offset + slice.length} / 共 ${content.length} 字；请用 read_page(section="小节名")、offset=${offset + slice.length} 或 grep_page 精读其余部分）`
+                : '';
+            return { ok: true, text: `${header}${slice}${tailHint}` };
+        }
+
+        return { ok: true, text: `# ${page.title}（${page.relPath}）\n\n${content}` };
+    }
+
+    async _grepPage(args) {
+        const page = this._resolvePage(String(args.page || ''));
+        if (!page) return { ok: false, text: `找不到页面：${args.page}` };
+        const pattern = String(args.pattern || args.query || '').trim();
+        if (!pattern) return { ok: false, text: 'grep_page 需要 pattern 参数' };
+        const files = await this._headFiles();
+        const content = this._latestContentFor(page.relPath, files) ?? '';
+        if (!content) return { ok: false, text: `页面「${page.title}」暂时读不到内容` };
+
+        const needle = pattern.toLowerCase();
+        const lines = content.split('\n');
+        let currentHeading = 'Frontmatter/开头';
+        const hits = [];
+        for (let i = 0; i < lines.length; i++) {
+            const line = lines[i];
+            const hm = line.match(/^##\s+(.+?)\s*$/);
+            if (hm) currentHeading = hm[1].replace(/<!--\s*locked\s*-->/gi, '').trim();
+            if (line.toLowerCase().includes(needle)) {
+                hits.push(`[L${i + 1} · ${currentHeading}] ${line.trim()}`);
+            }
+        }
+        if (!hits.length) {
+            return { ok: true, text: `页面「${page.title}」中未找到包含「${pattern}」的内容` };
+        }
+        const shown = hits.slice(0, 30);
+        const tail = hits.length > shown.length ? `\n…（共命中 ${hits.length} 行，已显示前 ${shown.length} 行）` : '';
+        return {
+            ok: true,
+            text: truncate(`页面「${page.title}」命中「${pattern}」共 ${hits.length} 行：\n${shown.join('\n')}${tail}`, TOOL_RESULT_BUDGET)
+        };
+    }
 
 async _readRaw(args) {
 const start = Math.max(0, Math.floor(Number(args.startFloor) || 0));

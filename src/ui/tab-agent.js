@@ -33,7 +33,10 @@ function summarizeToolArgs(callJson) {
     try {
         const obj = JSON.parse(callJson);
         const args = obj.args || {};
-        if (args.page) return String(args.page);
+        if (args.page) {
+            const extra = args.section ? `#${args.section}` : (args.pattern ? `/${args.pattern}` : '');
+            return `${String(args.page)}${extra}`;
+        }
         if (args.query) return `「${args.query}」`;
         if (args.startFloor !== undefined) return `F${args.startFloor}–F${args.endFloor ?? args.startFloor}`;
         if (args.category) return String(args.category);

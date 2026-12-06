@@ -1410,6 +1410,240 @@ async function run() {
         console.log('[v1.1.7] auto-hide compiled floors + lint-to-agent prompt tests passed');
     }
 
+    // 12. v1.2.0 P0/P1/P2 稳定性与架构加固全量回归测试
+    {
+        const {
+            exportObsidianZipWithMeta,
+            previewObsidianZipImport,
+            importObsidianZip
+        } = await import('../src/storage/obsidian-zip.js');
+        const { WikiAgentTools } = await import('../src/agent/wiki-agent.js');
+        const { collectCharacterSynthesisContext } = await import('../src/write-path/profile-synthesizer.js');
+        const { chatCompletion } = await import('../src/write-path/api-client.js');
+
+        // 12.1 P0 #2：仅导出 Wiki (.zip) 导回时自动保留当前 HEAD 的 raw/ 原文，绝不删光 raw/
+        const headV12 = await vcs.getHeadCommit();
+        const filesBeforeImp = await vcs.readTreeFiles(headV12.tree);
+        const rawCountBefore = Object.keys(filesBeforeImp).filter((p) => p.startsWith('raw/')).length;
+        assert.ok(rawCountBefore > 0, '前置条件：当前库应包含 raw/ 原文');
+        const wikiOnlyExport = await exportObsidianZipWithMeta(vcs, vaultManager, { includeRaw: false });
+        const previewImp = await previewObsidianZipImport(wikiOnlyExport.bytes, vcs, { preserveExistingRaw: 'auto' });
+        assert.equal(previewImp.importMode, 'wiki-only');
+        assert.equal(previewImp.preservedRawCount, rawCountBefore, '仅 Wiki 包预演应自动保留全部现有 raw/');
+        assert.equal(previewImp.diff.removed.filter((p) => p.startsWith('raw/')).length, 0, 'raw/ 不得出现在删除列表');
+        const impRes = await importObsidianZip(wikiOnlyExport.bytes, vcs, vaultManager, { preserveExistingRaw: 'auto' });
+        assert.equal(impRes.preservedRawCount, rawCountBefore);
+        const filesAfterImp = await vcs.getActiveFiles();
+        assert.equal(
+            Object.keys(filesAfterImp).filter((p) => p.startsWith('raw/')).length,
+            rawCountBefore,
+            '导入仅 Wiki 包后现有 raw/ 必须完整无损保留'
+        );
+
+        // 12.2 P0 #1 + P2 #7：编译中途切换聊天绝不串库、不写 B 的 chatMetadata、不隐藏 B 的楼层，且拦截器跨库安全跳过
+        let currentMockChatId = 'chat-A';
+        let pointerWriteCount = 0;
+        const mockChatA = Array.from({ length: 12 }, (_, i) => ({ name: '主角', is_user: i % 2 === 0, is_system: false, mes: `A聊天第${i + 1}楼` }));
+        const mockChatB = Array.from({ length: 12 }, (_, i) => ({ name: '主角', is_user: i % 2 === 0, is_system: false, mes: `B聊天第${i + 1}楼` }));
+        const mockCtxSwitch = {
+            getCurrentChatId: () => currentMockChatId,
+            get chat() { return currentMockChatId === 'chat-A' ? mockChatA : mockChatB; },
+            chatMetadata: { wikicore: { vaultId: headV12.vaultId } },
+            async saveChat() {}
+        };
+        const switchQueue = new CompileJobQueue({
+            storage,
+            settingsStore,
+            vcs,
+            vaultManager,
+            stContextProvider: () => mockCtxSwitch
+        });
+        switchQueue.setCommitPersistCallback(async () => { pointerWriteCount += 1; });
+
+        // 模拟：传入 expectedChatId='chat-A'，但在落盘前切到了 'chat-B'
+        currentMockChatId = 'chat-B';
+        // 若入口已切聊直接拒绝
+        let entryRejected = false;
+        try {
+            await switchQueue.executeSingleBatch({
+                startFloor: 1,
+                endFloor: 6,
+                messages: mockChatA,
+                expectedVaultId: headV12.vaultId,
+                expectedChatId: 'chat-A',
+                customChangeset: {
+                    batch_id: 'F0001-F0006',
+                    story_time: {},
+                    locations: [],
+                    episode_summary: '测试切聊拦截',
+                    active_cast: [],
+                    events: [],
+                    entity_ops: [],
+                    new_entities: [],
+                    foreshadowing_ops: [],
+                    conflicts: []
+                }
+            });
+        } catch {
+            entryRejected = true;
+        }
+        assert.equal(entryRejected, true, '入口检测到聊天已切换必须拒绝执行旧任务');
+        assert.equal(pointerWriteCount, 0, '切聊拦截不得写新聊天 metadata');
+        assert.equal(mockChatB.some((m) => m.is_system), false, '切聊拦截不得误隐藏 B 聊天楼层');
+
+        // 模拟：在拦截器阶段 chatMetadata 指向其他 vaultId -> 必须安全跳过防串库注入
+        const mismatchRes = await readPipeline.interceptGeneration(
+            [{ is_user: true, mes: '你好' }],
+            32000,
+            () => {},
+            'normal',
+            { chatMetadata: { wikicore: { vaultId: 'other-vault-xyz' } }, chat: [{ is_user: true, mes: '你好' }] }
+        );
+        assert.equal(mismatchRes.bypassed, true);
+        assert.equal(mismatchRes.reason, 'vault-mismatch', 'vaultId 不匹配时拦截器必须安全跳过注入');
+
+        // 12.3 P0 #3：自动隐藏记账 -> 回滚到更早版本自动取消差额隐藏 -> 一键恢复不碰用户手动 /hide
+        currentMockChatId = 'chat-A';
+        const rollbackChat = Array.from({ length: 30 }, (_, i) => ({ name: '主角', is_user: true, is_system: false, mes: `F${i + 1}` }));
+        rollbackChat[28].is_system = true; // 模拟用户自己手动 /hide 了 #28
+        const rollbackCtx = {
+            getCurrentChatId: () => 'chat-A',
+            chat: rollbackChat,
+            async saveChat() {}
+        };
+        const rbQueue = new CompileJobQueue({
+            storage,
+            settingsStore,
+            vcs,
+            vaultManager,
+            stContextProvider: () => rollbackCtx
+        });
+        const baseCm = await vcs.createCommit({
+            vaultId: headV12.vaultId,
+            parentId: (await vcs.getHeadCommit()).commitId,
+            filesMap: filesAfterImp,
+            floorRange: [1, 10],
+            compiledThrough: 10,
+            source: 'manual',
+            summary: '回滚目标 F10',
+            activate: true
+        });
+        const laterCm = await vcs.createCommit({
+            vaultId: headV12.vaultId,
+            parentId: baseCm.commitId,
+            filesMap: filesAfterImp,
+            floorRange: [11, 24],
+            compiledThrough: 24,
+            source: 'manual',
+            summary: '推进至 F24',
+            activate: true
+        });
+        await rbQueue.hideCompiledFloorsNow(); // compiledThrough=24, overlap=4 -> 插件隐藏 #0~#19
+        assert.equal(rollbackChat[19].is_system, true);
+        assert.equal(rollbackChat[20].is_system, false);
+        // 回滚至 baseCm (F10, overlap=4 -> 仅应保持 #0~#5 隐藏，自动取消 #6~#19 共 14 楼隐藏)
+        await vcs.checkoutCommit(baseCm.commitId);
+        const unhideDelta = await rbQueue.unhideAfterRollback(baseCm);
+        assert.equal(unhideDelta.unhiddenCount, 14, '回滚至 F10 应自动恢复 #6~#19 共 14 楼原文');
+        assert.equal(rollbackChat[5].is_system, true, '#0~#5 仍在 F10 缓冲之前应保持隐藏');
+        assert.equal(rollbackChat[6].is_system, false, '#6 应恢复显示');
+        assert.equal(rollbackChat[28].is_system, true, '用户手动隐藏的 #28 绝不得被误恢复');
+        // 一键恢复插件造成的全部剩余隐藏（#0~#5），仍不碰 #28
+        const unhideAll = await rbQueue.unhideAllByWikicore();
+        assert.equal(unhideAll.unhiddenCount, 6);
+        assert.equal(rollbackChat[0].is_system, false);
+        assert.equal(rollbackChat[28].is_system, true, '一键恢复插件隐藏绝不碰用户手动 /hide');
+
+        // 12.4 P1 #4：删除旧备份 + 标记-清除孤立 Blob GC
+        const orphanText = '这是一份临时废弃的超大文档内容_' + 'X'.repeat(400);
+        const tempCm = await vcs.createCommit({
+            vaultId: headV12.vaultId,
+            parentId: baseCm.commitId,
+            filesMap: { ...filesAfterImp, 'wiki/lore/临时废弃词条.md': orphanText },
+            floorRange: [1, 10],
+            compiledThrough: 10,
+            source: 'manual',
+            summary: '临时测试提交',
+            activate: false
+        });
+        const delCount = await vcs.deleteCommits([tempCm.commitId, laterCm.commitId, impRes.commit.commitId]);
+        assert.ok(delCount >= 1);
+        const gcRes = await vcs.gcOrphanBlobs();
+        assert.ok(gcRes.removedCount >= 1 && gcRes.removedBytes > 400, 'GC 应回收已删除提交的孤立 blob');
+        // 清理测试环境回退至 headV12
+        await vcs.checkoutCommit(headV12.commitId);
+        await vcs.deleteCommits([baseCm.commitId]);
+        await vcs.gcOrphanBlobs();
+
+        // 12.5 P1 #5：维护助手超长页分页 read_page(section/offset) 与 grep_page + 画像中段关系转折抽样
+        const bigFacts = Array.from({ length: 120 }, (_, i) => `- [F${i + 1}] 青云宗日常记录第${i + 1}条：${'练剑修心'.repeat(20)}`).join('\n');
+        const hugeMd = [
+            '---', 'title: 顾清霜', 'category: character', 'status: alive', '---', '',
+            '## 当前状态', '- 状态：镇守北境', '',
+            '## 已知事实', bigFacts, '- [F121] 关键彩蛋：在霜雪崖交付青铜古钥。', '',
+            '## 未兑现约定', '- [F121] 约定秋分前归还青铜古钥。', ''
+        ].join('\n');
+        const agentTools = new WikiAgentTools({
+            vaultManager: { listPages: () => [{ title: '顾清霜', category: 'character', relPath: 'wiki/characters/顾清霜.md' }] },
+            getHeadFiles: async () => ({ 'wiki/characters/顾清霜.md': hugeMd }),
+            permission: 'readonly'
+        });
+        const rHead = await agentTools.run('read_page', { page: '顾清霜' });
+        assert.ok(rHead.ok && rHead.text.includes('小节目录：') && rHead.text.includes('未兑现约定'), '超长页应展示小节目录引导按节读');
+        const rSec = await agentTools.run('read_page', { page: '顾清霜', section: '未兑现约定' });
+        assert.ok(rSec.ok && rSec.text.includes('青铜古钥'), '按 section 读取应直达 10000 字以后的小节');
+        const rGrep = await agentTools.run('grep_page', { page: '顾清霜', pattern: '青铜古钥' });
+        assert.ok(rGrep.ok && rGrep.text.includes('霜雪崖') && rGrep.text.includes('未兑现约定'), 'grep_page 应穿透全文精准定位');
+
+        // 画像中段抽样：验证中段关系转折词（如“决裂/结盟/重伤”）与长中段等距抽样生效
+        const midLines = Array.from({ length: 90 }, (_, i) => {
+            const f = i + 1;
+            if (f === 35) return `- [F35] 与主角在长夜殿正式结盟并立誓共进退`;
+            return `- [F${f}] 常规行路记录第${f}日`;
+        }).join('\n');
+        const midCtx = collectCharacterSynthesisContext('wiki/characters/测试者.md', {
+            'wiki/characters/测试者.md': `---\ntitle: 测试者\ncategory: character\n---\n\n## 已知事实\n${midLines}\n`
+        });
+        assert.ok(midCtx.sampledFacts.some((x) => x.floor === 35), '中段关系转折(F35)必须被保活抽进画像上下文');
+
+        // 12.6 P1 #6 小补：401 鉴权错误直接早退不重试；429 遵守 Retry-After 重试成功
+        let calls401 = 0;
+        let got401 = false;
+        try {
+            await chatCompletion({
+                profile: { baseUrl: 'https://mock.local/v1', model: 'test-model', retries: 2 },
+                apiKey: 'bad',
+                messages: [{ role: 'user', content: 'hi' }],
+                fetchImpl: async () => {
+                    calls401++;
+                    return { ok: false, status: 401, headers: { get: () => null }, text: async () => '{"error":{"message":"invalid key"}}' };
+                }
+            });
+        } catch {
+            got401 = true;
+        }
+        assert.equal(got401, true);
+        assert.equal(calls401, 1, '401 鉴权错误应立即早退，不得白等重试');
+
+        let calls429 = 0;
+        const okAfter429 = await chatCompletion({
+            profile: { baseUrl: 'https://mock.local/v1', model: 'test-model', retries: 2 },
+            apiKey: 'ok',
+            messages: [{ role: 'user', content: 'hi' }],
+            fetchImpl: async () => {
+                calls429++;
+                if (calls429 === 1) {
+                    return { ok: false, status: 429, headers: { get: (k) => (k === 'retry-after' ? '0.05' : null) }, text: async () => '{"error":{"message":"rate limit"}}' };
+                }
+                return { ok: true, status: 200, headers: { get: () => null }, text: async () => JSON.stringify({ choices: [{ message: { content: 'retry-ok' } }] }) };
+            }
+        });
+        assert.equal(okAfter429, 'retry-ok');
+        assert.equal(calls429, 2, '429 限流应按 Retry-After 等待后重试成功');
+
+        console.log('[v1.2.0] cross-chat guard + wiki-only raw preserve + rollback unhide + blob GC + agent pagination + 429 backoff tests passed');
+    }
+
     vaultManager.dispose();
     console.log('[M2] ALL PIPELINE & ANTI-HALLUCINATION TESTS PASSED ✓');
 }

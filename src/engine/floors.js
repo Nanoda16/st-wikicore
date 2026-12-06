@@ -78,6 +78,147 @@ export function formatAutoHideRanges(ranges = []) {
         .join('、');
 }
 
+// 合并重叠或首尾相连的 0-based 区间 [{ startIdx, endIdx }]
+export function mergeIndexRanges(ranges = []) {
+    const normalized = (ranges || [])
+        .map((r) => {
+            const s = Math.max(0, Math.floor(Number(r?.startIdx ?? r?.[0] ?? -1)));
+            const e = Math.max(s, Math.floor(Number(r?.endIdx ?? r?.[1] ?? s)));
+            return s >= 0 ? { startIdx: s, endIdx: e, startFloor: s + 1, endFloor: e + 1 } : null;
+        })
+        .filter(Boolean)
+        .sort((a, b) => (a.startIdx - b.startIdx) || (a.endIdx - b.endIdx));
+
+    const out = [];
+    for (const cur of normalized) {
+        const last = out[out.length - 1];
+        if (!last || cur.startIdx > last.endIdx + 1) {
+            out.push({ ...cur });
+        } else if (cur.endIdx > last.endIdx) {
+            last.endIdx = cur.endIdx;
+            last.endFloor = last.endIdx + 1;
+        }
+    }
+    return out;
+}
+
+// 提取 >= keepHiddenBeforeIdx 的差额区间（回滚到更早版本时，只恢复多隐藏的那段，不碰新版本之前仍已编译的楼层，更不碰用户手动 /hide 的楼）
+export function extractRangesFrom(ranges = [], keepHiddenBeforeIdx = 0) {
+    const minIdx = Math.max(0, Math.floor(Number(keepHiddenBeforeIdx) || 0));
+    const merged = mergeIndexRanges(ranges);
+    const out = [];
+    for (const r of merged) {
+        if (r.endIdx < minIdx) continue;
+        const s = Math.max(r.startIdx, minIdx);
+        out.push({ startIdx: s, endIdx: r.endIdx, startFloor: s + 1, endFloor: r.endIdx + 1 });
+    }
+    return out;
+}
+
+// 在酒馆宿主中取消隐藏指定区间（只针对当前仍处于 is_system === true 的楼层，绝不误伤未隐藏楼）
+export async function applyUnhideRangesInHost(stContext, rawRanges = []) {
+    if (!stContext || !Array.isArray(stContext.chat) || stContext.chat.length === 0) {
+        return { ok: false, unhiddenCount: 0, ranges: [], method: 'no-context' };
+    }
+
+    const merged = mergeIndexRanges(rawRanges);
+    const actualRanges = [];
+    let unhiddenCount = 0;
+
+    for (const r of merged) {
+        const maxEnd = Math.min(stContext.chat.length - 1, r.endIdx);
+        let segStart = -1;
+        for (let i = r.startIdx; i <= maxEnd; i++) {
+            const msg = stContext.chat[i];
+            if (msg && typeof msg === 'object' && msg.is_system) {
+                if (segStart < 0) segStart = i;
+                unhiddenCount += 1;
+            } else if (segStart >= 0) {
+                actualRanges.push({ startIdx: segStart, endIdx: i - 1, startFloor: segStart + 1, endFloor: i });
+                segStart = -1;
+            }
+        }
+        if (segStart >= 0) {
+            actualRanges.push({ startIdx: segStart, endIdx: maxEnd, startFloor: segStart + 1, endFloor: maxEnd + 1 });
+        }
+    }
+
+    if (unhiddenCount === 0) {
+        return { ok: true, unhiddenCount: 0, ranges: [], method: 'noop' };
+    }
+
+    let method = 'direct-is-system';
+    let appliedByHostApi = false;
+
+    if (typeof stContext.hideChatMessageRange === 'function') {
+        try {
+            for (const r of actualRanges) {
+                await stContext.hideChatMessageRange(r.startIdx, r.endIdx, true);
+            }
+            method = 'hideChatMessageRange';
+            appliedByHostApi = true;
+        } catch (err) {
+            console.warn('[ST-WikiCore] hideChatMessageRange(unhide) 失败，回退降级路径:', err);
+        }
+    }
+
+    if (!appliedByHostApi && (typeof stContext.executeSlashCommandsWithOptions === 'function' || typeof stContext.executeSlashCommands === 'function')) {
+        try {
+            for (const r of actualRanges) {
+                const arg = r.startIdx === r.endIdx ? `${r.startIdx}` : `${r.startIdx}-${r.endIdx}`;
+                if (typeof stContext.executeSlashCommandsWithOptions === 'function') {
+                    await stContext.executeSlashCommandsWithOptions(`/unhide ${arg}`, { showOutput: false });
+                } else {
+                    await stContext.executeSlashCommands(`/unhide ${arg}`);
+                }
+            }
+            const allCleared = actualRanges.every((r) => {
+                for (let i = r.startIdx; i <= r.endIdx; i++) {
+                    if (stContext.chat[i]?.is_system) return false;
+                }
+                return true;
+            });
+            if (allCleared) {
+                method = 'slash-unhide';
+                appliedByHostApi = true;
+            }
+        } catch (err) {
+            console.warn('[ST-WikiCore] /unhide 命令执行失败，回退直接恢复:', err);
+        }
+    }
+
+    if (!appliedByHostApi) {
+        for (const r of actualRanges) {
+            for (let i = r.startIdx; i <= r.endIdx; i++) {
+                const msg = stContext.chat[i];
+                if (msg && typeof msg === 'object') {
+                    msg.is_system = false;
+                }
+                if (typeof document !== 'undefined') {
+                    const mesEl = document.querySelector(`.mes[mesid="${i}"]`);
+                    if (mesEl) mesEl.setAttribute('is_system', 'false');
+                }
+            }
+        }
+        try {
+            if (typeof stContext.saveChat === 'function') {
+                await stContext.saveChat();
+            } else if (typeof stContext.saveChatConditional === 'function') {
+                await stContext.saveChatConditional();
+            }
+        } catch (err) {
+            console.warn('[ST-WikiCore] 取消隐藏后 saveChat 失败:', err);
+        }
+    }
+
+    return {
+        ok: true,
+        unhiddenCount,
+        ranges: actualRanges,
+        method
+    };
+}
+
 // 在酒馆宿主中把已总结楼层设为隐藏态（兼容 ST 原生 hideChatMessageRange / /hide 命令 / 直接改 is_system + saveChat）
 export async function applyAutoHideInHost(stContext, { compiledThrough = 0, overlap = 4 } = {}) {
     if (!stContext || !Array.isArray(stContext.chat) || stContext.chat.length === 0) {

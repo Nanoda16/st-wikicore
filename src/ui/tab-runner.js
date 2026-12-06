@@ -333,6 +333,7 @@ export function createRunnerTab(app) {
                         </label>
                         <div class="wc-row">
                             <button type="button" class="wc-btn wc-btn-sm" id="wc-hide-compiled-now" ${compiledThrough <= 0 ? 'disabled' : ''}>立即隐藏已编译楼层</button>
+                            <button type="button" class="wc-btn wc-btn-sm" id="wc-unhide-plugin-btn" ${compiledThrough <= 0 ? 'disabled' : ''}>恢复插件隐藏的楼层</button>
                             <button type="button" class="wc-btn wc-btn-sm" data-action="toggle-cold">打开冷启动向导</button>
                         </div>
                     </div>
@@ -430,6 +431,18 @@ export function createRunnerTab(app) {
                 showToast('已编译且超出缓冲的楼层均已处于隐藏状态');
             } else {
                 showToast(`已隐藏 ${res.hiddenCount} 楼（保留最近 ${res.overlap} 楼原文缓冲）`);
+            }
+        });
+        compileSection.querySelector('#wc-unhide-plugin-btn').addEventListener('click', async () => {
+            const res = await app.jobQueue.unhideAllByWikicore();
+            if (!res.ok) {
+                showToast(res.reason || '恢复失败');
+                return;
+            }
+            if (res.unhiddenCount === 0) {
+                showToast(res.reason || '没有需要恢复的插件隐藏楼层');
+            } else {
+                showToast(`已恢复本插件隐藏的 ${res.unhiddenCount} 楼（不影响你手动 /hide 的楼层）`);
             }
         });
         compileSection.querySelector('#wc-wakelock').addEventListener('change', async (e) => {

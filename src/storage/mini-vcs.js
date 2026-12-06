@@ -1,6 +1,7 @@
 // 内容寻址版本库 Mini-VCS：SHA-256 Blob 去重、Commit 树、50ms 回滚、分支自动隔离与 0 楼自动建库
 
 import { createCharacterTemplate, serializePageMarkdown } from '../engine/markdown-ast.js';
+import { mergeIndexRanges } from '../engine/floors.js';
 
 const MAX_RETAINED_SNAPSHOTS = 12;
 
@@ -171,6 +172,7 @@ export class MiniVCS {
     async createCommit({
         vaultId = this.activeVaultId,
         parentId = this.activeHeadCommitId,
+        chatId = '',
         filesMap,
         floorRange = [0, 0],
         compiledThrough = 0,
@@ -179,6 +181,7 @@ export class MiniVCS {
         summary = '',
         lockedMap = {},
         changeset = null,
+        hiddenByWikicore = [],
         stagingVault = null,
         activate = true
     }) {
@@ -199,6 +202,7 @@ export class MiniVCS {
             commitId,
             vaultId,
             parentId: parentId || null,
+            chatId: String(chatId || ''),
             timestamp: Date.now(),
             floorRange,
             compiledThrough,
@@ -208,7 +212,8 @@ export class MiniVCS {
             tree,
             treeHash: computeTreeHash(tree),
             lockedMap,
-            changeset
+            changeset,
+            hiddenByWikicore: mergeIndexRanges(hiddenByWikicore)
         };
 
         await this.storage.set('commits', commitId, commit);
@@ -270,6 +275,41 @@ export class MiniVCS {
         await this.storage.set('commits', commitId, commit);
         this._emit({ type: 'star', commit });
         return commit;
+    }
+
+    // 记录本插件在某笔提交后自动隐藏过的楼层区间（供回滚取消隐藏与一键恢复使用，绝不碰用户手动 /hide 的楼层）
+    async recordHiddenRanges(commitId, ranges = []) {
+        if (!commitId || !Array.isArray(ranges) || ranges.length === 0) return null;
+        const commit = await this.getCommit(commitId);
+        if (!commit) return null;
+        commit.hiddenByWikicore = mergeIndexRanges([...(commit.hiddenByWikicore || []), ...ranges]);
+        await this.storage.set('commits', commitId, commit);
+        return commit.hiddenByWikicore;
+    }
+
+    // 汇总指定记忆库中本插件所有提交记录过的已隐藏区间
+    async getVaultHiddenRanges(vaultId = this.activeVaultId) {
+        if (!vaultId) return [];
+        const commits = await this.listVaultCommits(vaultId);
+        const all = [];
+        for (const c of commits) {
+            if (Array.isArray(c.hiddenByWikicore) && c.hiddenByWikicore.length) {
+                all.push(...c.hiddenByWikicore);
+            }
+        }
+        return mergeIndexRanges(all);
+    }
+
+    // 清空本插件在该记忆库上记录的已隐藏区间（一键恢复全部插件隐藏后调用）
+    async clearVaultHiddenRanges(vaultId = this.activeVaultId) {
+        if (!vaultId) return;
+        const commits = await this.listVaultCommits(vaultId);
+        for (const c of commits) {
+            if (Array.isArray(c.hiddenByWikicore) && c.hiddenByWikicore.length) {
+                c.hiddenByWikicore = [];
+                await this.storage.set('commits', c.commitId, c);
+            }
+        }
     }
 
     // 0 楼新聊天自动初始化 Vault（根据当前角色卡 name/description 与用户名生成初始骨架）
@@ -479,6 +519,42 @@ export class MiniVCS {
         }
         if (deleted > 0) this._emit({ type: 'commits-deleted', deleted });
         return deleted;
+    }
+
+    // 标记-清除式孤立 Blob 垃圾回收：
+    // 收集全部剩余 commit 的 tree 引用的 blob hash（以及显式保护的额外 hash），清除所有不可达孤立 blob。
+    async gcOrphanBlobs({ extraProtectedHashes = [] } = {}) {
+        const reachable = new Set(extraProtectedHashes || []);
+        const commitKeys = await this.storage.keys('commits');
+        for (const cid of commitKeys) {
+            const c = await this.storage.get('commits', cid);
+            if (c?.tree && typeof c.tree === 'object') {
+                for (const h of Object.values(c.tree)) {
+                    if (h) reachable.add(String(h));
+                }
+            }
+        }
+        const blobKeys = await this.storage.keys('blobs');
+        let removedCount = 0;
+        let removedBytes = 0;
+        for (const bk of blobKeys) {
+            if (reachable.has(bk)) continue;
+            try {
+                const val = await this.storage.get('blobs', bk);
+                if (typeof val === 'string') {
+                    removedBytes += val.length * 2;
+                } else if (val instanceof Uint8Array) {
+                    removedBytes += val.byteLength;
+                }
+            } catch { /* ignore */ }
+            await this.storage.del('blobs', bk);
+            removedCount += 1;
+        }
+        return {
+            removedCount,
+            removedBytes,
+            remainingCount: Math.max(0, blobKeys.length - removedCount)
+        };
     }
 
     async _pruneOldSnapshots(vaultId) {

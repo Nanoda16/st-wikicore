@@ -82,6 +82,18 @@ async function dispatchHttp({ url, method = 'GET', headers = {}, body = undefine
         const detail = json?.error?.message || json?.message || text.slice(0, 240) || `HTTP ${res.status}`;
         const err = new Error(`API 请求失败 (${res.status}): ${detail}`);
         err.status = res.status;
+        const retryAfterRaw = typeof res.headers?.get === 'function' ? res.headers.get('retry-after') : null;
+        if (retryAfterRaw) {
+            const sec = Number(retryAfterRaw);
+            if (Number.isFinite(sec) && sec > 0) {
+                err.retryAfterMs = Math.min(30000, Math.round(sec * 1000));
+            } else {
+                const dateMs = Date.parse(retryAfterRaw);
+                if (Number.isFinite(dateMs) && dateMs > Date.now()) {
+                    err.retryAfterMs = Math.min(30000, dateMs - Date.now());
+                }
+            }
+        }
         throw err;
     }
 
@@ -247,10 +259,17 @@ export async function chatCompletion({
                 delete payload.response_format;
                 continue;
             }
+            // 明确的鉴权/路径配置错误直接早退，避免无意义等待重试
+            if (err.status === 401 || err.status === 403 || err.status === 404) {
+                throw err;
+            }
             if (signal?.aborted || attempt >= maxRetries) {
                 throw err;
             }
-            await sleep(600 * Math.pow(2, attempt));
+            const delayMs = err.status === 429
+                ? (err.retryAfterMs || Math.min(20000, 2500 * Math.pow(2, attempt)))
+                : (600 * Math.pow(2, attempt));
+            await sleep(delayMs);
         }
     }
     throw lastErr || new Error('未知 API 调用错误');

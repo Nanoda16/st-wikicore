@@ -206,7 +206,7 @@ export function collectCharacterSynthesisContext(relPath, files = {}, { headFact
     }
     allFacts.sort((a, b) => (a.floor || 999999) - (b.floor || 999999));
 
-    // 头尾采样 + 中间含「约定/承诺/答应/保证/欠/师/拜/爱/关系」的线索保活，避免古早小约定被采丢
+    // 头尾采样 + 中段高信号转折保活（约定/关系转折/重大状态变动）+ 长中段等距抽样兜底，避免长线中段关键转折被漏掉
     let sampledFacts;
     if (allFacts.length <= headFacts + tailFacts + 6) {
         sampledFacts = allFacts;
@@ -214,10 +214,20 @@ export function collectCharacterSynthesisContext(relPath, files = {}, { headFact
         const head = allFacts.slice(0, headFacts);
         const tail = allFacts.slice(-tailFacts);
         const middle = allFacts.slice(headFacts, allFacts.length - tailFacts);
-        const promiseMiddle = middle
-            .filter((f) => /约定|承诺|答应|保证|赌约|欠|约好|下次|拜师|同意书|决裂|和解|同居|搬/.test(f.text))
-            .slice(-12);
-        sampledFacts = [...head, ...promiseMiddle, ...tail];
+        const keyMiddleRe = /约定|承诺|答应|保证|赌约|欠|约好|下次|拜师|同意书|决裂|和解|同居|搬|表白|亲吻|订婚|结婚|结盟|背叛|仇敌|身亡|去世|失踪|重伤|突破|晋升|离开|解除|真相|秘密|坦白|道歉/;
+        const pickedSet = new Set();
+        const keyMiddle = middle.filter((f) => keyMiddleRe.test(f.text)).slice(-16);
+        for (const f of keyMiddle) pickedSet.add(f);
+
+        // 若中段跨度超过 24 条，按等距均匀补抽最多 6 条里程碑覆盖无显式关键词的剧情过渡
+        if (middle.length > 24) {
+            const stride = Math.max(1, Math.floor(middle.length / 6));
+            for (let i = Math.floor(stride / 2); i < middle.length && pickedSet.size < 22; i += stride) {
+                pickedSet.add(middle[i]);
+            }
+        }
+        const mergedMiddle = middle.filter((f) => pickedSet.has(f));
+        sampledFacts = [...head, ...mergedMiddle, ...tail];
     }
 
     // 2. 收集其他人物页中对本角色的「人际关系」双向参考

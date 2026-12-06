@@ -61,6 +61,16 @@ export async function exportObsidianZipWithMeta(vcs, vaultManager, { includeRaw 
         commitId: head.commitId,
         compiledThrough: head.compiledThrough
     }));
+    zipEntries['wikicore-export.json'] = strToU8(JSON.stringify({
+        schema: 'st-wikicore-export-v1',
+        mode: includeRaw ? 'full' : 'wiki-only',
+        vaultId: head.vaultId || '',
+        commitId: head.commitId || '',
+        compiledThrough: Number(head.compiledThrough ?? 0),
+        wikiCount,
+        rawCount,
+        exportedAt: new Date().toISOString()
+    }, null, 2));
 
     const packed = zipSync(zipEntries, { level });
     // 拷贝为独立零偏移 Uint8Array，防止某些移动端 WebView 对共享 ArrayBuffer 视图读取异常
@@ -87,72 +97,123 @@ export async function exportObsidianZip(vcs, vaultManager, options = {}) {
     return res.bytes;
 }
 
-// 解包 Obsidian .zip，识别新增/修改/删除文件，走 StagingVault 体检并生成 import Commit
-export async function importObsidianZip(zipBytes, vcs, vaultManager) {
+function unpackZipForImport(zipBytes) {
     const u8 = zipBytes instanceof Uint8Array ? zipBytes : new Uint8Array(zipBytes);
     const entries = unzipSync(u8);
 
-    // 自动剥离可能存在的一层顶层包装文件夹（例如 "林雪-vault/wiki/..."）
+    // 自动剥离可能存在的一层顶层包装文件夹（例如 "角色-vault/wiki/..."）
     const rawPaths = Object.keys(entries).filter((p) => !p.endsWith('/') && !p.includes('__MACOSX/'));
     let stripPrefix = '';
     if (rawPaths.length > 0) {
         const firstSegs = new Set(rawPaths.map((p) => p.split('/')[0]));
         if (firstSegs.size === 1) {
             const candidate = Array.from(firstSegs)[0];
-            if (!['wiki', 'raw', 'index.md', 'log.md', 'AGENTS.md'].includes(candidate)) {
+            if (!['wiki', 'raw', 'index.md', 'log.md', 'AGENTS.md', 'wikicore-export.json'].includes(candidate)) {
                 stripPrefix = `${candidate}/`;
             }
         }
     }
 
+    let manifest = null;
     const incomingFiles = {};
+    let incomingRawCount = 0;
+    let incomingWikiCount = 0;
+
     for (const p of rawPaths) {
         const rel = (stripPrefix && p.startsWith(stripPrefix) ? p.slice(stripPrefix.length) : p)
             .replace(/\\/g, '/')
             .replace(/^\/+/, '');
+        if (rel === 'wikicore-export.json') {
+            try { manifest = JSON.parse(strFromU8(entries[p])); } catch { /* ignore */ }
+            continue;
+        }
         if (!rel.startsWith('wiki/') && !rel.startsWith('raw/')) {
             continue; // 跳过 index.md / log.md / AGENTS.md / .obsidian 等非源树文件
         }
         if (rel.includes('/.')) continue;
         incomingFiles[rel] = strFromU8(entries[p]);
+        if (rel.startsWith('raw/')) incomingRawCount += 1;
+        else if (rel.startsWith('wiki/')) incomingWikiCount += 1;
     }
 
+    const importMode = manifest?.mode === 'wiki-only' || incomingRawCount === 0 ? 'wiki-only' : 'full';
+    return { incomingFiles, incomingRawCount, incomingWikiCount, manifest, importMode };
+}
+
+// 导入前预演计算：识别是否「仅 Wiki 包」、默认自动保留当前 HEAD 的 raw/ 原文层，并返回精准 diff 供确认弹窗展示
+export async function previewObsidianZipImport(zipBytes, vcs, { preserveExistingRaw = 'auto' } = {}) {
+    const { incomingFiles, incomingRawCount, incomingWikiCount, manifest, importMode } = unpackZipForImport(zipBytes);
     const head = await vcs.getHeadCommit();
     const oldTree = head?.tree || {};
-    const diff = { added: [], modified: [], removed: [] };
+    const finalFiles = { ...incomingFiles };
 
-    for (const [rel, content] of Object.entries(incomingFiles)) {
+    const shouldPreserveRaw = preserveExistingRaw === true
+        || (preserveExistingRaw === 'auto' && incomingRawCount === 0);
+
+    let preservedRawCount = 0;
+    if (shouldPreserveRaw && head) {
+        const existingRawPaths = Object.keys(oldTree).filter((p) => p.startsWith('raw/') && !(p in finalFiles));
+        if (existingRawPaths.length > 0) {
+            const oldFiles = await vcs.readTreeFiles(head.tree);
+            for (const rp of existingRawPaths) {
+                if (typeof oldFiles[rp] === 'string') {
+                    finalFiles[rp] = oldFiles[rp];
+                    preservedRawCount += 1;
+                }
+            }
+        }
+    }
+
+    const diff = { added: [], modified: [], removed: [] };
+    for (const [rel, content] of Object.entries(finalFiles)) {
         const h = sha256HexSync(content);
         if (!oldTree[rel]) diff.added.push(rel);
         else if (oldTree[rel] !== h) diff.modified.push(rel);
     }
     for (const oldRel of Object.keys(oldTree)) {
-        if (!(oldRel in incomingFiles)) {
+        if (!(oldRel in finalFiles)) {
             diff.removed.push(oldRel);
         }
     }
+
+    return {
+        head,
+        finalFiles,
+        diff,
+        manifest,
+        importMode,
+        incomingWikiCount,
+        incomingRawCount,
+        preservedRawCount
+    };
+}
+
+// 解包 Obsidian .zip，识别新增/修改/删除文件（仅 Wiki 包默认自动保留 HEAD 现有 raw/ 原文），走 StagingVault 体检并生成 import Commit
+export async function importObsidianZip(zipBytes, vcs, vaultManager, { preserveExistingRaw = 'auto' } = {}) {
+    const preview = await previewObsidianZipImport(zipBytes, vcs, { preserveExistingRaw });
+    const { head, finalFiles, diff, preservedRawCount, importMode } = preview;
 
     // 影子库体检
     await vaultManager.init();
     const staging = vaultManager.createStagingVault();
     const rawHashes = {};
-    for (const [rel, content] of Object.entries(incomingFiles)) {
+    for (const [rel, content] of Object.entries(finalFiles)) {
         if (rel.startsWith('raw/')) rawHashes[rel] = sha256HexSync(content);
     }
-    vaultManager.loadFilesIntoVault(staging, incomingFiles, rawHashes);
+    vaultManager.loadFilesIntoVault(staging, finalFiles, rawHashes);
     const lintReport = staging.runLint(true);
 
     const commit = await vcs.createCommit({
         vaultId: head?.vaultId || vcs.activeVaultId || `vault_${Date.now().toString(36)}`,
         parentId: head?.commitId || null,
-        filesMap: incomingFiles,
+        filesMap: finalFiles,
         floorRange: head?.floorRange || [0, 0],
         compiledThrough: head?.compiledThrough || 0,
         source: 'import',
-        summary: `Obsidian ZIP 导入（+${diff.added.length} / ~${diff.modified.length} / -${diff.removed.length}）`,
+        summary: `Obsidian ZIP 导入（+${diff.added.length} / ~${diff.modified.length} / -${diff.removed.length}${preservedRawCount ? `，保留原 raw ${preservedRawCount} 份` : ''}）`,
         stagingVault: staging,
         activate: true
     });
 
-    return { commit, diff, lintReport };
+    return { commit, diff, lintReport, preservedRawCount, importMode };
 }

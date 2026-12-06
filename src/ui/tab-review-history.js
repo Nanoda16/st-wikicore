@@ -1,7 +1,7 @@
 // 页签 6：待审队列（红绿 Diff）、全库体检（wiki_lint + rp_lint + 小白X 冲突单）、版本时光机（<50ms 回滚）与 Obsidian .zip / 脱敏配置互通
 
 import { buildLegacyConflictChecklist, detectLegacyXiaoBaiXData } from '../migrate/cold-start.js';
-import { exportObsidianZipWithMeta, importObsidianZip } from '../storage/obsidian-zip.js';
+import { exportObsidianZipWithMeta, importObsidianZip, previewObsidianZipImport } from '../storage/obsidian-zip.js';
 import { runCombinedLint } from '../write-path/rp-lint.js';
 import { showToast } from './workspace-dialog.js';
 
@@ -476,18 +476,33 @@ export function createReviewHistoryTab(app) {
         const cleanBtn = document.createElement('div');
         cleanBtn.className = 'wc-row';
         cleanBtn.style.marginTop = '10px';
-        cleanBtn.innerHTML = '<button type="button" class="wc-btn wc-btn-danger" id="wc-clean-backups">清理未星标的旧备份（保留当前版本与星标）</button>';
+        cleanBtn.innerHTML = `
+            <button type="button" class="wc-btn wc-btn-danger" id="wc-clean-backups">清理未星标的旧备份（保留当前版本与星标）</button>
+            <button type="button" class="wc-btn" id="wc-gc-blobs">清理孤立存储块 (GC)</button>
+        `;
         histSec.appendChild(cleanBtn);
         cleanBtn.querySelector('#wc-clean-backups').addEventListener('click', async () => {
             const headNow = await app.vcs.getHeadCommit();
             if (!headNow) return;
             const all = await app.vcs.listVaultCommits(headNow.vaultId);
-            const targets = all.filter((c) => c.commitId !== headNow.commitId && !c.starTag).map((c) => c.commitId);
+            const pendingParentIds = new Set((app.jobQueue.reviews || []).map((r) => r.parentCommitId).filter(Boolean));
+            const targets = all
+                .filter((c) => c.commitId !== headNow.commitId && !c.starTag && !pendingParentIds.has(c.commitId))
+                .map((c) => c.commitId);
             if (!targets.length) { showToast('没有可清理的旧备份'); return; }
-            if (!window.confirm(`将删除 ${targets.length} 笔未星标的旧备份，只保留当前版本与星标备份。确定吗？`)) return;
+            if (!window.confirm(`将删除 ${targets.length} 笔未星标的旧备份，只保留当前版本、星标备份与待审依赖，并自动回收孤立存储块。确定吗？`)) return;
             const n = await app.vcs.deleteCommits(targets);
-            showToast(`已清理 ${n} 笔旧备份`);
+            const gc = await app.vcs.gcOrphanBlobs();
+            showToast(`已清理 ${n} 笔旧备份，回收 ${gc.removedCount} 个孤立块（${formatBytes(gc.removedBytes)}）`);
             renderReviewHistory(container);
+        });
+        cleanBtn.querySelector('#wc-gc-blobs').addEventListener('click', async () => {
+            const gc = await app.vcs.gcOrphanBlobs();
+            if (gc.removedCount === 0) {
+                showToast(`当前无孤立存储块（共 ${gc.remainingCount} 块有效）`);
+            } else {
+                showToast(`GC 完成：已回收 ${gc.removedCount} 个孤立块（约释放 ${formatBytes(gc.removedBytes)}）`);
+            }
         });
         histSec.querySelectorAll('[data-star]').forEach((b) => {
             b.addEventListener('click', async () => {
@@ -499,8 +514,10 @@ export function createReviewHistoryTab(app) {
             b.addEventListener('click', async () => {
                 const res = await app.vcs.checkoutCommit(b.dataset.rollback);
                 await app.persistMetadataPointer(app.vcs.buildMetadataPointer(res.commit));
+                const unhideRes = await app.jobQueue.unhideAfterRollback(res.commit);
                 app.syncStatus();
-                showToast(`已回滚至 ${res.commit.commitId.slice(0, 12)}（耗时 ${res.elapsedMs.toFixed(1)}ms）`);
+                const unhideNote = unhideRes?.unhiddenCount > 0 ? `，已恢复 ${unhideRes.unhiddenCount} 楼原文显示` : '';
+                showToast(`已回滚至 ${res.commit.commitId.slice(0, 12)}（耗时 ${res.elapsedMs.toFixed(1)}ms${unhideNote}）`);
                 renderReviewHistory(container);
             });
         });
@@ -605,16 +622,36 @@ export function createReviewHistoryTab(app) {
         histSec.querySelector('#wc-import-zip').addEventListener('click', () => zipInput.click());
         zipInput.addEventListener('change', async () => {
             const file = zipInput.files?.[0];
+            zipInput.value = '';
             if (!file) return;
             try {
                 const buf = new Uint8Array(await file.arrayBuffer());
-                const res = await importObsidianZip(buf, app.vcs, app.vaultManager);
+                const preview = await previewObsidianZipImport(buf, app.vcs, { preserveExistingRaw: 'auto' });
+                const totalIncoming = preview.incomingWikiCount + preview.incomingRawCount;
+                if (totalIncoming === 0) {
+                    showToast('该 ZIP 中未检测到 wiki/ 或 raw/ 目录，已取消导入', 'danger');
+                    return;
+                }
+                const lines = [
+                    `确认导入「${file.name}」？`,
+                    `变更预览：新增 +${preview.diff.added.length} / 修改 ~${preview.diff.modified.length} / 删除 -${preview.diff.removed.length}`
+                ];
+                if (preview.preservedRawCount > 0) {
+                    lines.push(`已识别为仅 Wiki 导出包，自动保留当前库中的 ${preview.preservedRawCount} 份 raw/ 聊天原文（不会丢失溯源）。`);
+                }
+                if (preview.diff.removed.length > 0) {
+                    const sampleRemoved = preview.diff.removed.slice(0, 6).join('\n  - ');
+                    lines.push(`将被移除的文件（${preview.diff.removed.length} 个）：\n  - ${sampleRemoved}${preview.diff.removed.length > 6 ? '\n  - …' : ''}`);
+                }
+                if (!window.confirm(lines.join('\n\n'))) return;
+
+                const res = await importObsidianZip(buf, app.vcs, app.vaultManager, { preserveExistingRaw: 'auto' });
                 await app.persistMetadataPointer(app.vcs.buildMetadataPointer(res.commit));
                 app.syncStatus();
-                showToast(`导入成功：+${res.diff.added.length} / ~${res.diff.modified.length} / -${res.diff.removed.length}`);
+                showToast(`导入成功：+${res.diff.added.length} / ~${res.diff.modified.length} / -${res.diff.removed.length}${res.preservedRawCount ? `（已保留 ${res.preservedRawCount} 份 raw）` : ''}`);
                 renderReviewHistory(container);
             } catch (err) {
-                showToast(`导入失败：${err.message}`);
+                showToast(`导入失败：${err.message}`, 'danger');
             }
         });
 

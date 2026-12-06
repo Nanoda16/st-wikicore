@@ -1,7 +1,13 @@
 // 持久化断点异步编译队列与待审队列管理（防切后台丢任务、支持暂停/继续/取消与 WakeLock）
 
 import { DEFAULT_PROMPTS } from '../config/defaults.js';
-import { totalFloors, applyAutoHideInHost, formatAutoHideRanges } from '../engine/floors.js';
+import {
+    totalFloors,
+    applyAutoHideInHost,
+    applyUnhideRangesInHost,
+    extractRangesFrom,
+    formatAutoHideRanges
+} from '../engine/floors.js';
 import { generateId, sha256HexSync } from '../storage/mini-vcs.js';
 import { chatCompletion } from './api-client.js';
 import {
@@ -130,6 +136,26 @@ export class CompileJobQueue {
         this._emit('log');
     }
 
+    _getCurrentChatId() {
+        const ctx = this.stContextProvider ? this.stContextProvider() : null;
+        if (!ctx) return '';
+        try {
+            if (typeof ctx.getCurrentChatId === 'function') {
+                return String(ctx.getCurrentChatId() || '');
+            }
+        } catch { /* ignore */ }
+        return String(ctx.chatId || ctx.chatMetadata?.chat_id || '');
+    }
+
+    _isSameChatAndVault(targetVaultId, targetChatId = '') {
+        if (targetVaultId && this.vcs.activeVaultId !== targetVaultId) return false;
+        if (targetChatId) {
+            const nowChatId = this._getCurrentChatId();
+            if (nowChatId && nowChatId !== targetChatId) return false;
+        }
+        return true;
+    }
+
     getState() {
         const activeVault = this.vcs.activeVaultId;
         const vaultJobs = activeVault ? this.jobs.filter((j) => !j.vaultId || j.vaultId === activeVault) : this.jobs;
@@ -250,12 +276,15 @@ export class CompileJobQueue {
         const s = Math.max(1, Number(startFloor) || 1);
         const e = Math.max(s, Number(endFloor) || s);
 
+        const curVaultId = this.vcs.activeVaultId;
+        const curChatId = this._getCurrentChatId();
         const newJobs = [];
         for (let cur = s; cur <= e; cur += step) {
             const batchEnd = Math.min(e, cur + step - 1);
             newJobs.push({
                 id: generateId('job'),
-                vaultId: this.vcs.activeVaultId,
+                vaultId: curVaultId,
+                chatId: curChatId,
                 startFloor: cur,
                 endFloor: batchEnd,
                 batchId: makeBatchId(cur, batchEnd),
@@ -315,7 +344,14 @@ export class CompileJobQueue {
 
         try {
             while (!this.isPaused) {
-                const nextJob = this.jobs.find((j) => j.status === 'pending');
+                const activeVaultId = this.vcs.activeVaultId;
+                const activeChatId = this._getCurrentChatId();
+                // 严禁跨聊天取任务：只执行属于当前激活记忆库与当前聊天的待处理批次
+                const nextJob = this.jobs.find((j) =>
+                    j.status === 'pending'
+                    && (!j.vaultId || j.vaultId === activeVaultId)
+                    && (!j.chatId || !activeChatId || j.chatId === activeChatId)
+                );
                 if (!nextJob) break;
 
                 nextJob.status = 'running';
@@ -330,6 +366,8 @@ export class CompileJobQueue {
                         endFloor: nextJob.endFloor,
                         messages,
                         source: nextJob.source,
+                        expectedVaultId: nextJob.vaultId || activeVaultId,
+                        expectedChatId: nextJob.chatId || activeChatId,
                         signal: this._abortController.signal
                     });
 
@@ -337,6 +375,7 @@ export class CompileJobQueue {
                     nextJob.elapsedMs = result.elapsedMs;
                     nextJob.summary = result.summary;
                     await this._persist();
+                    if (result.switchedContext) break;
                 } catch (err) {
                     if (this.isPaused) {
                         nextJob.status = 'paused';
@@ -366,6 +405,8 @@ export class CompileJobQueue {
         messages = [],
         source = 'auto',
         customChangeset = null,
+        expectedVaultId = null,
+        expectedChatId = '',
         signal = null
     }) {
         const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -377,6 +418,11 @@ export class CompileJobQueue {
         const head = await this.vcs.getHeadCommit();
         if (!head) {
             throw new Error('当前未初始化记忆库，请先初始化或启动冷启动向导');
+        }
+        const targetVaultId = expectedVaultId || head.vaultId;
+        const targetChatId = expectedChatId || this._getCurrentChatId();
+        if (!this._isSameChatAndVault(targetVaultId, targetChatId)) {
+            throw new Error('当前聊天已切换，取消执行旧聊天编译任务以防串库');
         }
 
         // Step 0：切出只读 raw/chats/fXXXX-YYYY.md，同时按自定义闭合标签过滤清洗文本供副模型抽取
@@ -479,44 +525,51 @@ export class CompileJobQueue {
         const elapsedMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
         const compiledThrough = Math.max(Number(head.compiledThrough || 0), endFloor);
 
-        if (gate.needsReview) {
-            // 绝不移动主库 HEAD！销毁影子实例，存入待审队列等待人工红绿 Diff 确认
+        // 落盘前硬校验：编译期间若切换了聊天，绝不激活旧库、绝不写新聊天的 chatMetadata、绝不隐藏新聊天的楼层；
+        // 把成果安全封存至原 vault 的待审队列，切回原聊天后一键合入不浪费 API 费用。
+        const switchedContext = !this._isSameChatAndVault(targetVaultId, targetChatId);
+        if (gate.needsReview || switchedContext) {
+            // 绝不移动主库 HEAD！销毁影子实例，存入原库待审队列等待人工确认
             staging.dispose();
+            const reasons = switchedContext
+                ? ['编译期间检测到已切换聊天，为防串库已安全封存至原聊天待审队列', ...(gate.reasons || [])]
+                : gate.reasons;
             const reviewItem = {
                 id: generateId('rev'),
                 vaultId: head.vaultId,
+                chatId: targetChatId,
                 parentCommitId: head.commitId,
                 batchId,
                 floorRange: [startFloor, endFloor],
                 compiledThrough,
                 source,
                 createdAt: Date.now(),
-                reasons: gate.reasons,
+                reasons,
                 lintReport: combinedLint,
                 fileDiffs: merged.fileDiffs,
-                // 不再保存整库快照 nextFiles：待审只需差异（before/after），
-                // 整库快照既让持久化膨胀、审核页卡顿，又是乱序审批整页覆盖的根源。
                 protectedLogs: merged.protectedLogs,
                 changeset
             };
             this.reviews.unshift(reviewItem);
             await this._persist();
-            this._pushLog(`[${batchId}] 命中审核规则，已转入【待审队列】（${gate.reasons[0]}）`);
+            this._pushLog(`[${batchId}] ${switchedContext ? '检测到聊天已切换，已安全封存至原库待审（未改动当前聊天）' : `命中审核规则，已转入【待审队列】（${reasons[0]}）`}`);
             this._emit('review-added');
             return {
                 queuedForReview: true,
+                switchedContext,
                 reviewItem,
                 lintReport: combinedLint,
                 protectedLogs: merged.protectedLogs,
                 elapsedMs,
-                summary: `待人工审核：${gate.reasons[0]}`
+                summary: switchedContext ? '已切聊安全转待审' : `待人工审核：${reasons[0]}`
             };
         }
 
-        // 无高风险 & 0 ERROR：自动晋升 StagingVault -> MainVault，生成新 Commit 与二进制快照
+        // 无高风险 & 0 ERROR & 仍在同一聊天：自动晋升 StagingVault -> MainVault，生成新 Commit 与二进制快照
         const commit = await this.vcs.createCommit({
             vaultId: head.vaultId,
             parentId: head.commitId,
+            chatId: targetChatId,
             filesMap: merged.nextFiles,
             floorRange: [startFloor, endFloor],
             compiledThrough,
@@ -527,10 +580,12 @@ export class CompileJobQueue {
             activate: true
         });
 
-        if (typeof this._onCommitPersisted === 'function') {
-            await this._onCommitPersisted(commit);
+        if (this._isSameChatAndVault(targetVaultId, targetChatId)) {
+            if (typeof this._onCommitPersisted === 'function') {
+                await this._onCommitPersisted(commit);
+            }
+            await this._autoHideAfterCompile(commit, batchId, { targetVaultId, targetChatId });
         }
-        await this._autoHideAfterCompile(commit, batchId);
         this._pushLog(`[${batchId}] 编译完成并自动入库（${elapsedMs}ms，变更 ${merged.fileDiffs.length} 个文件）`);
         return {
             queuedForReview: false,
@@ -551,6 +606,9 @@ export class CompileJobQueue {
         const idx = this.reviews.findIndex((r) => r.id === reviewId);
         if (idx < 0) throw new Error('待审项不存在');
         const rev = this.reviews[idx];
+        if (rev.vaultId && this.vcs.activeVaultId && rev.vaultId !== this.vcs.activeVaultId) {
+            throw new Error('该待审项属于其他聊天记忆库，请先切回对应聊天后再审批合入');
+        }
 
         if (!force) {
             const earlier = this.reviews.filter((r) => r.id !== reviewId
@@ -599,6 +657,7 @@ export class CompileJobQueue {
         const commit = await this.vcs.createCommit({
             vaultId: rev.vaultId || head?.vaultId,
             parentId: head?.commitId || rev.parentCommitId,
+            chatId: rev.chatId || this._getCurrentChatId(),
             filesMap: finalFiles,
             floorRange: rev.floorRange,
             compiledThrough: Math.max(Number(head?.compiledThrough || 0), Number(rev.compiledThrough || 0)),
@@ -615,16 +674,22 @@ export class CompileJobQueue {
         if (typeof this._onCommitPersisted === 'function') {
             await this._onCommitPersisted(commit);
         }
-        await this._autoHideAfterCompile(commit, rev.batchId);
+        await this._autoHideAfterCompile(commit, rev.batchId, {
+            targetVaultId: commit.vaultId,
+            targetChatId: commit.chatId || this._getCurrentChatId()
+        });
         this._pushLog(`已审批合入 ${rev.batchId}`);
         this._emit('review-resolved');
         return commit;
     }
 
-    // 编译/审批落盘后，按开关自动隐藏已总结且超出 overlap 缓冲的旧楼层（对应酒馆 /hide）
-    async _autoHideAfterCompile(commit, label = '') {
+    // 编译/审批落盘后，按开关自动隐藏已总结且超出 overlap 缓冲的旧楼层（对应酒馆 /hide）并记账
+    async _autoHideAfterCompile(commit, label = '', { targetVaultId = null, targetChatId = '' } = {}) {
         const settings = this.settingsStore.get();
         if (settings?.runner?.autoHideCompiledFloors === false) return null;
+        if (!this._isSameChatAndVault(targetVaultId || commit?.vaultId, targetChatId || commit?.chatId || '')) {
+            return null;
+        }
         const compiledThrough = Number(commit?.compiledThrough ?? 0);
         if (compiledThrough <= 0) return null;
         const stContext = this.stContextProvider ? this.stContextProvider() : null;
@@ -633,6 +698,9 @@ export class CompileJobQueue {
         try {
             const res = await applyAutoHideInHost(stContext, { compiledThrough, overlap });
             if (res.ok && res.hiddenCount > 0) {
+                if (commit?.commitId) {
+                    await this.vcs.recordHiddenRanges(commit.commitId, res.ranges);
+                }
                 const rangeText = formatAutoHideRanges(res.ranges);
                 const prefix = label ? `[${label}] ` : '';
                 this._pushLog(`${prefix}已自动隐藏 ${res.hiddenCount} 楼（酒馆 ${rangeText}，保留最近 ${overlap} 楼原文缓冲）`);
@@ -658,9 +726,48 @@ export class CompileJobQueue {
         const overlap = Math.max(0, Number(this.settingsStore.get()?.injection?.overlap ?? 4));
         const res = await applyAutoHideInHost(stContext, { compiledThrough, overlap });
         if (res.ok && res.hiddenCount > 0) {
+            await this.vcs.recordHiddenRanges(head.commitId, res.ranges);
             this._pushLog(`手动隐藏已编译楼层：共 ${res.hiddenCount} 楼（酒馆 ${formatAutoHideRanges(res.ranges)}，保留最近 ${overlap} 楼缓冲）`);
         }
         return { ...res, overlap };
+    }
+
+    // 时光机回滚到更早版本时，自动取消本插件超出新 compiledThrough-overlap 的差额隐藏，防止 Wiki 与原文两头盲区
+    async unhideAfterRollback(targetCommit) {
+        if (!targetCommit?.vaultId) return { ok: true, unhiddenCount: 0, ranges: [] };
+        const stContext = this.stContextProvider ? this.stContextProvider() : null;
+        if (!stContext || !Array.isArray(stContext.chat)) return { ok: false, unhiddenCount: 0, ranges: [] };
+        const pluginHidden = await this.vcs.getVaultHiddenRanges(targetCommit.vaultId);
+        if (!pluginHidden.length) return { ok: true, unhiddenCount: 0, ranges: [] };
+        const overlap = Math.max(0, Number(this.settingsStore.get()?.injection?.overlap ?? 4));
+        const keepHiddenBeforeIdx = Math.max(0, Number(targetCommit.compiledThrough || 0) - overlap);
+        const deltaRanges = extractRangesFrom(pluginHidden, keepHiddenBeforeIdx);
+        if (!deltaRanges.length) return { ok: true, unhiddenCount: 0, ranges: [] };
+        const res = await applyUnhideRangesInHost(stContext, deltaRanges);
+        if (res.ok && res.unhiddenCount > 0) {
+            this._pushLog(`回滚联动：已自动恢复 ${res.unhiddenCount} 楼原文显示（酒馆 ${formatAutoHideRanges(res.ranges)}）`);
+        }
+        return res;
+    }
+
+    // 一键撤销本插件在当前聊天中造成的全部隐藏（绝不碰用户手动 /hide 的楼层）
+    async unhideAllByWikicore() {
+        const vaultId = this.vcs.activeVaultId;
+        if (!vaultId) return { ok: false, unhiddenCount: 0, ranges: [], reason: '当前聊天未绑定记忆库' };
+        const stContext = this.stContextProvider ? this.stContextProvider() : null;
+        if (!stContext || !Array.isArray(stContext.chat)) {
+            return { ok: false, unhiddenCount: 0, ranges: [], reason: '未检测到酒馆聊天上下文' };
+        }
+        const pluginHidden = await this.vcs.getVaultHiddenRanges(vaultId);
+        if (!pluginHidden.length) {
+            return { ok: true, unhiddenCount: 0, ranges: [], reason: '本插件尚未隐藏过当前聊天的楼层' };
+        }
+        const res = await applyUnhideRangesInHost(stContext, pluginHidden);
+        await this.vcs.clearVaultHiddenRanges(vaultId);
+        if (res.ok && res.unhiddenCount > 0) {
+            this._pushLog(`已恢复本插件隐藏的全部 ${res.unhiddenCount} 楼（酒馆 ${formatAutoHideRanges(res.ranges)}）`);
+        }
+        return res;
     }
 
     // 独立预算整理（与批次写入完全分离）：把超预算人物页的最旧事实无损搬到归档页，

@@ -348,6 +348,13 @@ export class ReadPipeline {
                 return { bypassed: true };
             }
 
+            // 防切换聊天竞态串库：若当前聊天元数据明确指向另一记忆库，说明切聊尚未完成绑定，本轮安全跳过注入
+            const expectedVaultId = stContext?.chatMetadata?.wikicore?.vaultId;
+            if (expectedVaultId && this.vcs?.activeVaultId && expectedVaultId !== this.vcs.activeVaultId) {
+                this._emitStage(null, 'waiting', { bypassed: true });
+                return { bypassed: true, reason: 'vault-mismatch' };
+            }
+
             const lastUserMsg = [...chat].reverse().find((m) => m?.is_user);
             const queryText = lastUserMsg?.mes || chat[chat.length - 1]?.mes || '';
 

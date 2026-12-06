@@ -15,7 +15,7 @@ import { createWikiEditorTab } from './src/ui/tab-wiki-editor.js';
 import { mountExtensionDrawer } from './src/ui/extension-drawer.js';
 import { mountSendStatusBar } from './src/ui/send-status-bar.js';
 import { mountTopPill, registerNativeQuickReply } from './src/ui/top-pill.js';
-import { WorkspaceDialog } from './src/ui/workspace-dialog.js';
+import { WorkspaceDialog, showToast } from './src/ui/workspace-dialog.js';
 import { CompileJobQueue } from './src/write-path/job-queue.js';
 import { totalFloors } from './src/engine/floors.js';
 
@@ -104,6 +104,7 @@ export async function bootstrapWikiCoreApp({
     jobQueue.bindVisibilityRecovery();
 
     let needsColdStart = false;
+    let chatBindGen = 0; // 切聊代次锁：快速连续切换聊天时丢弃过期绑定，防并发重建 WASM 互踩
 
     const app = {
         storage,
@@ -179,6 +180,7 @@ export async function bootstrapWikiCoreApp({
             app.workspace?.applyTheme(settings.theme);
         },
         async handleChatChanged() {
+            const myGen = ++chatBindGen;
             app.sendStatusBar?.reset();
             const msgs = getMessages();
             const validFloors = totalFloors(msgs); // 含 /hide 楼：楼层口径统一为 chat 数组位置
@@ -191,10 +193,19 @@ export async function bootstrapWikiCoreApp({
                 characterName: charInfo.characterName,
                 characterDescription: charInfo.characterDescription,
                 userName: charInfo.userName,
-                persistMetadata: persistMetadataPointer
+                persistMetadata: async (pointer) => {
+                    if (myGen !== chatBindGen) return;
+                    await persistMetadataPointer(pointer);
+                }
             });
+            if (myGen !== chatBindGen) {
+                return { status: 'stale-superseded' };
+            }
             needsColdStart = res.status === 'needs-cold-start';
             await app.syncStatus();
+            if (myGen !== chatBindGen) {
+                return { status: 'stale-superseded' };
+            }
             app.workspace?.refreshActiveTab();
             return res;
         }
@@ -335,6 +346,21 @@ export async function bootstrapWikiCoreApp({
             onMsgMutate();
         };
 
+        const onMsgDeleted = async (deletedArg) => {
+            try {
+                const head = await vcs.getHeadCommit();
+                const compiledThrough = Number(head?.compiledThrough ?? 0);
+                const nowTotal = totalFloors(getMessages());
+                const deletedIdx = typeof deletedArg === 'number' ? deletedArg : -1;
+                if (compiledThrough > 0 && (nowTotal < compiledThrough || (deletedIdx >= 0 && deletedIdx < compiledThrough))) {
+                    const hint = `检测到已编译旧楼被删除（当前 ${nowTotal} 楼，原已编至 F${compiledThrough}），楼层编号可能已偏移，建议重编受影响区间或去时光机回滚。`;
+                    jobQueue._pushLog(`⚠ ${hint}`);
+                    showToast(hint, 'warn');
+                }
+            } catch { /* ignore */ }
+            onMsgMutate();
+        };
+
         if (et.CHAT_CHANGED) es.on(et.CHAT_CHANGED, onChatChange);
         if (et.GENERATION_STARTED) es.on(et.GENERATION_STARTED, onGenStart);
         if (et.STREAM_TOKEN_RECEIVED) es.on(et.STREAM_TOKEN_RECEIVED, onStreamToken);
@@ -342,7 +368,7 @@ export async function bootstrapWikiCoreApp({
         if (et.GENERATION_STOPPED) es.on(et.GENERATION_STOPPED, onGenStopped);
         if (et.MESSAGE_RECEIVED) es.on(et.MESSAGE_RECEIVED, onMsgReceived);
         if (et.MESSAGE_EDITED) es.on(et.MESSAGE_EDITED, onMsgMutate);
-        if (et.MESSAGE_DELETED) es.on(et.MESSAGE_DELETED, onMsgMutate);
+        if (et.MESSAGE_DELETED) es.on(et.MESSAGE_DELETED, onMsgDeleted);
         if (et.MESSAGE_SWIPED) es.on(et.MESSAGE_SWIPED, onMsgMutate);
     }
 

@@ -1775,6 +1775,52 @@ async function run() {
         console.log('[v1.2.1] GC write-lock + independent hidden ledger + mid-floor delete anchor + binding bypass tests passed');
     }
 
+    // 14. v1.2.2 全库体检防 STALE_RELATION 死循环误报 + 维护助手 delete_page 工具回归测试
+    {
+        const { runRpLint } = await import('../src/write-path/rp-lint.js');
+        const { WikiAgentTools } = await import('../src/agent/wiki-agent.js');
+
+        // 老熟人停在 F100 且 F100 之后事实中未再登场 -> 不得误报 STALE_RELATION
+        const quietOldChar = [
+            '---', 'title: 沈青', 'category: character', 'status: alive', '---', '',
+            '## 人际关系', '- [[顾长风]]：少年同门（F100）', '- [[苏晚晴]]：同门师姐（F100）', '',
+            '## 已知事实', '- [F100] 与顾长风、苏晚晴在后山练剑', '- [F320] 与苏晚晴同赴北境查案', ''
+        ].join('\n');
+        const rpRes = runRpLint({ nextFiles: { 'wiki/characters/沈青.md': quietOldChar } });
+        const staleList = rpRes.issues.filter((i) => i.code === 'STALE_RELATION');
+        assert.equal(staleList.length, 1, '仅后续再次登场的苏晚晴应报 STALE_RELATION，久未登场的顾长风不得误报');
+        assert.ok(staleList[0].detail.includes('苏晚晴'));
+
+        // 近期已综合刷新（synthesized_through 距最新事实 < 60） -> 不再重复报 STALE_RELATION
+        const synthFreshChar = quietOldChar.replace('status: alive', 'status: alive\nsynthesized_through: 310');
+        const rpFresh = runRpLint({ nextFiles: { 'wiki/characters/沈青.md': synthFreshChar } });
+        assert.equal(rpFresh.issues.filter((i) => i.code === 'STALE_RELATION').length, 0, '刚做过综合刷新的角色页不应再误报 STALE_RELATION');
+
+        // 维护助手 delete_page：允许删除普通孤立词条，严禁删除 _meta 核心页或锁定页
+        let savedPatch = null;
+        const delTools = new WikiAgentTools({
+            vaultManager: {
+                listPages: () => [
+                    { title: '无名杂役', category: 'character', relPath: 'wiki/characters/无名杂役.md' },
+                    { title: '世界观与既定铁律', category: '_meta', relPath: 'wiki/_meta/canon.md' }
+                ]
+            },
+            getHeadFiles: async () => ({
+                'wiki/characters/无名杂役.md': '---\ntitle: 无名杂役\ncategory: character\n---\n\n## 已知事实\n- 端过一次茶\n',
+                'wiki/_meta/canon.md': '---\ntitle: 世界观与既定铁律\ncategory: _meta\n---\n\n## 核心世界观\n- 规则\n'
+            }),
+            saveFiles: async (patch) => { savedPatch = patch; },
+            permission: 'auto'
+        });
+        const denyMeta = await delTools.run('delete_page', { page: '世界观与既定铁律', reason: '误删测试' });
+        assert.equal(denyMeta.ok, false, '绝不允许删除 wiki/_meta/ 核心元数据页');
+        const okDel = await delTools.run('delete_page', { page: '无名杂役', reason: '一次性路人孤立页' });
+        assert.equal(okDel.ok, true);
+        assert.equal(savedPatch?.['wiki/characters/无名杂役.md'], null, 'delete_page 应向 saveFiles 写入 null 以移除词条');
+
+        console.log('[v1.2.2] STALE_RELATION anti-loop + agent delete_page tests passed');
+    }
+
     vaultManager.dispose();
     console.log('[M2] ALL PIPELINE & ANTI-HALLUCINATION TESTS PASSED ✓');
 }

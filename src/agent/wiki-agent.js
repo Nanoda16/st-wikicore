@@ -24,6 +24,7 @@ export const AGENT_SYSTEM_PROMPT = `你是 WikiCore 的 Wiki 维护助手，负�
 - replace_text：{"tool":"replace_text","args":{"page":"标题或路径","oldText":"原文片段","newText":"替换文本"}}，精确替换单处文本。
 - edit_section：{"tool":"edit_section","args":{"page":"标题或路径","heading":"已知事实","content":"新正文"}}，整节重写。
 - delete_bullets：{"tool":"delete_bullets","args":{"page":"标题或路径","heading":"已知事实","matchText":"匹配文本"}}，删除包含该文本的条目行。
+- delete_page：{"tool":"delete_page","args":{"page":"标题或路径","reason":"删除原因"}}，删除确认无用的孤立路人页或重复碎片页，不可删 _meta 核心页或锁定页。
 
 规则：
 1. 核对事实正误只认 read_raw 读到的原始楼层，不凭印象脑补。
@@ -62,7 +63,7 @@ if (obj && typeof obj.tool === 'string') return { tool: obj.tool, args: obj.args
 return null;
 }
 
-export const AGENT_WRITE_TOOLS = Object.freeze(['replace_text', 'edit_section', 'delete_bullets']);
+export const AGENT_WRITE_TOOLS = Object.freeze(['replace_text', 'edit_section', 'delete_bullets', 'delete_page']);
 
 /**
 * 工具执行器：deps 由宿主注入。
@@ -119,6 +120,7 @@ case 'read_raw': return this._readRaw(args);
 case 'replace_text':
 case 'edit_section':
 case 'delete_bullets':
+case 'delete_page':
 return this._write(tool, args);
 default:
 return { ok: false, text: `未知工具：${tool}`};
@@ -260,6 +262,9 @@ const files0 = await this._headFiles();
         }
         const { page, error } = this._computeWrite(tool, args, baseContent);
         if (error) return { ok: false, text: error };
+        if (tool === 'delete_page' && (page.relPath.startsWith('wiki/_meta/') || !page.relPath.startsWith('wiki/'))) {
+            return { ok: false, text: `禁止删除核心元数据页：${page.relPath}` };
+        }
         const built = buildEditedContent(tool, args, baseContent);
 if (built.error) return { ok: false, text: built.error};
 const preview = built.preview;
@@ -316,6 +321,10 @@ return { ok: true, text: `已放弃对「${pending.pageTitle}」的修改：${pe
 /** 纯函数：按写入工具把页面内容算出新版本 + 人类可读预览（可单测）。 */
 export function buildEditedContent(tool, args, oldContent) {
 const parsed = parsePageMarkdown(oldContent);
+if (tool === 'delete_page') {
+    const reason = String(args.reason || '清理孤立或重复词条').trim();
+    return { newContent: null, preview: `删除词条页：${reason}` };
+}
 if (tool === 'replace_text') {
 const oldText = String(args.oldText || '');
 const newText = String(args.newText || '');

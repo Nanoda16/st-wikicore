@@ -51,8 +51,10 @@ export function runRpLint({
         }
     }
 
-    // 1.5 关系过时检测：人物页事实已推进很远，但某条人际关系还停在很早的楼层，
-    // 多半是渐进发展没被抽取成 set_relation（只警告、不阻塞；可让维护助手对照原文修正）
+    // 1.5 关系过时检测：人物页事实已推进很远，但某条人际关系还停在很早的楼层。
+    // 防误报规则（与 profile-synthesizer 保持一致）：
+    // - 近期刚做过人物画像综合刷新（synthesized_through 距最新事实 < 60 楼）不重复误报；
+    // - 关系对象在停滞楼层之后从未在本页事实里再次出现过（久未登场的老熟人），不误报。
     for (const [relPath, content] of Object.entries(nextFiles)) {
         if (!relPath.startsWith('wiki/characters/') || !relPath.endsWith('.md')) continue;
         const pid = normalizePageId(relPath);
@@ -65,15 +67,29 @@ export function runRpLint({
             const m = s.match(/\[F(\d+)/) || s.match(/[（(]F(\d+)[）)]/) || s.match(/#F(\d+)/);
             return m ? Number(m[1]) : null;
         };
-        const factFloors = parseSectionBullets(factSec.content).map(floorOf).filter((n) => n != null);
+        const factBullets = parseSectionBullets(factSec.content);
+        const factFloors = factBullets.map(floorOf).filter((n) => n != null);
         if (!factFloors.length) continue;
         const maxFactFloor = Math.max(...factFloors);
+        const synthThrough = Number(parsed.frontmatter?.extra?.synthesized_through || 0);
+        if (synthThrough > 0 && maxFactFloor - synthThrough < 60) continue;
+
         for (const bullet of parseSectionBullets(relSec.content)) {
             const f = floorOf(bullet);
-            if (f != null && maxFactFloor - f >= 150) {
-                addIssue('WARNING', 'STALE_RELATION', pid,
-                    `人际关系「${bullet.slice(0, 40)}」停在 F${f}，但本页事实已到 F${maxFactFloor}，关系可能早已变化（渐进发展常被漏记，可用维护助手对照原文核对）`);
+            if (f == null || maxFactFloor - f < 150) continue;
+            const tm = String(bullet).match(/\[\[([^\]|]+)(?:\|[^\]]+)?\]\]/);
+            const targetName = tm ? tm[1].trim() : '';
+            if (targetName) {
+                const seenAny = factBullets.some((fb) => fb.includes(targetName));
+                const seenLater = factBullets.some((fb) => {
+                    const ff = floorOf(fb);
+                    return ff != null && ff > f + 20 && fb.includes(targetName);
+                });
+                // 若在早期事实里确实出现过此人，但 f 楼之后从未再登场，说明是久未碰面的老熟人，不误报过时
+                if (seenAny && !seenLater) continue;
             }
+            addIssue('WARNING', 'STALE_RELATION', pid,
+                `人际关系「${bullet.slice(0, 40)}」停在 F${f}，但本页事实已到 F${maxFactFloor}，建议对照原文核实并同步更新末尾楼层号`);
         }
     }
 

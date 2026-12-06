@@ -1,0 +1,395 @@
+// 页签 6：待审队列（红绿 Diff）、全库体检（wiki_lint + rp_lint + 小白X 冲突单）、版本时光机（<50ms 回滚）与 Obsidian .zip / 脱敏配置互通
+
+import { buildLegacyConflictChecklist, detectLegacyXiaoBaiXData } from '../migrate/cold-start.js';
+import { exportObsidianZip, importObsidianZip } from '../storage/obsidian-zip.js';
+import { runCombinedLint } from '../write-path/rp-lint.js';
+import { showToast } from './workspace-dialog.js';
+
+function esc(s) {
+    return String(s ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+}
+
+function renderLineDiff(before, after) {
+    const oldLines = String(before || '').split('\n');
+    const newLines = String(after || '').split('\n');
+    const oldSet = new Set(oldLines);
+    const newSet = new Set(newLines);
+    const rows = [];
+
+    for (const l of oldLines) {
+        if (!newSet.has(l) && l.trim() !== '') {
+            rows.push(`<div class="wc-diff-line wc-diff-del">- ${esc(l)}</div>`);
+        }
+    }
+    for (const l of newLines) {
+        if (!oldSet.has(l) && l.trim() !== '') {
+            rows.push(`<div class="wc-diff-line wc-diff-add">+ ${esc(l)}</div>`);
+        }
+    }
+    return rows.join('') || '<div class="wc-diff-line wc-muted">（仅空白或顺序微调）</div>';
+}
+
+function triggerDownload(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export function createReviewHistoryTab(app) {
+    let lastLintReport = null;
+
+    return async function renderReviewHistory(container) {
+        const settings = app.settingsStore.get();
+        const revPolicy = settings.review.policy;
+        const flags = settings.review.riskFlags;
+        const qState = app.jobQueue.getState();
+        const head = await app.vcs.getHeadCommit();
+        const history = head ? await app.vcs.getHistory(head.commitId, 40) : [];
+
+        container.innerHTML = '';
+
+        // 1. 审核拦截风控策略
+        const policySec = document.createElement('section');
+        policySec.className = 'wc-section';
+        policySec.innerHTML = `
+            <div class="wc-section-head">
+                <h3 class="wc-section-title">审核拦截风控策略</h3>
+            </div>
+            <div class="wc-segmented" role="group" aria-label="审核策略">
+                <button type="button" class="wc-seg-btn" data-rpol="auto" aria-pressed="${revPolicy === 'auto'}">全自动静默入库</button>
+                <button type="button" class="wc-seg-btn" data-rpol="risk" aria-pressed="${revPolicy === 'risk'}">仅拦截高风险变更</button>
+                <button type="button" class="wc-seg-btn" data-rpol="always" aria-pressed="${revPolicy === 'always'}">每批均需人工审批</button>
+            </div>
+            ${revPolicy === 'risk' ? `
+                <div class="wc-row">
+                    <label class="wc-check-row"><input type="checkbox" data-rflag="deathOrMissing" ${flags.deathOrMissing ? 'checked' : ''} /><span>死亡/失踪</span></label>
+                    <label class="wc-check-row"><input type="checkbox" data-rflag="secretChanged" ${flags.secretChanged ? 'checked' : ''} /><span>核心秘密变更</span></label>
+                    <label class="wc-check-row"><input type="checkbox" data-rflag="relationFlip" ${flags.relationFlip ? 'checked' : ''} /><span>关系敌友反转</span></label>
+                    <label class="wc-check-row"><input type="checkbox" data-rflag="shrinkOver30" ${flags.shrinkOver30 ? 'checked' : ''} /><span>单页缩水 >30%</span></label>
+                    <label class="wc-check-row"><input type="checkbox" data-rflag="conflictAlert" ${flags.conflictAlert ? 'checked' : ''} /><span>设定冲突告警</span></label>
+                </div>
+            ` : ''}
+        `;
+        policySec.querySelectorAll('[data-rpol]').forEach((b) => {
+            b.addEventListener('click', async () => {
+                await app.settingsStore.setPath('review.policy', b.dataset.rpol);
+                renderReviewHistory(container);
+            });
+        });
+        policySec.querySelectorAll('[data-rflag]').forEach((cb) => {
+            cb.addEventListener('change', (e) => {
+                app.settingsStore.setPath(`review.riskFlags.${cb.dataset.rflag}`, e.target.checked);
+            });
+        });
+        container.appendChild(policySec);
+
+        // 2. 红绿 Diff 待审列表
+        const revSec = document.createElement('section');
+        revSec.className = 'wc-section';
+        revSec.innerHTML = `
+            <div class="wc-section-head">
+                <h3 class="wc-section-title">待审变更队列（${qState.reviews.length}）</h3>
+            </div>
+            ${qState.reviews.length === 0 ? '<div class="wc-muted">当前没有待审批的高风险变更。</div>' : ''}
+        `;
+
+        // 按楼层从早到晚展示：审批有强制顺序（见 approveReview），界面顺序必须与之一致，
+        // 不能再用队列的 unshift 倒序诱导用户先批晚批次
+        const sortedReviews = [...qState.reviews].sort((a, b) => Number(a.floorRange?.[0] ?? 0) - Number(b.floorRange?.[0] ?? 0));
+        for (const rev of sortedReviews) {
+            const box = document.createElement('div');
+            box.className = 'wc-section-block';
+            box.innerHTML = `
+                <div class="wc-section-head">
+                    <div>
+                        <strong class="wc-mono">${esc(rev.batchId)}</strong>
+                        <span class="wc-tag wc-tag-warn" style="margin-left:6px;">${esc((rev.reasons || []).join('；'))}</span>
+                    </div>
+                    <div class="wc-row">
+                        <button type="button" class="wc-btn wc-btn-sm wc-btn-primary" data-approve="${esc(rev.id)}">合入已勾选变更</button>
+                        <button type="button" class="wc-btn wc-btn-sm wc-btn-danger" data-reject="${esc(rev.id)}">驳回整批</button>
+                    </div>
+                </div>
+                <div class="wc-row">
+                    <button type="button" class="wc-btn wc-btn-sm" data-expand-diffs>展开 ${(rev.fileDiffs || []).length} 个文件变更（默认折叠，避免待审一多就卡死）</button>
+                </div>
+                <div class="wc-list" data-diff-list hidden></div>
+            `;
+
+            // 懒渲染：Diff 与全文编辑框只在用户展开这一条待审时才生成 DOM。
+            // 以前一次性渲染全部待审的全部文件全文，囤十几条就能把手机页面拖死。
+            let diffsRendered = false;
+            box.querySelector('[data-expand-diffs]').addEventListener('click', (ev) => {
+                const list = box.querySelector('[data-diff-list]');
+                if (!diffsRendered) {
+                    diffsRendered = true;
+                    list.innerHTML = (rev.fileDiffs || []).map((d, idx) => `
+                        <div class="wc-section-block" style="border-top:none;padding-top:8px;">
+                            <div class="wc-row">
+                                <label class="wc-check-row" style="min-height:34px;">
+                                    <input type="checkbox" class="wc-diff-pick" data-rel="${esc(d.relPath)}" checked />
+                                    <span class="wc-mono" style="font-size:13px;">${esc(d.relPath)}</span>
+                                    <span class="wc-tag">${esc(d.status)}</span>
+                                </label>
+                                <button type="button" class="wc-btn wc-btn-sm" data-toggle-edit="${idx}">行内微调</button>
+                            </div>
+                            <div class="wc-diff-view">${renderLineDiff(d.before, d.after)}</div>
+                            <textarea class="wc-textarea wc-textarea-mono wc-diff-edit" data-rel="${esc(d.relPath)}" hidden style="min-height:130px;">${esc(d.after)}</textarea>
+                        </div>
+                    `).join('');
+                    list.querySelectorAll('[data-toggle-edit]').forEach((btn) => {
+                        btn.addEventListener('click', () => {
+                            const idx = Number(btn.dataset.toggleEdit);
+                            const ta = list.querySelectorAll('.wc-diff-edit')[idx];
+                            if (ta) ta.hidden = !ta.hidden;
+                        });
+                    });
+                }
+                list.hidden = !list.hidden;
+                ev.currentTarget.textContent = list.hidden ? `展开 ${(rev.fileDiffs || []).length} 个文件变更` : '收起文件变更';
+            });
+
+            box.querySelector('[data-approve]').addEventListener('click', async () => {
+                // 未展开 Diff 时传 null = 整批按三方合并合入；展开后才按勾选/微调合入
+                const checks = box.querySelectorAll('.wc-diff-pick');
+                let approvedMap = null;
+                if (checks.length) {
+                    approvedMap = {};
+                    const editors = box.querySelectorAll('.wc-diff-edit');
+                    checks.forEach((cb, i) => {
+                        if (cb.checked) {
+                            approvedMap[cb.dataset.rel] = editors[i].value;
+                        }
+                    });
+                }
+                try {
+                    await app.jobQueue.approveReview(rev.id, approvedMap);
+                } catch (err) {
+                    showToast(String(err?.message || err));
+                    return;
+                }
+                app.syncStatus();
+                showToast(`已合入待审批次 ${rev.batchId}`);
+                renderReviewHistory(container);
+            });
+
+            box.querySelector('[data-reject]').addEventListener('click', async () => {
+                await app.jobQueue.rejectReview(rev.id);
+                app.syncStatus();
+                showToast(`已驳回 ${rev.batchId}`);
+                renderReviewHistory(container);
+            });
+
+            revSec.appendChild(box);
+        }
+        container.appendChild(revSec);
+
+        // 3. 一键全库体检（wiki_lint + rp_lint + 小白X 核查单，点击直跳页签 2）
+        const lintSec = document.createElement('section');
+        lintSec.className = 'wc-section';
+        lintSec.innerHTML = `
+            <div class="wc-section-head">
+                <h3 class="wc-section-title">全库健康体检（wiki_lint + rp_lint）</h3>
+                <button type="button" class="wc-btn wc-btn-primary wc-btn-sm" id="wc-run-lint-btn">一键全库体检</button>
+            </div>
+            ${lastLintReport ? `
+                <div class="wc-row">
+                    <span class="wc-tag ${lastLintReport.error_count ? 'wc-tag-danger' : 'wc-tag-ok'}">ERROR ${lastLintReport.error_count}</span>
+                    <span class="wc-tag ${lastLintReport.warning_count ? 'wc-tag-warn' : ''}">WARNING ${lastLintReport.warning_count}</span>
+                    <span class="wc-tag">INFO ${lastLintReport.info_count}</span>
+                </div>
+                <div class="wc-table-wrap" tabindex="0" role="region" aria-label="体检问题表">
+                    <table class="wc-table">
+                        <thead>
+                            <tr>
+                                <th>级别</th>
+                                <th>代码</th>
+                                <th>词条</th>
+                                <th>详情</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            ${lastLintReport.issues.map((iss) => `
+                                <tr>
+                                    <td data-label="级别"><span class="wc-tag ${iss.severity === 'ERROR' ? 'wc-tag-danger' : (iss.severity === 'WARNING' ? 'wc-tag-warn' : '')}">${esc(iss.severity)}</span></td>
+                                    <td data-label="代码" class="wc-mono">${esc(iss.code)}</td>
+                                    <td data-label="词条"><button type="button" class="wc-wikilink" data-lint-jump="${esc(iss.page_id)}">${esc(iss.page_id)}</button></td>
+                                    <td data-label="详情">${esc(iss.detail)}</td>
+                                </tr>
+                            `).join('') || '<tr><td colspan="4" class="wc-muted">体检通过，无异常问题。</td></tr>'}
+                        </tbody>
+                    </table>
+                </div>
+            ` : '<div class="wc-muted">点击右侧按钮执行 C++ 图谱体检、RP 逻辑体检与小白X 对照核查。</div>'}
+        `;
+        lintSec.querySelector('#wc-run-lint-btn').addEventListener('click', async () => {
+            if (!app.vaultManager.mainVault) return;
+            const curFiles = await app.vcs.getActiveFiles();
+            const combined = runCombinedLint({
+                stagingVault: app.vaultManager.mainVault,
+                currentFiles: curFiles,
+                nextFiles: curFiles,
+                maxValidFloor: app.getMessages().length
+            });
+            const legacyCards = detectLegacyXiaoBaiXData({
+                chatMetadata: app.getChatMetadata(),
+                messages: app.getMessages()
+            });
+            const legacyChecks = buildLegacyConflictChecklist(legacyCards, curFiles);
+            combined.issues.push(...legacyChecks);
+            combined.info_count += legacyChecks.length;
+            lastLintReport = combined;
+            showToast(`体检完成：${combined.error_count} 错误 / ${combined.warning_count} 警告`);
+            renderReviewHistory(container);
+        });
+        lintSec.querySelectorAll('[data-lint-jump]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                app.workspace.selectTab('wiki', { payload: { pageId: btn.dataset.lintJump } });
+            });
+        });
+        container.appendChild(lintSec);
+
+        // 4. 版本时光机与 Obsidian .zip / 脱敏配置导入导出
+        const histSec = document.createElement('section');
+        histSec.className = 'wc-section';
+        histSec.innerHTML = `
+            <div class="wc-section-head">
+                <h3 class="wc-section-title">版本时光机与备份互通</h3>
+                <div class="wc-row">
+                    <button type="button" class="wc-btn wc-btn-sm" id="wc-export-zip">导出 Obsidian (.zip)</button>
+                    <button type="button" class="wc-btn wc-btn-sm" id="wc-import-zip">导入 Obsidian (.zip)</button>
+                    <button type="button" class="wc-btn wc-btn-sm" id="wc-export-cfg">导出脱敏配置</button>
+                    <button type="button" class="wc-btn wc-btn-sm" id="wc-import-cfg">导入配置</button>
+                    <input type="file" id="wc-zip-file" accept=".zip" hidden />
+                    <input type="file" id="wc-cfg-file" accept=".json" hidden />
+                </div>
+            </div>
+            <div class="wc-list">
+                ${history.map((c) => {
+                    const isHead = head && c.commitId === head.commitId;
+                    const dt = new Date(c.timestamp || 0).toLocaleString('zh-CN', { hour12: false });
+                    const range = Array.isArray(c.floorRange) ? `F${c.floorRange[0]}–F${c.floorRange[1]}` : '';
+                    return `
+                        <div class="wc-list-row">
+                            <div class="wc-grow">
+                                <div class="wc-row">
+                                    <span class="wc-mono" style="font-size:13px;font-weight:600;">${esc(c.commitId.slice(0, 14))}</span>
+                                    <span class="wc-tag">${esc(c.source)}</span>
+                                    <span class="wc-tag">${esc(range)}</span>
+                                    ${isHead ? '<span class="wc-tag wc-tag-ok">当前 HEAD</span>' : ''}
+                                    ${c.starTag ? `<span class="wc-tag wc-tag-warn">${esc(c.starTag)}</span>` : ''}
+                                </div>
+                                <div style="margin-top:4px;font-size:14px;">${esc(c.summary || '无摘要')}</div>
+                                <div class="wc-muted" style="font-size:12px;">${esc(dt)}</div>
+                            </div>
+                            <div class="wc-row" style="flex-shrink:0;">
+                                <button type="button" class="wc-btn wc-btn-sm" data-star="${esc(c.commitId)}">${c.starTag ? '取消星标' : '星标'}</button>
+                                <button type="button" class="wc-btn wc-btn-sm ${isHead ? '' : 'wc-btn-primary'}" data-rollback="${esc(c.commitId)}" ${isHead ? 'disabled' : ''}>回滚至此</button>
+                                <button type="button" class="wc-btn wc-btn-sm wc-btn-danger" data-del-commit="${esc(c.commitId)}" ${isHead ? 'disabled' : ''}>删除备份</button>
+                            </div>
+                        </div>
+                    `;
+                }).join('') || '<div class="wc-muted" style="padding:10px 0;">暂无版本历史</div>'}
+            </div>
+        `;
+
+        histSec.querySelectorAll('[data-del-commit]').forEach((b) => {
+            b.addEventListener('click', async () => {
+                if (!window.confirm('确认删除这笔备份吗？删除后将无法回滚到该版本（当前版本不受影响）。')) return;
+                const n = await app.vcs.deleteCommits([b.dataset.delCommit]);
+                showToast(n > 0 ? '已删除该备份' : '删除失败（当前 HEAD 不可删）');
+                renderReviewHistory(container);
+            });
+        });
+        const cleanBtn = document.createElement('div');
+        cleanBtn.className = 'wc-row';
+        cleanBtn.style.marginTop = '10px';
+        cleanBtn.innerHTML = '<button type="button" class="wc-btn wc-btn-danger" id="wc-clean-backups">清理未星标的旧备份（保留当前版本与星标）</button>';
+        histSec.appendChild(cleanBtn);
+        cleanBtn.querySelector('#wc-clean-backups').addEventListener('click', async () => {
+            const headNow = await app.vcs.getHeadCommit();
+            if (!headNow) return;
+            const all = await app.vcs.listVaultCommits(headNow.vaultId);
+            const targets = all.filter((c) => c.commitId !== headNow.commitId && !c.starTag).map((c) => c.commitId);
+            if (!targets.length) { showToast('没有可清理的旧备份'); return; }
+            if (!window.confirm(`将删除 ${targets.length} 笔未星标的旧备份，只保留当前版本与星标备份。确定吗？`)) return;
+            const n = await app.vcs.deleteCommits(targets);
+            showToast(`已清理 ${n} 笔旧备份`);
+            renderReviewHistory(container);
+        });
+        histSec.querySelectorAll('[data-star]').forEach((b) => {
+            b.addEventListener('click', async () => {
+                await app.vcs.toggleStar(b.dataset.star);
+                renderReviewHistory(container);
+            });
+        });
+        histSec.querySelectorAll('[data-rollback]').forEach((b) => {
+            b.addEventListener('click', async () => {
+                const res = await app.vcs.checkoutCommit(b.dataset.rollback);
+                await app.persistMetadataPointer(app.vcs.buildMetadataPointer(res.commit));
+                app.syncStatus();
+                showToast(`已回滚至 ${res.commit.commitId.slice(0, 12)}（耗时 ${res.elapsedMs.toFixed(1)}ms）`);
+                renderReviewHistory(container);
+            });
+        });
+
+        histSec.querySelector('#wc-export-zip').addEventListener('click', async () => {
+            try {
+                const bytes = await exportObsidianZip(app.vcs, app.vaultManager);
+                const charName = (app.getCharacterInfo().characterName || 'vault').replace(/[\\/:*?"<>|]/g, '-');
+                const floor = head?.compiledThrough ?? 0;
+                triggerDownload(new Blob([bytes], { type: 'application/zip' }), `${charName}-F${floor}-vault.zip`);
+                showToast('已导出 Obsidian Vault (.zip)');
+            } catch (err) {
+                showToast(`导出失败：${err.message}`);
+            }
+        });
+        const zipInput = histSec.querySelector('#wc-zip-file');
+        histSec.querySelector('#wc-import-zip').addEventListener('click', () => zipInput.click());
+        zipInput.addEventListener('change', async () => {
+            const file = zipInput.files?.[0];
+            if (!file) return;
+            try {
+                const buf = new Uint8Array(await file.arrayBuffer());
+                const res = await importObsidianZip(buf, app.vcs, app.vaultManager);
+                await app.persistMetadataPointer(app.vcs.buildMetadataPointer(res.commit));
+                app.syncStatus();
+                showToast(`导入成功：+${res.diff.added.length} / ~${res.diff.modified.length} / -${res.diff.removed.length}`);
+                renderReviewHistory(container);
+            } catch (err) {
+                showToast(`导入失败：${err.message}`);
+            }
+        });
+
+        histSec.querySelector('#wc-export-cfg').addEventListener('click', () => {
+            const text = app.settingsStore.exportSanitizedConfig();
+            triggerDownload(new Blob([text], { type: 'application/json' }), 'st-wikicore-config-sanitized.json');
+            showToast('已导出脱敏配置（不含任何 API Key）');
+        });
+        const cfgInput = histSec.querySelector('#wc-cfg-file');
+        histSec.querySelector('#wc-import-cfg').addEventListener('click', () => cfgInput.click());
+        cfgInput.addEventListener('change', async () => {
+            const file = cfgInput.files?.[0];
+            if (!file) return;
+            try {
+                await app.settingsStore.importSanitizedConfig(await file.text());
+                app.syncStatus();
+                showToast('脱敏配置已导入');
+                renderReviewHistory(container);
+            } catch (err) {
+                showToast(`配置导入失败：${err.message}`);
+            }
+        });
+
+        container.appendChild(histSec);
+    };
+}

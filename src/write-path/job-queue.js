@@ -1,0 +1,921 @@
+// 持久化断点异步编译队列与待审队列管理（防切后台丢任务、支持暂停/继续/取消与 WakeLock）
+
+import { DEFAULT_PROMPTS } from '../config/defaults.js';
+import { totalFloors } from '../engine/floors.js';
+import { generateId, sha256HexSync } from '../storage/mini-vcs.js';
+import { chatCompletion } from './api-client.js';
+import {
+    buildEntityBriefTable,
+    buildExtractionMessages,
+    formatRawBatchMarkdown,
+    makeBatchId,
+    makeRawRelPath,
+    parseAndValidateChangeset
+} from './extractor.js';
+import { mergeChangeset, purgeFloorRangeFromFiles } from './merger.js';
+import { compactVaultFiles, listLegacyArchivePaths, mergeArchivesIntoMainPages } from './compactor.js';
+import { planArcGroups, compileArcGroup } from './arc-compiler.js';
+import { listSynthesisCandidates, synthesizeCharacterProfile } from './profile-synthesizer.js';
+import { evaluateReviewGate, runCombinedLint } from './rp-lint.js';
+import { parsePageMarkdown, serializePageMarkdown } from '../engine/markdown-ast.js';
+
+// 待审合入时的三方合并（base=生成待审时的旧版，current=当前主库，incoming=待审的新版）：
+// - current 与 base 相同（没人动过）-> 直接用 incoming
+// - current 已等于 incoming -> 跳过
+// - 两边都改过同一页 -> 按小节做行级并集合并：保留 current 的全部行，
+//   把 incoming 中相对 base 新增、且 current 没有的行按小节追加进去。
+// 这样乱序/迟到审批也不会再用旧快照整页覆盖新内容。
+export function threeWayMergeFile(base, current, incoming) {
+    if (incoming === undefined) return current;
+    if (current === incoming) return current;
+    if (current === base || current === undefined) return incoming;
+    try {
+        const basePage = parsePageMarkdown(base || '');
+        const curPage = parsePageMarkdown(current);
+        const inPage = parsePageMarkdown(incoming);
+        const baseSecs = new Map(basePage.sections.map((s) => [s.heading, s.content || '']));
+        let changed = false;
+        for (const inSec of inPage.sections) {
+            const curSec = curPage.sections.find((s) => s.heading === inSec.heading);
+            const baseLines = new Set((baseSecs.get(inSec.heading) || '').split('\n').map((l) => l.trim()));
+            const addedLines = (inSec.content || '').split('\n').filter((l) => l.trim() && !baseLines.has(l.trim()));
+            if (!curSec) {
+                if (addedLines.length) { curPage.sections.push({ heading: inSec.heading, content: addedLines.join('\n'), locked: false }); changed = true; }
+                continue;
+            }
+            const curLines = new Set((curSec.content || '').split('\n').map((l) => l.trim()));
+            const toAppend = addedLines.filter((l) => !curLines.has(l.trim()));
+            if (toAppend.length) {
+                curSec.content = [curSec.content, ...toAppend].filter((x) => x !== '').join('\n');
+                changed = true;
+            }
+        }
+        // 合并 frontmatter 中可累加的数组字段（aliases / sources），避免仅改元数据却无小节新增时丢失
+        for (const listKey of ['aliases', 'sources']) {
+            const baseArr = new Set(Array.isArray(basePage.frontmatter?.[listKey]) ? basePage.frontmatter[listKey] : []);
+            const curArr = Array.isArray(curPage.frontmatter?.[listKey]) ? [...curPage.frontmatter[listKey]] : [];
+            const curSet = new Set(curArr);
+            const inArr = Array.isArray(inPage.frontmatter?.[listKey]) ? inPage.frontmatter[listKey] : [];
+            for (const item of inArr) {
+                if (item && !baseArr.has(item) && !curSet.has(item)) {
+                    curArr.push(item);
+                    curSet.add(item);
+                    changed = true;
+                }
+            }
+            if (curArr.length && curPage.frontmatter) curPage.frontmatter[listKey] = curArr;
+        }
+        return changed ? serializePageMarkdown(curPage) : current;
+    } catch { /* 解析失败走行级兜底 */ }
+    const baseSet = new Set(String(base || '').split('\n').map((l) => l.trim()));
+    const curSet = new Set(String(current).split('\n').map((l) => l.trim()));
+    const extra = String(incoming).split('\n').filter((l) => l.trim() && !baseSet.has(l.trim()) && !curSet.has(l.trim()));
+    return extra.length ? `${current}\n${extra.join('\n')}` : current;
+}
+
+const QUEUE_STATE_KEY = 'compile_queue_state_v1';
+const REVIEWS_KEY = 'pending_reviews_v1';
+
+export class CompileJobQueue {
+    constructor({ storage, settingsStore, vcs, vaultManager, fetchImpl = globalThis.fetch, stContextProvider = null }) {
+        this.storage = storage;
+        this.settingsStore = settingsStore;
+        this.vcs = vcs;
+        this.vaultManager = vaultManager;
+        this.fetchImpl = fetchImpl;
+        this.stContextProvider = stContextProvider;
+
+        this.jobs = []; // [{ id, vaultId, startFloor, endFloor, status: 'pending'|'running'|'done'|'paused'|'failed'|'review', ... }]
+        this.reviews = []; // [{ id, vaultId, batchId, floorRange, createdAt, reasons, lintReport, fileDiffs, nextFiles, rawRelPath, changeset, protectedLogs }]
+        this.logs = [];
+        this.isRunning = false;
+        this.isPaused = false;
+        this.activeTaskLabel = '';
+        this.activeTaskProgress = 0;
+        this._abortController = null;
+        this._wakeLockSentinel = null;
+        this._listeners = new Set();
+        this._messageProvider = null;
+        this._onCommitPersisted = null;
+    }
+
+    setMessageProvider(fn) {
+        this._messageProvider = fn;
+    }
+
+    setCommitPersistCallback(fn) {
+        this._onCommitPersisted = fn;
+    }
+
+    subscribe(fn) {
+        this._listeners.add(fn);
+        return () => this._listeners.delete(fn);
+    }
+
+    _emit(type = 'update') {
+        const snapshot = this.getState();
+        for (const fn of this._listeners) {
+            try {
+                fn({ type, ...snapshot });
+            } catch (err) {
+                console.error('[ST-WikiCore] queue subscriber error:', err);
+            }
+        }
+    }
+
+    _pushLog(msg) {
+        const ts = new Date().toTimeString().slice(0, 8);
+        this.logs.push(`[${ts}] ${msg}`);
+        if (this.logs.length > 120) this.logs.shift();
+        this._emit('log');
+    }
+
+    getState() {
+        const activeVault = this.vcs.activeVaultId;
+        const vaultJobs = activeVault ? this.jobs.filter((j) => !j.vaultId || j.vaultId === activeVault) : this.jobs;
+        const vaultReviews = activeVault ? this.reviews.filter((r) => !r.vaultId || r.vaultId === activeVault) : this.reviews;
+        const total = vaultJobs.length;
+        const completed = vaultJobs.filter((j) => j.status === 'done' || j.status === 'review').length;
+        const current = vaultJobs.find((j) => j.status === 'running') || null;
+        const progress = this.activeTaskLabel && this.activeTaskProgress > 0
+            ? this.activeTaskProgress
+            : (total > 0 ? Math.round((completed / total) * 100) : 0);
+        return {
+            isRunning: this.isRunning,
+            isPaused: this.isPaused,
+            activeTaskLabel: this.activeTaskLabel,
+            jobs: vaultJobs,
+            reviews: vaultReviews,
+            pendingReviewCount: vaultReviews.length,
+            progress,
+            completedCount: completed,
+            totalCount: total,
+            currentJob: current,
+            logs: this.logs.slice(-60)
+        };
+    }
+
+    async loadPersisted() {
+        const savedJobs = await this.storage.get('jobs_reviews', QUEUE_STATE_KEY);
+        if (Array.isArray(savedJobs)) {
+            // 上次切后台/崩溃前停在 running 的任务自动恢复为 pending，支持断点续跑
+            this.jobs = savedJobs.map((j) => (j.status === 'running' ? { ...j, status: 'pending' } : j));
+        }
+        const savedReviews = await this.storage.get('jobs_reviews', REVIEWS_KEY);
+        if (Array.isArray(savedReviews)) {
+            this.reviews = savedReviews;
+        }
+        this._emit('loaded');
+    }
+
+    async _persist() {
+        await this.storage.set('jobs_reviews', QUEUE_STATE_KEY, this.jobs);
+        await this.storage.set('jobs_reviews', REVIEWS_KEY, this.reviews);
+    }
+
+    bindVisibilityRecovery() {
+        if (typeof document === 'undefined') return;
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible' && !this.isRunning && !this.isPaused) {
+                const hasPending = this.jobs.some((j) => j.status === 'pending');
+                if (hasPending) {
+                    this._pushLog('回到前台，自动续跑中断的编译批次…');
+                    this.processQueue();
+                }
+            }
+        });
+    }
+
+    async _acquireWakeLockIfNeeded() {
+        const enabled = this.settingsStore.get()?.runner?.wakeLock;
+        if (!enabled || typeof navigator === 'undefined' || !navigator.wakeLock) return;
+        try {
+            this._wakeLockSentinel = await navigator.wakeLock.request('screen');
+        } catch {
+            // 浏览器不支持或无权限时静默忽略
+        }
+    }
+
+    async _releaseWakeLock() {
+        if (this._wakeLockSentinel) {
+            try {
+                await this._wakeLockSentinel.release();
+            } catch {
+                // ignore
+            }
+            this._wakeLockSentinel = null;
+        }
+    }
+
+    // 检查是否触发自动后台增量编译
+    async checkAutoTrigger(messages) {
+        const settings = this.settingsStore.get();
+        if (!settings.enabled || settings.runner.mode !== 'auto') return false;
+        if (!this.vcs.activeHeadCommitId) return false;
+
+        const head = await this.vcs.getHeadCommit();
+        const compiledThrough = Number(head?.compiledThrough ?? 0);
+        const validCount = totalFloors(messages); // 楼层口径 = chat 数组位置；/hide 楼也要计入，否则 compiledThrough 与切片下标错位
+        const batchSize = Math.max(2, Number(settings.runner.batchSize ?? 20));
+        const bufferSize = Math.max(0, Number(settings.runner.bufferSize ?? 4));
+
+        if (validCount - compiledThrough < batchSize + bufferSize) {
+            return false;
+        }
+
+        const startFloor = compiledThrough + 1;
+        const endFloor = compiledThrough + batchSize;
+        const alreadyQueued = this.jobs.some(
+            (j) =>
+                j.vaultId === this.vcs.activeVaultId &&
+                (j.status === 'pending' || j.status === 'running') &&
+                j.startFloor === startFloor
+        );
+        if (alreadyQueued) return false;
+
+        const hasApi = await this.settingsStore.hasConfiguredApi();
+        if (!hasApi) {
+            this._pushLog('检测到待编译积压，但尚未配置副模型 API，跳过自动触发。');
+            return false;
+        }
+
+        await this.enqueueRange({ startFloor, endFloor, source: 'auto' });
+        return true;
+    }
+
+    // 任意区间跑批（自动按 batchSize 切片并持久化，支持断点续跑）
+    async enqueueRange({ startFloor, endFloor, batchSize = null, source = 'manual', autoStart = true }) {
+        const settings = this.settingsStore.get();
+        const step = Math.max(1, Number(batchSize ?? settings.runner.batchSize ?? 20));
+        const s = Math.max(1, Number(startFloor) || 1);
+        const e = Math.max(s, Number(endFloor) || s);
+
+        const newJobs = [];
+        for (let cur = s; cur <= e; cur += step) {
+            const batchEnd = Math.min(e, cur + step - 1);
+            newJobs.push({
+                id: generateId('job'),
+                vaultId: this.vcs.activeVaultId,
+                startFloor: cur,
+                endFloor: batchEnd,
+                batchId: makeBatchId(cur, batchEnd),
+                source,
+                status: 'pending',
+                error: '',
+                createdAt: Date.now()
+            });
+        }
+
+        this.jobs.push(...newJobs);
+        this.isPaused = false;
+        await this._persist();
+        this._pushLog(`已加入 ${newJobs.length} 个编译批次（F${s}–F${e}）`);
+        this._emit('enqueued');
+
+        if (autoStart && !this.isRunning) {
+            this.processQueue();
+        }
+        return newJobs;
+    }
+
+    pause() {
+        this.isPaused = true;
+        if (this._abortController) {
+            this._abortController.abort(new Error('用户暂停'));
+        }
+        this._pushLog('已暂停后续批次');
+        this._emit('paused');
+    }
+
+    resume() {
+        this.isPaused = false;
+        for (const j of this.jobs) {
+            if (j.status === 'paused') j.status = 'pending';
+        }
+        this._pushLog('继续执行待处理批次');
+        this.processQueue();
+    }
+
+    async cancelAll() {
+        this.isPaused = false;
+        if (this._abortController) {
+            this._abortController.abort(new Error('用户取消'));
+        }
+        this.jobs = this.jobs.filter((j) => j.status === 'done' || j.status === 'review');
+        await this._persist();
+        this._pushLog('已取消全部未完成批次');
+        this._emit('cancelled');
+    }
+
+    async processQueue() {
+        if (this.isRunning || this.isPaused) return;
+        this.isRunning = true;
+        await this._acquireWakeLockIfNeeded();
+        this._emit('start');
+
+        try {
+            while (!this.isPaused) {
+                const nextJob = this.jobs.find((j) => j.status === 'pending');
+                if (!nextJob) break;
+
+                nextJob.status = 'running';
+                await this._persist();
+                this._emit('job-start');
+
+                this._abortController = new AbortController();
+                try {
+                    const messages = typeof this._messageProvider === 'function' ? this._messageProvider() : [];
+                    const result = await this.executeSingleBatch({
+                        startFloor: nextJob.startFloor,
+                        endFloor: nextJob.endFloor,
+                        messages,
+                        source: nextJob.source,
+                        signal: this._abortController.signal
+                    });
+
+                    nextJob.status = result.queuedForReview ? 'review' : 'done';
+                    nextJob.elapsedMs = result.elapsedMs;
+                    nextJob.summary = result.summary;
+                    await this._persist();
+                } catch (err) {
+                    if (this.isPaused) {
+                        nextJob.status = 'paused';
+                        await this._persist();
+                        break;
+                    }
+                    nextJob.status = 'failed';
+                    nextJob.error = String(err?.message || err);
+                    await this._persist();
+                    this._pushLog(`批次 ${nextJob.batchId} 失败：${nextJob.error}`);
+                    break;
+                } finally {
+                    this._abortController = null;
+                }
+            }
+        } finally {
+            this.isRunning = false;
+            await this._releaseWakeLock();
+            this._emit('idle');
+        }
+    }
+
+    // 核心四段式编译执行器（也可在单测中注入 customChangeset 或 mock fetchImpl 直接测试）
+    async executeSingleBatch({
+        startFloor,
+        endFloor,
+        messages = [],
+        source = 'auto',
+        customChangeset = null,
+        signal = null
+    }) {
+        const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        const settings = this.settingsStore.get();
+        const batchId = makeBatchId(startFloor, endFloor);
+        const rawRelPath = makeRawRelPath(startFloor, endFloor);
+
+        await this.vaultManager.init();
+        const head = await this.vcs.getHeadCommit();
+        if (!head) {
+            throw new Error('当前未初始化记忆库，请先初始化或启动冷启动向导');
+        }
+
+        // Step 0：切出只读 raw/chats/fXXXX-YYYY.md，同时按自定义闭合标签过滤清洗文本供副模型抽取
+        this._pushLog(`[${batchId}] Step 0: 生成只读原文切片 ${rawRelPath}`);
+        const stripTags = settings?.prompts?.stripTags;
+        const rawMarkdown = formatRawBatchMarkdown(messages, startFloor, endFloor, { sanitize: false });
+        const cleanedBatchForLlm = formatRawBatchMarkdown(messages, startFloor, endFloor, { sanitize: true, stripTags });
+
+        // Step 1：副 API 结构化抽取（或使用单测注入的 changeset）
+        const tStep1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        let changeset = customChangeset;
+        if (!changeset) {
+            this._pushLog(`[${batchId}] Step 1: 调用副模型抽取结构化变更 JSON（清洗后 ${cleanedBatchForLlm.length} 字符）`);
+            const headFilesForBrief = await this.vcs.getActiveFiles().catch(() => null);
+            const entityIndex = buildEntityBriefTable(this.vaultManager, 120, headFilesForBrief);
+            const promptMessages = buildExtractionMessages({
+                rawBatch: cleanedBatchForLlm,
+                batchId,
+                entityIndex,
+                settings
+            });
+            const extractProfile = this.settingsStore.getProfileForTask('extract');
+            const apiKey = await this.settingsStore.getApiKey(extractProfile?.id);
+            const rawJsonText = await chatCompletion({
+                profile: extractProfile,
+                apiKey,
+                messages: promptMessages,
+                responseFormatJson: true,
+                connectionMode: settings.api.connectionMode,
+                stContext: this.stContextProvider ? this.stContextProvider() : null,
+                useStProxy: settings.api.useStProxy,
+                fetchImpl: this.fetchImpl,
+                signal
+            });
+            changeset = parseAndValidateChangeset(rawJsonText, batchId);
+        }
+        const step1Sec = (((typeof performance !== 'undefined' ? performance.now() : Date.now()) - tStep1) / 1000).toFixed(1);
+
+        // Step 2：代码级确定性合并（含 🔒 锁保护、witnesses 防全知推导、非事实物理隔离；
+        // 批量跑批期间使用本地毫秒级确定性折叠，避免多角色串行重调 API 导致耗时雪崩）
+        const tStep2 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        this._pushLog(`[${batchId}] Step 2: 代码确定性合并与防全知校验（Step 1 用时 ${step1Sec}s）`);
+        let currentFiles = await this.vcs.readTreeFiles(head.tree);
+
+        // 区间重编：目标区间已在 compiledThrough 之内（以前编过），先按楼层标记摘除该区间的
+        // 旧事实再合并新 changeset，否则旧错事实永不消失、新旧还会重复累积。
+        // 只摘引用楼层落在区间内的行，别区间的事实一条不动。
+        const isRecompileRange = endFloor <= Number(head.compiledThrough || 0);
+        if (isRecompileRange) {
+            const purged = purgeFloorRangeFromFiles(currentFiles, startFloor, endFloor);
+            if (purged.removed > 0) {
+                this._pushLog(`[${batchId}] 区间重编：已先摘除旧区间 ${purged.removed} 条带楼层标记的内容，再写入新结果`);
+                currentFiles = purged.files;
+            }
+        }
+
+        // Step 2 必须是纯代码合并：不再传 polishFn，副模型润色/折叠已拆到独立预算整理组件
+        const polishFn = null;
+
+        const merged = await mergeChangeset({
+            currentFiles,
+            changeset,
+            rawRelPath,
+            rawMarkdown,
+            floorRange: [startFloor, endFloor],
+            settings,
+            polishFn,
+            recompileRange: isRecompileRange
+        });
+
+        for (const pLog of merged.protectedLogs) {
+            this._pushLog(`[${batchId}] 🔒 ${pLog}`);
+        }
+        const step2Ms = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - tStep2);
+
+        // Step 3：影子库双重体检（C++ wiki_lint + JS rp_lint）与风控分流
+        this._pushLog(`[${batchId}] Step 3: StagingVault 影子库双重体检（Step 2 用时 ${step2Ms}ms）`);
+        const staging = this.vaultManager.createStagingVault();
+        const rawHashes = {};
+        for (const [k, v] of Object.entries(merged.nextFiles)) {
+            if (k.startsWith('raw/')) rawHashes[k] = sha256HexSync(v);
+        }
+        this.vaultManager.loadFilesIntoVault(staging, merged.nextFiles, rawHashes);
+
+        const combinedLint = runCombinedLint({
+            stagingVault: staging,
+            currentFiles,
+            nextFiles: merged.nextFiles,
+            changeset,
+            maxValidFloor: Math.max(endFloor, messages.length),
+            canonicalAliases: settings?.prompts?.canonicalAliases || []
+        });
+
+        const gate = evaluateReviewGate({
+            combinedLint,
+            mergerRiskSignals: merged.riskSignals,
+            settings
+        });
+
+        const elapsedMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
+        const compiledThrough = Math.max(Number(head.compiledThrough || 0), endFloor);
+
+        if (gate.needsReview) {
+            // 绝不移动主库 HEAD！销毁影子实例，存入待审队列等待人工红绿 Diff 确认
+            staging.dispose();
+            const reviewItem = {
+                id: generateId('rev'),
+                vaultId: head.vaultId,
+                parentCommitId: head.commitId,
+                batchId,
+                floorRange: [startFloor, endFloor],
+                compiledThrough,
+                source,
+                createdAt: Date.now(),
+                reasons: gate.reasons,
+                lintReport: combinedLint,
+                fileDiffs: merged.fileDiffs,
+                // 不再保存整库快照 nextFiles：待审只需差异（before/after），
+                // 整库快照既让持久化膨胀、审核页卡顿，又是乱序审批整页覆盖的根源。
+                protectedLogs: merged.protectedLogs,
+                changeset
+            };
+            this.reviews.unshift(reviewItem);
+            await this._persist();
+            this._pushLog(`[${batchId}] 命中审核规则，已转入【待审队列】（${gate.reasons[0]}）`);
+            this._emit('review-added');
+            return {
+                queuedForReview: true,
+                reviewItem,
+                lintReport: combinedLint,
+                protectedLogs: merged.protectedLogs,
+                elapsedMs,
+                summary: `待人工审核：${gate.reasons[0]}`
+            };
+        }
+
+        // 无高风险 & 0 ERROR：自动晋升 StagingVault -> MainVault，生成新 Commit 与二进制快照
+        const commit = await this.vcs.createCommit({
+            vaultId: head.vaultId,
+            parentId: head.commitId,
+            filesMap: merged.nextFiles,
+            floorRange: [startFloor, endFloor],
+            compiledThrough,
+            source,
+            summary: `${batchId}：${(changeset.episode_summary || '增量编译入库').slice(0, 70)}`,
+            changeset,
+            stagingVault: staging,
+            activate: true
+        });
+
+        if (typeof this._onCommitPersisted === 'function') {
+            await this._onCommitPersisted(commit);
+        }
+        this._pushLog(`[${batchId}] 编译完成并自动入库（${elapsedMs}ms，变更 ${merged.fileDiffs.length} 个文件）`);
+        return {
+            queuedForReview: false,
+            commit,
+            lintReport: combinedLint,
+            protectedLogs: merged.protectedLogs,
+            elapsedMs,
+            summary: commit.summary
+        };
+    }
+
+    // 人工审批通过某条待审变更（支持按文件勾选与行内微调后的文件内容）
+    // 安全约束：
+    // 1. 强制按楼层顺序审批：同库还有更早的待审批次时拒绝合入，防止旧快照覆盖新内容
+    // 2. 合入以「当前主库」为底，按文件做三方合并（见 threeWayMergeFile），绝不整库覆盖
+    // 3. 合入/驳回后同步更新对应批次任务状态，避免概览里永远挂着 review
+    async approveReview(reviewId, approvedDiffsMap = null, { force = false } = {}) {
+        const idx = this.reviews.findIndex((r) => r.id === reviewId);
+        if (idx < 0) throw new Error('待审项不存在');
+        const rev = this.reviews[idx];
+
+        if (!force) {
+            const earlier = this.reviews.filter((r) => r.id !== reviewId
+                && (!r.vaultId || !rev.vaultId || r.vaultId === rev.vaultId)
+                && Number(r.floorRange?.[0] ?? Infinity) < Number(rev.floorRange?.[0] ?? Infinity));
+            if (earlier.length) {
+                throw new Error(`请先审批更早的批次 ${earlier.map((r) => r.batchId).join('、')}，乱序审批会让旧内容覆盖新内容`);
+            }
+        }
+
+        const head = await this.vcs.getHeadCommit();
+        const baseFiles = head ? await this.vcs.readTreeFiles(head.tree) : {};
+        const finalFiles = { ...baseFiles };
+        const conflictPaths = [];
+
+        if (approvedDiffsMap && typeof approvedDiffsMap === 'object') {
+            // UI 勾选模式：approvedDiffsMap 是用户确认后的文件全文（以待审生成时为底）。
+            // 仍须与当前主库三方合并，不能直接覆盖主库里更新的版本。
+            const diffByPath = new Map((rev.fileDiffs || []).map((d) => [d.relPath, d]));
+            for (const [relPath, content] of Object.entries(approvedDiffsMap)) {
+                if (content === null) { delete finalFiles[relPath]; continue; }
+                const d = diffByPath.get(relPath);
+                const merged = d ? threeWayMergeFile(d.before, baseFiles[relPath], content) : content;
+                if (d && baseFiles[relPath] !== undefined && baseFiles[relPath] !== d.before && merged !== content) conflictPaths.push(relPath);
+                finalFiles[relPath] = merged;
+            }
+        } else if (Array.isArray(rev.fileDiffs) && rev.fileDiffs.length) {
+            for (const d of rev.fileDiffs) {
+                const merged = threeWayMergeFile(d.before, baseFiles[d.relPath], d.after);
+                if (baseFiles[d.relPath] !== undefined && baseFiles[d.relPath] !== d.before && merged !== d.after) conflictPaths.push(d.relPath);
+                if (merged === undefined) delete finalFiles[d.relPath];
+                else finalFiles[d.relPath] = merged;
+            }
+        } else if (rev.nextFiles) {
+            // 旧版待审项（存有整库快照）：逐文件三方合并兜底，避免整库 Object.assign 覆盖
+            for (const [relPath, content] of Object.entries(rev.nextFiles)) {
+                if (baseFiles[relPath] === content) continue;
+                finalFiles[relPath] = threeWayMergeFile(undefined, baseFiles[relPath], content);
+            }
+        }
+
+        if (conflictPaths.length) {
+            this._pushLog(`[${rev.batchId}] 有 ${conflictPaths.length} 个文件与当前主库有分叉，已按小节并集合入：${conflictPaths.join('、')}`);
+        }
+
+        const commit = await this.vcs.createCommit({
+            vaultId: rev.vaultId || head?.vaultId,
+            parentId: head?.commitId || rev.parentCommitId,
+            filesMap: finalFiles,
+            floorRange: rev.floorRange,
+            compiledThrough: Math.max(Number(head?.compiledThrough || 0), Number(rev.compiledThrough || 0)),
+            source: rev.source || 'auto',
+            summary: `[已审] ${rev.batchId}：${(rev.changeset?.episode_summary || '人工审核入库').slice(0, 64)}`,
+            changeset: rev.changeset,
+            activate: true
+        });
+
+        this.reviews.splice(idx, 1);
+        const job = this.jobs.find((j) => j.batchId === rev.batchId && j.status === 'review');
+        if (job) { job.status = 'done'; job.summary = `已审批合入 ${rev.batchId}`; }
+        await this._persist();
+        if (typeof this._onCommitPersisted === 'function') {
+            await this._onCommitPersisted(commit);
+        }
+        this._pushLog(`已审批合入 ${rev.batchId}`);
+        this._emit('review-resolved');
+        return commit;
+    }
+
+    // 独立预算整理（与批次写入完全分离）：把超预算人物页的最旧事实无损搬到归档页，
+    // 以一笔独立 commit 落库。budgets 支持 byTitle 点名 / byTier / byCategory / defaultKeepFacts。
+    async runCompactionPass({ budgets = {} } = {}) {
+        const head = await this.vcs.getHeadCommit();
+        if (!head) return { report: [], commit: null };
+        const files = await this.vcs.readTreeFiles(head.tree);
+        const { files: nextFiles, report } = compactVaultFiles(files, budgets);
+        if (!report.length) {
+            this._pushLog('预算整理：没有页面超预算，未做任何变更');
+            return { report, commit: null };
+        }
+        const commit = await this.vcs.createCommit({
+            vaultId: head.vaultId,
+            parentId: head.commitId,
+            filesMap: nextFiles,
+            floorRange: [0, Number(head.compiledThrough || 0)],
+            compiledThrough: Number(head.compiledThrough || 0),
+            source: 'compaction',
+            summary: `预算整理：${report.map((r) => `${r.title} 搬归档 ${r.moved} 条`).join('；').slice(0, 64)}`,
+            activate: true
+        });
+        if (typeof this._onCommitPersisted === 'function') {
+            await this._onCommitPersisted(commit);
+        }
+        this._pushLog(`预算整理完成：${report.length} 页已整理（无损搬家，可单独回滚此 commit）`);
+        this._emit('compaction-done');
+        return { report, commit };
+    }
+
+    // 检查是否存在旧版拆分产生的 *-archive.md 人物归档页
+    async getLegacyArchiveStatus() {
+        const head = await this.vcs.getHeadCommit();
+        if (!head) return { count: 0, paths: [] };
+        const files = await this.vcs.readTreeFiles(head.tree);
+        const paths = listLegacyArchivePaths(files);
+        return { count: paths.length, paths };
+    }
+
+    // 将旧版 *-archive.md 无损合回对应人物主页「已知事实」，独立 commit 落库可随时回滚
+    async runMergeArchivesPass() {
+        const head = await this.vcs.getHeadCommit();
+        if (!head) return { report: [], commit: null };
+        const files = await this.vcs.readTreeFiles(head.tree);
+        const { files: nextFiles, report } = mergeArchivesIntoMainPages(files);
+        if (!report.length) {
+            this._pushLog('归档合并：当前没有可合并的旧版归档页');
+            return { report, commit: null };
+        }
+        const totalRestored = report.reduce((acc, r) => acc + r.restored, 0);
+        const commit = await this.vcs.createCommit({
+            vaultId: head.vaultId,
+            parentId: head.commitId,
+            filesMap: nextFiles,
+            floorRange: head.floorRange || [0, Number(head.compiledThrough || 0)],
+            compiledThrough: Number(head.compiledThrough || 0),
+            source: 'merge-archive',
+            summary: `合并旧归档页回主页：${report.length} 名角色（恢复 ${totalRestored} 条）`,
+            activate: true
+        });
+        if (typeof this._onCommitPersisted === 'function') {
+            await this._onCommitPersisted(commit);
+        }
+        this._pushLog(`已将 ${report.length} 个旧归档页无损合回人物主页（共 ${totalRestored} 条，可在时光机回滚）`);
+        this._emit('compaction-done');
+        return { report, commit };
+    }
+
+    // 整卷归档（与批次写入完全分离）：把攒够一卷的幕摘要交给副模型（模板 ③），
+    // 提炼成一页 wiki/arcs/arc-XXXX-YYYY.md，以一笔独立 commit 落库。
+    // 只读幕摘要、不碰实体页与原始楼层；已归档区间自动跳过，错了可单独回滚此 commit。
+    async getArcStatus({ episodesPerArc = null } = {}) {
+        const head = await this.vcs.getHeadCommit();
+        if (!head) return { totalEpisodes: 0, archivedCount: 0, readyGroups: [], pendingEpisodes: [] };
+        const settings = this.settingsStore.get();
+        const perArc = Math.max(2, Number(episodesPerArc ?? settings?.runner?.arcRemindEpisodes ?? 8));
+        const files = await this.vcs.readTreeFiles(head.tree);
+        const plan = planArcGroups(files, { episodesPerArc: perArc });
+        return { ...plan, episodesPerArc: perArc };
+    }
+
+    async runArcCompilationPass({ episodesPerArc = null } = {}) {
+        const head = await this.vcs.getHeadCommit();
+        if (!head) throw new Error('当前未初始化记忆库，请先初始化或启动冷启动向导');
+        const settings = this.settingsStore.get();
+        const perArc = Math.max(2, Number(episodesPerArc ?? settings?.runner?.arcRemindEpisodes ?? 8));
+        const files = await this.vcs.readTreeFiles(head.tree);
+        const plan = planArcGroups(files, { episodesPerArc: perArc });
+        if (!plan.readyGroups.length) {
+            const msg = plan.totalEpisodes === 0
+                ? '整卷归档：还没有幕摘要，先跑几批编译再来结卷'
+                : `整卷归档：未归档 ${plan.pendingEpisodes.length} 幕，未满一卷（${perArc} 幕），再攒攒`;
+            this._pushLog(msg);
+            return { report: [], commit: null, plan };
+        }
+        if (!(await this.settingsStore.hasConfiguredApi())) {
+            throw new Error('整卷归档需要副模型 API，请先在 API 页签配好再结卷');
+        }
+        const extractProfile = this.settingsStore.getProfileForTask('extract');
+        const apiKey = await this.settingsStore.getApiKey(extractProfile?.id);
+        const nextFiles = { ...files };
+        const report = [];
+        const wasRunning = this.isRunning;
+        this.isRunning = true;
+        this.activeTaskLabel = `整卷归档 (0/${plan.readyGroups.length})`;
+        this.activeTaskProgress = 1;
+        this._emit('state');
+        try {
+            for (let gi = 0; gi < plan.readyGroups.length; gi++) {
+                const group = plan.readyGroups[gi];
+                this.activeTaskLabel = `整卷归档 (${gi + 1}/${plan.readyGroups.length}) · F${group.startFloor}–F${group.endFloor}`;
+                this.activeTaskProgress = Math.round(((gi + 0.5) / plan.readyGroups.length) * 100);
+                this._pushLog(`[整卷归档] 正在提炼 F${group.startFloor}–F${group.endFloor}（${group.episodes.length} 幕）…`);
+                const built = await compileArcGroup({
+                    group,
+                    settings,
+                    callModel: async ({ messages }) => chatCompletion({
+                        profile: extractProfile,
+                        apiKey,
+                        messages,
+                        responseFormatJson: false,
+                        connectionMode: settings.api.connectionMode,
+                        stContext: this.stContextProvider ? this.stContextProvider() : null,
+                        useStProxy: settings.api.useStProxy,
+                        fetchImpl: this.fetchImpl
+                    })
+                });
+                nextFiles[built.relPath] = built.markdown;
+                report.push({ relPath: built.relPath, startFloor: group.startFloor, endFloor: group.endFloor, episodes: group.episodes.length });
+                this.activeTaskProgress = Math.round(((gi + 1) / plan.readyGroups.length) * 100);
+                this._pushLog(`[整卷归档] F${group.startFloor}–F${group.endFloor} 已生成`);
+            }
+            const commit = await this.vcs.createCommit({
+                vaultId: head.vaultId,
+                parentId: head.commitId,
+                filesMap: nextFiles,
+                floorRange: [report[0].startFloor, report[report.length - 1].endFloor],
+                compiledThrough: Number(head.compiledThrough || 0),
+                source: 'arc',
+                summary: `整卷归档：${report.map((r) => `F${r.startFloor}–F${r.endFloor}`).join('、')}`,
+                activate: true
+            });
+            if (typeof this._onCommitPersisted === 'function') {
+                await this._onCommitPersisted(commit);
+            }
+            this._pushLog(`整卷归档完成：${report.length} 卷已落库（可去时光机单独回滚此笔）`);
+            this._emit('arc-done');
+            return { report, commit, plan };
+        } finally {
+            this.isRunning = wasRunning;
+            this.activeTaskLabel = '';
+            this.activeTaskProgress = 0;
+            this._emit('state');
+        }
+    }
+
+    // 人物画像综合刷新（与逐批流式写入彻底解耦）：
+    // 通读角色全部/近期已知事实（含归档页）+ 其他角色对 TA 的双向关系 + 未回收伏笔，
+    // 整块重写「核心设定 / 当前状态 / 人际关系 / 未兑现约定」，自动清理僵尸键、脏 status 与化石关系，
+    // 绝不修改原始事实，以一笔独立 commit（source: 'profile-sync'）落库，随时可回滚。
+    async getProfileSynthesisStatus({ minFacts = 4 } = {}) {
+        const head = await this.vcs.getHeadCommit();
+        if (!head) return { candidates: [], staleCount: 0, totalCandidates: 0 };
+        const files = await this.vcs.readTreeFiles(head.tree);
+        const candidates = listSynthesisCandidates(files, { minFacts, onlyStale: false, maxCharacters: 0 });
+        const staleCount = candidates.filter((c) => c.isStale).length;
+        return { candidates, staleCount, totalCandidates: candidates.length };
+    }
+
+    async runProfileSynthesisPass({
+        relPaths = null,
+        minFacts = 4,
+        maxCharacters = 15,
+        onlyStale = false,
+        callModelOverride = null,
+        onProgress = null
+    } = {}) {
+        const head = await this.vcs.getHeadCommit();
+        if (!head) throw new Error('当前未初始化记忆库，请先初始化或启动冷启动向导');
+        const settings = this.settingsStore.get();
+        const files = await this.vcs.readTreeFiles(head.tree);
+
+        let targetPaths;
+        if (Array.isArray(relPaths) && relPaths.length > 0) {
+            targetPaths = relPaths.filter((p) => typeof files[p] === 'string');
+        } else {
+            const cands = listSynthesisCandidates(files, { minFacts, onlyStale, maxCharacters });
+            targetPaths = cands.map((c) => c.relPath);
+        }
+        if (!targetPaths.length) {
+            this._pushLog('人物画像刷新：没有需要刷新的活跃人物页');
+            return { report: [], commit: null };
+        }
+
+        let callModel = callModelOverride;
+        if (!callModel) {
+            if (!(await this.settingsStore.hasConfiguredApi())) {
+                throw new Error('人物画像综合刷新需要副模型 API，请先在 API 页签配好再运行');
+            }
+            const profile = this.settingsStore.getProfileForTask('polish') || this.settingsStore.getProfileForTask('extract');
+            const apiKey = await this.settingsStore.getApiKey(profile?.id);
+            callModel = async ({ messages }) => chatCompletion({
+                profile,
+                apiKey,
+                messages,
+                responseFormatJson: true,
+                connectionMode: settings.api.connectionMode,
+                stContext: this.stContextProvider ? this.stContextProvider() : null,
+                useStProxy: settings.api.useStProxy,
+                fetchImpl: this.fetchImpl
+            });
+        }
+
+        const nextFiles = { ...files };
+        const report = [];
+        const wasRunning = this.isRunning;
+        this.isRunning = true;
+        this.activeTaskLabel = `人物画像刷新 (0/${targetPaths.length})`;
+        this.activeTaskProgress = 1;
+        this._emit('state');
+        try {
+            for (let i = 0; i < targetPaths.length; i++) {
+                const rp = targetPaths[i];
+                const shortName = rp.split('/').pop().replace(/\.md$/, '');
+                this.activeTaskLabel = `人物画像刷新 (${i + 1}/${targetPaths.length}) · ${shortName}`;
+                this.activeTaskProgress = Math.round(((i + 0.5) / targetPaths.length) * 100);
+                if (typeof onProgress === 'function') {
+                    try { onProgress({ index: i, total: targetPaths.length, relPath: rp }); } catch { /* ignore */ }
+                }
+                this._pushLog(`[画像综合] (${i + 1}/${targetPaths.length}) 正在综合整理 ${shortName} …`);
+                // 传入实时更新的 nextFiles，使后刷新的角色（如主角）可看到刚刷新好的对方双向关系
+                const res = await synthesizeCharacterProfile({
+                    relPath: rp,
+                    files: nextFiles,
+                    settings,
+                    callModel
+                });
+                if (!res.skippedLocked) {
+                    nextFiles[rp] = res.markdown;
+                    report.push({
+                        relPath: rp,
+                        title: res.title,
+                        maxFloor: res.maxFloor,
+                        updatedSections: res.updatedSections,
+                        promisesCount: res.synth.open_promises.length,
+                        relationsCount: res.synth.relations.length
+                    });
+                    this.activeTaskProgress = Math.round(((i + 1) / targetPaths.length) * 100);
+                    this._pushLog(`[画像综合] ${res.title} 已刷新（${res.updatedSections.join('/')}，未兑现约定 ${res.synth.open_promises.length} 条）`);
+                } else {
+                    this._pushLog(`[画像综合] 跳过已锁定整页：${res.title}`);
+                }
+            }
+
+            if (!report.length) {
+                return { report, commit: null };
+            }
+            const commit = await this.vcs.createCommit({
+                vaultId: head.vaultId,
+                parentId: head.commitId,
+                filesMap: nextFiles,
+                floorRange: head.floorRange || [0, Number(head.compiledThrough || 0)],
+                compiledThrough: Number(head.compiledThrough || 0),
+                source: 'profile-sync',
+                summary: `人物画像综合刷新：${report.map((r) => r.title).slice(0, 5).join('、')}${report.length > 5 ? ` 等 ${report.length} 人` : ''}`,
+                activate: true
+            });
+            if (typeof this._onCommitPersisted === 'function') {
+                await this._onCommitPersisted(commit);
+            }
+            this._pushLog(`人物画像综合刷新完成：共更新 ${report.length} 名角色（独立提交，可在时光机回滚）`);
+            this._emit('profile-sync-done');
+            return { report, commit };
+        } finally {
+            this.isRunning = wasRunning;
+            this.activeTaskLabel = '';
+            this.activeTaskProgress = 0;
+            this._emit('state');
+        }
+    }
+
+    // 全量清理配套：清空全部批次记录与待审队列（全量重建时用）
+    async clearAllHistory() {
+        this.jobs = [];
+        this.reviews = [];
+        await this._persist();
+        this._emit('state');
+    }
+
+    async rejectReview(reviewId) {
+        const idx = this.reviews.findIndex((r) => r.id === reviewId);
+        if (idx < 0) return false;
+        const [removed] = this.reviews.splice(idx, 1);
+        const job = this.jobs.find((j) => j.batchId === removed.batchId && j.status === 'review');
+        if (job) { job.status = 'failed'; job.summary = `已驳回 ${removed.batchId}，可重新编译该区间`; }
+        await this._persist();
+        this._pushLog(`已驳回待审批次 ${removed.batchId}`);
+        this._emit('review-resolved');
+        return true;
+    }
+}

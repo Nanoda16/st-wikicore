@@ -1,0 +1,284 @@
+// OpenAI 兼容 API 客户端：直连、/models 拉取、连通测试、酒馆代理/Profile 复用、超时重试与可选 Embedding
+
+export function normalizeBaseUrl(rawUrl) {
+    let url = String(rawUrl || '').trim();
+    if (!url) return '';
+    url = url.replace(/\/+$/, '');
+    // 如果用户填了完整 endpoint（如 .../chat/completions 或 .../models），自动剥离尾部路径
+    url = url.replace(/\/(chat\/completions|models|embeddings)$/i, '');
+    // 若路径不含版本号段（如 /v1 /v2 /v3 /openai/v1），默认补 /v1
+    try {
+        const parsed = new URL(url);
+        const path = parsed.pathname.replace(/\/+$/, '');
+        if (!path || path === '') {
+            return `${url}/v1`;
+        }
+        return url;
+    } catch {
+        return url;
+    }
+}
+
+function sleep(ms) {
+    return new Promise((r) => setTimeout(r, ms));
+}
+
+async function fetchWithTimeout(fetchImpl, url, init, timeoutMs = 60000, externalSignal = null) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error(`请求超时 (${timeoutMs}ms)`)), timeoutMs);
+    const onExternalAbort = () => controller.abort(externalSignal.reason || new Error('已取消'));
+    if (externalSignal) {
+        if (externalSignal.aborted) {
+            clearTimeout(timer);
+            throw new Error('任务已取消');
+        }
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+    try {
+        return await fetchImpl(url, { ...init, signal: controller.signal });
+    } finally {
+        clearTimeout(timer);
+        if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+}
+
+async function dispatchHttp({ url, method = 'GET', headers = {}, body = undefined, useStProxy = false, timeoutMs = 60000, fetchImpl = globalThis.fetch, signal = null }) {
+    if (typeof fetchImpl !== 'function') {
+        throw new Error('当前环境缺少 fetch 实现');
+    }
+
+    // 若用户开启经酒馆后端代理绕过手机 CORS（标准 SillyTavern 提供 /proxy/:url）
+    let targetUrl = url;
+    const reqHeaders = { ...headers };
+    if (useStProxy && typeof window !== 'undefined' && !url.startsWith('/')) {
+        try {
+            const stHeaders = typeof window.SillyTavern?.getContext === 'function'
+                ? window.SillyTavern.getContext()?.getRequestHeaders?.()
+                : null;
+            if (stHeaders && typeof stHeaders === 'object') {
+                Object.assign(reqHeaders, stHeaders);
+            }
+            targetUrl = `/proxy/${encodeURIComponent(url)}`;
+        } catch {
+            targetUrl = url;
+        }
+    }
+
+    const res = await fetchWithTimeout(fetchImpl, targetUrl, {
+        method,
+        headers: reqHeaders,
+        body: body !== undefined ? (typeof body === 'string' ? body : JSON.stringify(body)) : undefined
+    }, timeoutMs, signal);
+
+    const text = await res.text();
+    let json = null;
+    try {
+        json = text ? JSON.parse(text) : null;
+    } catch {
+        json = null;
+    }
+
+    if (!res.ok) {
+        const detail = json?.error?.message || json?.message || text.slice(0, 240) || `HTTP ${res.status}`;
+        const err = new Error(`API 请求失败 (${res.status}): ${detail}`);
+        err.status = res.status;
+        throw err;
+    }
+
+    return { status: res.status, text, json };
+}
+
+export async function fetchModels({ baseUrl, apiKey = '', useStProxy = false, timeoutMs = 20000, fetchImpl = globalThis.fetch }) {
+    const base = normalizeBaseUrl(baseUrl);
+    if (!base) throw new Error('请先填写 API Base URL');
+
+    const headers = { Accept: 'application/json' };
+    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+    const { json } = await dispatchHttp({
+        url: `${base}/models`,
+        method: 'GET',
+        headers,
+        useStProxy,
+        timeoutMs,
+        fetchImpl
+    });
+
+    const list = Array.isArray(json?.data) ? json.data : (Array.isArray(json?.models) ? json.models : []);
+    const ids = list
+        .map((item) => (typeof item === 'string' ? item : item?.id || item?.name))
+        .filter(Boolean)
+        .sort((a, b) => a.localeCompare(b));
+
+    return Array.from(new Set(ids));
+}
+
+export async function testConnection({ baseUrl, apiKey = '', model, useStProxy = false, timeoutMs = 25000, fetchImpl = globalThis.fetch }) {
+    const base = normalizeBaseUrl(baseUrl);
+    if (!base) throw new Error('请先填写 API Base URL');
+    if (!model) throw new Error('请先选择或填写模型 ID');
+
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const headers = { 'Content-Type': 'application/json' };
+    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+    const { json } = await dispatchHttp({
+        url: `${base}/chat/completions`,
+        method: 'POST',
+        headers,
+        body: {
+            model,
+            temperature: 0,
+            max_tokens: 64,
+            messages: [
+                { role: 'system', content: '只输出合法 JSON 对象：{"ok":true}' },
+                { role: 'user', content: 'ping' }
+            ]
+        },
+        useStProxy,
+        timeoutMs,
+        fetchImpl
+    });
+
+    const latencyMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
+    const content = json?.choices?.[0]?.message?.content ?? '';
+    let jsonValid = false;
+    try {
+        const cleaned = content.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+        const parsed = JSON.parse(cleaned);
+        jsonValid = Boolean(parsed && typeof parsed === 'object');
+    } catch {
+        jsonValid = false;
+    }
+
+    return {
+        ok: true,
+        latencyMs,
+        jsonValid,
+        replyPreview: content.slice(0, 120),
+        modelUsed: json?.model || model
+    };
+}
+
+export async function chatCompletion({
+    profile,
+    apiKey = '',
+    messages,
+    responseFormatJson = false,
+    connectionMode = 'direct',
+    stContext = null,
+    useStProxy = false,
+    fetchImpl = globalThis.fetch,
+    signal = null
+}) {
+    // 模式 2 / 3：复用酒馆主 API 或酒馆 Connection Profile
+    if (connectionMode === 'st_main' || connectionMode === 'st_profile') {
+        const ctx = stContext || (typeof window !== 'undefined' ? window.SillyTavern?.getContext?.() : null);
+        if (connectionMode === 'st_profile' && ctx?.ConnectionManagerRequestService?.sendRequest) {
+            const resp = await ctx.ConnectionManagerRequestService.sendRequest(
+                profile?.stProfileId || '',
+                messages,
+                profile?.maxTokens || 4096
+            );
+            return typeof resp === 'string' ? resp : (resp?.content || resp?.choices?.[0]?.message?.content || '');
+        }
+        if (typeof ctx?.generateQuietPrompt === 'function') {
+            const flatPrompt = messages.map((m) => `[${m.role}]\n${m.content}`).join('\n\n');
+            const out = await ctx.generateQuietPrompt(flatPrompt, false, false);
+            return String(out || '');
+        }
+        throw new Error('当前宿主未暴露 SillyTavern 生成接口，请切换为“自定义 OpenAI 兼容直连”模式');
+    }
+
+    // 模式 1：自定义 OpenAI 兼容直连
+    const base = normalizeBaseUrl(profile?.baseUrl);
+    if (!base) throw new Error('API Base URL 未配置');
+    if (!profile?.model) throw new Error('模型 ID 未配置');
+
+    const headers = { 'Content-Type': 'application/json' };
+    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+    const maxRetries = Math.max(0, Number(profile?.retries ?? 2));
+    const timeoutMs = Math.max(10000, Number(profile?.timeoutMs ?? 90000));
+    const isReasoner = /(?:reasoner|deepseek-r1|\bo1\b|\bo3\b)/i.test(String(profile.model || ''));
+
+    const payload = {
+        model: profile.model,
+        max_tokens: Math.max(512, Number(profile.maxTokens ?? 8192)),
+        messages
+    };
+    // 推理模型（如 deepseek-reasoner）不支持部分采样参数与 json_object 约束，自动跳过以防空回/400
+    if (!isReasoner) {
+        payload.temperature = Number(profile.temperature ?? 0.2);
+        if (responseFormatJson) {
+            payload.response_format = { type: 'json_object' };
+        }
+    }
+
+    let lastErr = null;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        try {
+            const { json, text } = await dispatchHttp({
+                url: `${base}/chat/completions`,
+                method: 'POST',
+                headers,
+                body: payload,
+                useStProxy,
+                timeoutMs,
+                fetchImpl,
+                signal
+            });
+            const choice = json?.choices?.[0];
+            const content = choice?.message?.content;
+            const finishReason = choice?.finish_reason || '';
+            if (typeof content !== 'string' || !content.trim()) {
+                const hasReasoning = Boolean(choice?.message?.reasoning_content);
+                if (hasReasoning && finishReason === 'length') {
+                    throw new Error('推理模型思考链耗尽了 Max Tokens 导致正文为空：请将 Max Tokens 调大至 8192+ 或改用 deepseek-chat');
+                }
+                const preview = (text || '').slice(0, 160);
+                throw new Error(`接口返回空正文（finish_reason=${finishReason || 'unknown'}，原始片段：${preview || '空响应'}）`);
+            }
+            return content;
+        } catch (err) {
+            lastErr = err;
+            // 若某些兼容网关不支持 response_format，首错立即去掉该字段重试
+            if (payload.response_format && (err.status === 400 || err.status === 422)) {
+                delete payload.response_format;
+                continue;
+            }
+            if (signal?.aborted || attempt >= maxRetries) {
+                throw err;
+            }
+            await sleep(600 * Math.pow(2, attempt));
+        }
+    }
+    throw lastErr || new Error('未知 API 调用错误');
+}
+
+export async function createEmbedding({
+    profile,
+    apiKey = '',
+    input,
+    useStProxy = false,
+    fetchImpl = globalThis.fetch
+}) {
+    const base = normalizeBaseUrl(profile?.baseUrl);
+    if (!base || !profile?.model) return null;
+
+    const headers = { 'Content-Type': 'application/json' };
+    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+    const { json } = await dispatchHttp({
+        url: `${base}/embeddings`,
+        method: 'POST',
+        headers,
+        body: { model: profile.model, input },
+        useStProxy,
+        timeoutMs: Number(profile.timeoutMs ?? 30000),
+        fetchImpl
+    });
+
+    const vec = json?.data?.[0]?.embedding;
+    return Array.isArray(vec) ? new Float32Array(vec) : null;
+}

@@ -1,0 +1,265 @@
+// ST-WikiCore 全量默认参数、题材预设库与分阶段 Prompt 模板
+
+export const GENRE_PRESETS = {
+    xianxia: {
+        id: 'xianxia',
+        label: '通用长篇奇幻 / 仙侠',
+        customRules: [
+            '1. 时间纪年统一保留原文历法与时辰（如“天历三年秋·戌时”），不得擅自改写为现代公历。',
+            '2. 角色内心独白、传音入密与梦境幻象严禁写入其他未在场或未听见角色的已知事实。',
+            '3. 重点追踪修为境界、灵力/伤势状态、法宝信物归属及宗门阵营立场变动。',
+            '4. 仅出现一次且无名字的杂役、路人弟子不建独立词条，只在对应事件或幕摘要中一笔带过。'
+        ].join('\n')
+    },
+    urban: {
+        id: 'urban',
+        label: '都市日常 / 情感',
+        customRules: [
+            '1. 时间精确到日期/星期与时段（如“周三晚间”），地点精确到具体场所。',
+            '2. 重点记录人物好感度变化、微表情/潜台词背后的关系转折、未说出口的心事归入“秘密”小节。',
+            '3. 聊天记录、电话、短信的知情范围仅限收发双方；他人转述记入“认知边界”并注明转述来源。',
+            '4. 一次性出现的服务员、司机等路人不建词条。'
+        ].join('\n')
+    },
+    mystery: {
+        id: 'mystery',
+        label: '悬疑高伏笔 / 推理',
+        customRules: [
+            '1. 严格区分客观物证（fact）、证人证词（可能是 lie 或 rumor）与主角推理猜想（imagination）。',
+            '2. 任何人物撒谎、隐瞒的真实动机必须单独记录到该角色的“秘密”或“非事实记录”区，严禁混入客观已知事实。',
+            '3. 所有未解疑点、时间线矛盾、可疑物件必须以 foreshadowing_ops 登记伏笔编号，解决时再关闭。',
+            '4. 重点记录每位角色在关键时间点的精确在场位置（不在场证明）。'
+        ].join('\n')
+    },
+    ensemble: {
+        id: 'ensemble',
+        label: '多阵营群像 / 权谋',
+        customRules: [
+            '1. 每次政治密谋、情报交换必须严格核对 witnesses（在场见证人），绝不允许敌对阵营或远方角色自动获悉密室谈话。',
+            '2. 重点追踪各势力控制范围、结盟/背叛条约、兵力/资源与人质筹码变动。',
+            '3. 同名或仅有官职代称的角色必须结合势力后缀消歧（如“李青-青云宗”）。',
+            '4. 宫廷流言、假情报统一标为 rumor 或 lie，并记录散播源头。'
+        ].join('\n')
+    }
+};
+
+export const LOCKED_EXTRACTION_SCHEMA = `{
+  "batch_id": "F0001-F0020",
+  "story_time": { "start": "起始剧情时间", "end": "结束剧情时间" },
+  "locations": ["地点1"],
+  "episode_summary": "300-500字本幕客观剧情摘要",
+  "active_cast": ["本批结束时当前场景在场角色"],
+  "events": [
+    {
+      "floor": 12,
+      "reality": "fact | dream | imagination | lie | rumor | flashback",
+      "actors": ["行动者正名"],
+      "witnesses": ["当时真正在场见证该事件的角色正名"],
+      "summary": "简明客观的事件描述",
+      "importance": 4
+    }
+  ],
+  "entity_ops": [
+    { "entity": "角色正名", "category": "character", "op": "set_state | set_status | set_core | set_relation | add_hearsay | add_secret", "field": "仅set_state用：状态/身体状况/所在地/目标/进度", "target": "仅set_relation用：关系对象", "from": "仅add_hearsay用：转述人", "value": "更新值；set_status只填alive/dead/missing/sealed", "floor": 12 }
+  ],
+  "new_entities": [
+    { "name": "唯一正名", "category": "character | location | faction | item | lore", "aliases": ["别名"], "summary": "一句话摘要", "first_floor": 12 }
+  ],
+  "foreshadowing_ops": [
+    { "op": "open | resolve", "id": "fs-001", "text": "伏笔内容", "floor": 12 }
+  ],
+  "conflicts": [
+    { "entity": "实体名", "floor": 12, "detail": "与既定设定或前文矛盾的说明" }
+  ]
+}`;
+
+// 抽取详略预设：详细程度主要由提示词决定，这里给三档现成配置（外加用户自定义约束/模板的空间）。
+// 档位只改变「每批选多少条事件、每条写多长、幕摘要写多长」的指令，不改动锁定 JSON Schema 的字段与枚举。
+export const EXTRACT_DETAIL_PRESETS = {
+    telegraph: {
+        id: 'telegraph',
+        label: '电报体 · 简洁',
+        desc: '每条一句话说清谁做了什么，最省 token、跑批最快。',
+        tailInstruction: 'events 精选 3–12 条，每条 60 字以内，只写关键行动与结果。episode_summary 300–500 字。'
+    },
+    rich: {
+        id: 'rich',
+        label: '叙事体 · 稍丰富',
+        desc: '保留关键动作、重要物件与标志性原话，速度与细节均衡。',
+        tailInstruction: 'events 精选 5–16 条，每条 120 字以内，保留关键动作、物件、地点变化与标志性原话。episode_summary 500–800 字，写清起因、转折与结果。'
+    },
+    detailed: {
+        id: 'detailed',
+        label: '细节体 · 详细',
+        desc: '尽量保留对白原话、神态语气与人物小互动，最贴近原文。',
+        tailInstruction: 'events 精选 6–20 条，每条不超过 200 字，完整保留因果、重要原话、神态动作与人物间小互动。episode_summary 800–1200 字，按时间顺序叙述细节。'
+    }
+};
+
+export function resolveExtractDetailPreset(settings) {
+    const id = settings?.prompts?.detailPreset;
+    return EXTRACT_DETAIL_PRESETS[id] || EXTRACT_DETAIL_PRESETS.telegraph;
+}
+
+export const DEFAULT_STRIP_TAGS = [
+    'think',
+    'thinking',
+    'thought',
+    'think_nya',
+    'UpdateVariable',
+    'JSONPatch',
+    'comment',
+    'details',
+    'summary',
+    'StatusPlaceHolderImpl',
+    'status'
+];
+
+export const DEFAULT_PROMPTS = {
+    extract: [
+        '你是长篇角色扮演知识库的结构化抽取引擎。',
+        '阅读【已有实体简表】与【本批次聊天原文】，只提取本批次真正发生的新变化，禁止编造原文未出现的内容。',
+        '',
+        '规则：',
+        '- reality 枚举：客观事实填 fact，梦境填 dream，心理臆想填 imagination，谎言填 lie，传闻填 rumor，回忆填 flashback。',
+        '- actors 填事件核心当事人，witnesses 只填当时在场且能感知该事件的角色，严禁填入不在场角色。',
+        '- 只为核心人物、一级主地点、核心势力与重要物品建页；房间、走廊、教室等子区域归入一级主地点，不单独建页。',
+        '- 已有实体严格沿用【已有实体简表】中的正名。',
+        '- 发现与既有设定矛盾之处，写入 conflicts 数组。',
+        '',
+        '【用户自定义编译约束】',
+        '{{custom_rules}}',
+        '',
+        '【已有实体简表】',
+        '{{entity_index}}',
+        '',
+        '【本批次聊天原文 {{batch_id}}】',
+        '{{raw_batch}}'
+    ].join('\n'),
+
+    polish: [
+        '你是长篇角色扮演百科的润色助手。',
+        '将以下人物早期的【已知事实】归纳为简洁的【过往历程】列表，保留楼层号 [Fxxx]、[[双链]] 与核心因果，压缩至原字数 35% 以内。',
+        '不改既定事实，不编造新剧情，仅输出 Markdown 列表行。',
+        '',
+        '【用户自定义编译约束】',
+        '{{custom_rules}}',
+        '',
+        '【实体】{{entity_name}}',
+        '【待折叠条目】',
+        '{{facts_to_fold}}'
+    ].join('\n'),
+
+    arc: [
+        '你是长篇角色扮演编年史整理助手。根据以下多幕摘要，提炼一份结构化的【整卷归档摘要】，包含主线推进、关键转折、人物格局变化与遗留伏笔。',
+        '保留关键 [[实体双链]] 与楼层跨度，字数 500–800 字。',
+        '',
+        '【用户自定义编译约束】',
+        '{{custom_rules}}',
+        '',
+        '【卷跨度】{{arc_range}}',
+        '【各幕摘要】',
+        '{{episodes_text}}'
+    ].join('\n')
+};
+
+export function createDefaultSettings() {
+    return {
+        version: 1,
+        enabled: true,
+        showQrButton: true,
+        theme: 'auto', // 'auto' | 'light' | 'dark'
+
+        // 1. 调度与运行模式
+        runner: {
+            mode: 'auto', // 'auto' | 'manual' | 'frozen'
+            batchSize: 10,
+            bufferSize: 4,
+            arcRemindEpisodes: 8,
+            wakeLock: false
+        },
+
+        // 3. API 连接与多 Profile（注意：apiKey 绝不存此处，独立存 secrets 表）
+        api: {
+            connectionMode: 'direct', // 'direct' | 'st_profile' | 'st_main'
+            stProfileId: '',
+            useStProxy: false,
+            activeProfiles: {
+                extract: 'default-openai',
+                polish: 'default-openai',
+                embedding: ''
+            },
+            profiles: [
+                {
+                    id: 'default-openai',
+                    name: '默认 OpenAI 兼容接口',
+                    baseUrl: 'https://api.openai.com/v1',
+                    model: '',
+                    cachedModels: [],
+                    temperature: 0.2,
+                    maxTokens: 8192,
+                    timeoutMs: 90000,
+                    retries: 2,
+                    concurrency: 1
+                }
+            ]
+        },
+
+        // 4. 提示词与约束规则
+        prompts: {
+            genrePreset: 'xianxia',
+            detailPreset: 'telegraph',
+            customRules: GENRE_PRESETS.xianxia.customRules,
+            templates: {
+                extract: DEFAULT_PROMPTS.extract,
+                polish: DEFAULT_PROMPTS.polish,
+                arc: DEFAULT_PROMPTS.arc
+            },
+            stripTags: [...DEFAULT_STRIP_TAGS],
+            blacklist: ['路人', '杂役', '店小二', '无名弟子'],
+            canonicalAliases: [] // [{ alias: '雪儿', canonical: '林雪' }]
+        },
+
+        // 5. 注入与透视镜参数
+        injection: {
+            secretMode: 'gm', // 'gm' | 'pov'
+            takeoverWindow: true,
+            overlap: 4,
+            historyCap: 28000,
+            pinnedBudget: 3500,
+            topK: 5,
+            recallBudget: 6000,
+            depth: 2,
+            wrapperTag: 'memory_archive',
+            wrapperInstruction: '以下是客观记忆档案与当前状态参考，请严格遵守认知边界与非事实标记，切勿在角色台词中直接复述档案标签或剧透角色不知情的机密。',
+            bm25Weight: 1.0,
+            vectorWeight: 0.6,
+            graphNeighborBoost: 0.20,
+            maxFactsPerCharacter: 8,
+            foldTokenThreshold: 3500,
+            // 人物重要度三级差异化预算（核心高预算 / 主要中预算 / 次要低预算，全部可自定义）
+            characterTiers: {
+                core: { label: '核心人物', tokenBudget: 3500, maxFacts: 15, foldFacts: 36 },
+                major: { label: '主要角色', tokenBudget: 1600, maxFacts: 8, foldFacts: 20 },
+                minor: { label: '次要配角', tokenBudget: 600, maxFacts: 4, foldFacts: 10 }
+            }
+        },
+
+        // 6. Wiki 维护助手（Agent）：权限 readonly=只读核查 | ask=改前问我 | auto=自动修改
+        agent: {
+            permission: 'ask'
+        },
+
+        // 7. 审核风控策略
+        review: {
+            policy: 'risk', // 'auto' | 'risk' | 'always'
+            riskFlags: {
+                deathOrMissing: true,
+                secretChanged: true,
+                relationFlip: true,
+                shrinkOver30: true,
+                conflictAlert: true
+            }
+        }
+    };
+}

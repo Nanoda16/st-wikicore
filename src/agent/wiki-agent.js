@@ -1,0 +1,380 @@
+// Wiki 维护助手（Agent Harness）：权限受限在查、改 Wiki 内容范围内的对话助手。
+// 用法示例：「核对某角色页里的人际关系，对照 F90-F130 原文，写错了就改」。
+// 协议：统一使用 JSON 动作协议，每轮输出纯文本或 {"tool":"...","args":{...}}。
+// 权限分三档（settings.agent.permission）：readonly / ask / auto，所有写入走独立 commit 可回滚。
+
+import { parsePageMarkdown, serializePageMarkdown, isPageLocked } from '../engine/markdown-ast.js';
+
+export const AGENT_PERMISSIONS = Object.freeze(['readonly', 'ask', 'auto']);
+export const AGENT_MAX_TOOL_ROUNDS = 16;
+const TOOL_RESULT_BUDGET = 7000;
+const PAGE_READ_BUDGET = 7000;
+
+export const AGENT_SYSTEM_PROMPT = `你是 WikiCore 的 Wiki 维护助手，负责核查和修正 SillyTavern 长期记忆 Wiki。
+
+回复格式：每轮只做一件事，要么调用一个工具，要么输出最终中文答复。
+调用工具时只输出单个 JSON 对象，不加其他文字：{"tool":"工具名","args":{...}}
+
+可用工具：
+- list_pages：{"tool":"list_pages","args":{"category":"character"}}，category 可省略，列出页面清单。
+- search_wiki：{"tool":"search_wiki","args":{"query":"关键词"}}，按关键词检索页面。
+- read_page：{"tool":"read_page","args":{"page":"标题或路径"}}，读取整页内容。
+- read_raw：{"tool":"read_raw","args":{"startFloor":90,"endFloor":130}}，读取指定楼层原始聊天记录。
+- replace_text：{"tool":"replace_text","args":{"page":"标题或路径","oldText":"原文片段","newText":"替换文本"}}，精确替换单处文本。
+- edit_section：{"tool":"edit_section","args":{"page":"标题或路径","heading":"已知事实","content":"新正文"}}，整节重写。
+- delete_bullets：{"tool":"delete_bullets","args":{"page":"标题或路径","heading":"已知事实","matchText":"匹配文本"}}，删除包含该文本的条目行。
+
+规则：
+1. 核对事实正误只认 read_raw 读到的原始楼层，不凭印象脑补。
+2. 改动保持最小范围，能用 replace_text 就不整节重写；精简时保留 [Fxxx] 出处。
+3. 需要修改多处时连续调工具全部完成再汇报，最终答复写明改了哪页、哪处以及依据楼层。
+4. 找不到页面或原文时如实说明，不编造。`;
+
+function truncate(text, budget) {
+const s = String(text || '');
+return s.length > budget? `${s.slice(0, budget)}\n…（已截断，共 ${s.length} 字）`: s;
+}
+
+/** 从模型回复里解析工具调用：纯 JSON 或 ```json 代码块，或混杂文本中的第一个含 tool 的对象。 */
+export function parseAgentToolCall(text) {
+const raw = String(text || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+const candidates = [];
+const fence = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
+if (fence) candidates.push(fence[1].trim());
+candidates.push(raw);
+const braceStart = raw.indexOf('{');
+if (braceStart >= 0) candidates.push(raw.slice(braceStart));
+for (const cand of candidates) {
+try {
+const obj = JSON.parse(cand);
+if (obj && typeof obj.tool === 'string') return { tool: obj.tool, args: obj.args || {}};
+} catch { /* try next */}
+// 容错：截到最后一个} 再试一次
+const lastBrace = cand.lastIndexOf('}');
+if (lastBrace > 0) {
+try {
+const obj = JSON.parse(cand.slice(0, lastBrace + 1));
+if (obj && typeof obj.tool === 'string') return { tool: obj.tool, args: obj.args || {}};
+} catch { /* give up on this candidate */}
+}
+}
+return null;
+}
+
+export const AGENT_WRITE_TOOLS = Object.freeze(['replace_text', 'edit_section', 'delete_bullets']);
+
+/**
+* 工具执行器：deps 由宿主注入。
+* deps = {
+* vaultManager, // listPages()/getPageByTitle()/resolvePage()
+* searchFn(query) -> [{title, category, summary, score}], // 可空
+* readRawRange(startFloor, endFloor) -> Promise<string>, // 读原始楼层文本
+* saveFiles(filesMap, summary) -> Promise<void>, // 一笔版本提交
+* permission: 'readonly'|'ask'|'auto',
+*}
+*/
+export class WikiAgentTools {
+constructor(deps) {
+this.deps = deps;
+// ask 档位下挂起的写入：{id, tool, args, pageTitle, preview}
+this.pendingWrites = [];
+this._pendingSeq = 0;
+}
+
+setPermission(p) {
+this.deps.permission = AGENT_PERMISSIONS.includes(p)? p: 'ask';
+}
+
+_resolvePage(pageRef) {
+const vm = this.deps.vaultManager;
+if (!vm ||!pageRef) return null;
+const pages = (vm.listPages() || []).map((x) => ({ ...x, relPath: x.relPath || x.rel_path || '' }));
+        const ref = String(pageRef || '').trim();
+        if (!ref) return null;
+        return pages.find((x) => x.title === ref || x.relPath === ref || x.id === ref)
+            || pages.find((x) => x.title && (ref.includes(x.title) || x.title.includes(ref)))
+            || null;
+}
+
+async _headFiles() {
+return this.deps.getHeadFiles? await this.deps.getHeadFiles(): null;
+}
+
+/** 取得某页最新内容：若 ask 模式下已有未确认的挂起修改，在此基础上继续叠加，避免同页多处修改互相覆盖。 */
+_latestContentFor(relPath, headFiles) {
+for (let i = this.pendingWrites.length - 1; i >= 0; i--) {
+if (this.pendingWrites[i].relPath === relPath) return this.pendingWrites[i].newContent;
+}
+return headFiles?.[relPath];
+}
+
+async run(tool, args = {}) {
+switch (tool) {
+case 'list_pages': return this._listPages(args);
+case 'search_wiki': return this._search(args);
+case 'read_page': return this._readPage(args);
+case 'read_raw': return this._readRaw(args);
+case 'replace_text':
+case 'edit_section':
+case 'delete_bullets':
+return this._write(tool, args);
+default:
+return { ok: false, text: `未知工具：${tool}`};
+}
+}
+
+_listPages(args) {
+const pages = this.deps.vaultManager?.listPages() || [];
+const cat = String(args.category || '').trim();
+const rows = pages
+.filter((p) =>!cat || p.category === cat)
+.slice(0, 120)
+.map((p) => `- ${p.title}（${p.category}，${p.relPath || p.rel_path || ''}）${p.summary? `：${p.summary}`: ''}`);
+return { ok: true, text: rows.length? rows.join('\n'): '（没有符合条件的页面）'};
+}
+
+async _search(args) {
+const query = String(args.query || '').trim();
+if (!query) return { ok: false, text: 'search_wiki 需要 query'};
+if (!this.deps.searchFn) return { ok: false, text: '当前环境没有接入检索'};
+const hits = await this.deps.searchFn(query);
+const rows = (hits || []).slice(0, 10).map((h) => `- ${h.title}（${h.category}${h.relPath ? `，${h.relPath}` : ''}）${h.summary? `：${h.summary}`: ''}`);
+return { ok: true, text: rows.length? rows.join('\n'): '（没有命中）'};
+}
+
+async _readPage(args) {
+const page = this._resolvePage(String(args.page || ''));
+if (!page) return { ok: false, text: `找不到页面：${args.page}`};
+const files = await this._headFiles();
+const content = this._latestContentFor(page.relPath, files) ?? '';
+        if (!content) return { ok: false, text: `页面「${page.title}」暂时读不到内容` };
+return { ok: true, text: truncate(`# ${page.title}（${page.relPath}）\n\n${content}`, PAGE_READ_BUDGET)};
+}
+
+async _readRaw(args) {
+const start = Math.max(0, Math.floor(Number(args.startFloor) || 0));
+const end = Math.max(start, Math.floor(Number(args.endFloor) || start));
+if (end - start > 200) return { ok: false, text: '一次最多读 200 楼，请缩小范围'};
+if (!this.deps.readRawRange) return { ok: false, text: '当前环境读不到原始楼层'};
+const text = await this.deps.readRawRange(start, end);
+if (!text) return { ok: false, text: `F${start}-F${end} 没有可读的原始记录`};
+return { ok: true, text: truncate(text, TOOL_RESULT_BUDGET)};
+}
+
+/** 计算写入结果（不落盘）：返回 {files, preview} 或 {error}。 */
+_computeWrite(tool, args, currentContent) {
+const page = this._resolvePage(String(args.page || ''));
+if (!page) return { error: `找不到页面：${args.page}`};
+if (isPageLocked(parsePageMarkdown(currentContent || ''))) return { error: `页面「${page.title}」已锁定，拒绝修改` };
+return { page};
+}
+
+async _write(tool, args) {
+const permission = this.deps.permission || 'ask';
+if (permission === 'readonly') {
+return { ok: false, text: '当前是「只读」权限，维护助手不能修改 Wiki。请告诉用户切换权限后再试。'};
+}
+const files0 = await this._headFiles();
+        const probe = this._resolvePage(String(args.page || ''));
+        if (!probe) return { ok: false, text: `找不到页面：${args.page}` };
+        const baseContent = this._latestContentFor(probe.relPath, files0);
+        if (typeof baseContent !== 'string') {
+            return { ok: false, text: `读不到页面当前内容：${probe.relPath}` };
+        }
+        const { page, error } = this._computeWrite(tool, args, baseContent);
+        if (error) return { ok: false, text: error };
+        const built = buildEditedContent(tool, args, baseContent);
+if (built.error) return { ok: false, text: built.error};
+const preview = built.preview;
+if (permission === 'ask') {
+const pending = {
+id: `pw${++this._pendingSeq}`,
+tool,
+args: JSON.parse(JSON.stringify(args || {})),
+pageTitle: page.title,
+relPath: page.relPath,
+newContent: built.newContent,
+preview
+};
+this.pendingWrites.push(pending);
+return {
+ok: true,
+pending: pending.id,
+text: `修改已加入待确认清单（${page.title}）：${preview}。用户会在本轮结束后统一确认，你不要停下来等——请继续完成剩下的查改工作，全部做完后在最终答复里汇总所有待确认的修改。`
+};
+}
+await this.deps.saveFiles({ [page.relPath]: built.newContent}, `维护助手：${preview}`);
+return { ok: true, text: `已修改并保存（${page.title}）：${preview}。该修改是一笔独立版本提交，可在时光机回滚。`};
+}
+
+/** ask 档：用户确认后基于当前最新 HEAD 重新应用该条修改并落盘，避免同页多条待确认修改互相覆盖。 */
+async confirmPendingWrite(id) {
+const idx = this.pendingWrites.findIndex((p) => p.id === id);
+if (idx < 0) return { ok: false, text: '这条待确认修改已不存在'};
+const [pending] = this.pendingWrites.splice(idx, 1);
+const headFiles = await this._headFiles();
+const currentContent = headFiles?.[pending.relPath];
+let contentToSave = pending.newContent;
+if (typeof currentContent === 'string') {
+const lockCheck = this._computeWrite(pending.tool, pending.args, currentContent);
+if (lockCheck.error) return { ok: false, text: `确认落盘失败：${lockCheck.error}` };
+const reapplied = buildEditedContent(pending.tool, pending.args, currentContent);
+if (reapplied.error) {
+return { ok: false, text: `页面内容已变化，无法安全重放该修改（${reapplied.error}）` };
+}
+contentToSave = reapplied.newContent;
+}
+await this.deps.saveFiles({ [pending.relPath]: contentToSave}, `维护助手：${pending.preview}`);
+return { ok: true, text: `已按确认修改「${pending.pageTitle}」：${pending.preview}`};
+}
+
+rejectPendingWrite(id) {
+const idx = this.pendingWrites.findIndex((p) => p.id === id);
+if (idx < 0) return { ok: false, text: '这条待确认修改已不存在'};
+const [pending] = this.pendingWrites.splice(idx, 1);
+return { ok: true, text: `已放弃对「${pending.pageTitle}」的修改：${pending.preview}`};
+}
+}
+
+/** 纯函数：按写入工具把页面内容算出新版本 + 人类可读预览（可单测）。 */
+export function buildEditedContent(tool, args, oldContent) {
+const parsed = parsePageMarkdown(oldContent);
+if (tool === 'replace_text') {
+const oldText = String(args.oldText || '');
+const newText = String(args.newText || '');
+if (!oldText) return { error: 'replace_text 需要 oldText'};
+if (!oldContent.includes(oldText)) return { error: `在页面里找不到这段原文，无法替换：「${oldText.slice(0, 60)}…」`};
+if (oldContent.split(oldText).length > 2) return { error: '这段原文在页面里出现了多次，请给更长的 oldText 精确定位'};
+// 检查锁定小节保护：绝不允许 replace_text 绕过小节锁改写已锁内容
+const hitPos = oldContent.indexOf(oldText);
+const hitEnd = hitPos + oldText.length;
+const fmEnd = oldContent.startsWith('---') ? oldContent.indexOf('\n---', 3) : -1;
+if (fmEnd > 0 && hitPos < fmEnd + 4 && /\blocked(_sections)?\s*:/i.test(oldText)) {
+return { error: '拒绝通过 replace_text 修改页面的锁定元数据' };
+}
+for (const sec of parsed.sections || []) {
+if (!sec.locked) continue;
+const headingToken = `## ${sec.heading}`;
+const secStart = oldContent.indexOf(headingToken);
+if (secStart < 0) continue;
+const nextHeading = oldContent.indexOf('\n## ', secStart + headingToken.length);
+const secEnd = nextHeading >= 0 ? nextHeading : oldContent.length;
+if (hitPos < secEnd && hitEnd > secStart) {
+return { error: `小节「${sec.heading}」已锁定，拒绝修改` };
+}
+}
+return {
+newContent: oldContent.replace(oldText, newText),
+preview: `把「${oldText.slice(0, 50)}…」改为「${newText.slice(0, 50)}…」`
+};
+}
+const heading = String(args.heading || '').trim();
+if (!heading) return { error: `${tool} 需要 heading`};
+const sec = parsed.sections.find((s) => s.heading === heading);
+if (!sec) return { error: `页面里没有「${heading}」小节`};
+if (sec.locked) return { error: `小节「${heading}」已锁定，拒绝修改`};
+if (tool === 'edit_section') {
+const content = String(args.content || '');
+sec.content = content;
+return {
+newContent: serializePageMarkdown(parsed),
+preview: `重写小节「${heading}」（新内容 ${content.length} 字）`
+};
+}
+if (tool === 'delete_bullets') {
+const matchText = String(args.matchText || '').trim();
+if (!matchText) return { error: 'delete_bullets 需要 matchText'};
+const lines = String(sec.content || '').split('\n');
+const kept = lines.filter((l) =>!(l.trim().startsWith('- ') && l.includes(matchText)));
+const removed = lines.length - kept.length;
+if (!removed) return { error: `「${heading}」里没有包含「${matchText.slice(0, 40)}」的条目`};
+sec.content = kept.join('\n');
+return {
+newContent: serializePageMarkdown(parsed),
+preview: `从「${heading}」删除 ${removed} 条包含「${matchText.slice(0, 40)}」的条目`
+};
+}
+return { error: `未知写入工具：${tool}`};
+}
+
+/**
+* 跑一轮用户消息：组装上下文 → 模型/工具多轮循环 → 返回 {reply, activities}。
+* callModel(messages) -> Promise<string> 由宿主注入（绑定副模型 profile）。
+* session.messages 是可变数组，本函数会往里追加 user/assistant/tool 记录。
+*/
+export async function runAgentTurn({ session, userText, callModel, tools, onActivity = null, maxRounds = AGENT_MAX_TOOL_ROUNDS}) {
+session.messages.push({ role: 'user', content: String(userText || ''), ts: Date.now()});
+const activities = [];
+const note = (text) => {
+activities.push(text);
+if (onActivity) { try { onActivity(text);} catch { /* UI 回调不影响主流程 */}}
+};
+for (let round = 0; round < maxRounds; round++) {
+const messages = buildAgentMessages(session);
+const raw = await callModel(messages);
+const call = parseAgentToolCall(raw);
+if (!call) {
+const reply = String(raw || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim() || '（助手没有返回内容）';
+session.messages.push({ role: 'assistant', content: reply, ts: Date.now()});
+return { reply, activities};
+}
+note(`调用工具 ${call.tool}`);
+const result = await tools.run(call.tool, call.args || {});
+session.messages.push({
+role: 'tool',
+content: result.text,
+tool: call.tool,
+callJson: JSON.stringify({ tool: call.tool, args: call.args || {} }),
+pending: result.pending || null,
+ts: Date.now()
+});
+note(result.ok? `工具 ${call.tool} 完成`: `工具 ${call.tool} 未成功：${result.text.slice(0, 60)}`);
+}
+const reply = '这一轮查/改的步骤有点多，我先停下来。已经查到的内容都在会话里了，你可以让我接着继续。';
+session.messages.push({ role: 'assistant', content: reply, ts: Date.now()});
+return { reply, activities};
+}
+
+/** 组装发给模型的 messages：系统提示 + 会话历史（还原 assistant 工具调用并严格保持 user/assistant 交替）。 */
+export function buildAgentMessages(session) {
+const rawMsgs = [{ role: 'system', content: AGENT_SYSTEM_PROMPT }];
+for (const m of session.messages) {
+if (m.role === 'user') {
+rawMsgs.push({ role: 'user', content: m.content });
+} else if (m.role === 'assistant') {
+rawMsgs.push({ role: 'assistant', content: m.content });
+} else if (m.role === 'tool') {
+if (m.callJson) rawMsgs.push({ role: 'assistant', content: m.callJson });
+rawMsgs.push({ role: 'user', content: `[工具 ${m.tool || 'tool'} 返回]\n${m.content}` });
+}
+}
+// 合并相邻同角色消息，保证兼容严格校验 user/assistant 交替的 API 后端
+const messages = [];
+for (const msg of rawMsgs) {
+const prev = messages[messages.length - 1];
+if (prev && prev.role === msg.role && msg.role !== 'system') {
+prev.content = `${prev.content}\n\n${msg.content}`;
+} else {
+messages.push({ ...msg });
+}
+}
+return messages;
+}
+
+/** 会话上下文字符数（给 UI 的「上下文字符数查看」用）：系统提示 + 全部消息。 */
+export function agentContextChars(session) {
+let total = AGENT_SYSTEM_PROMPT.length;
+for (const m of session.messages) total += String(m.content || '').length;
+return total;
+}
+
+export function createAgentSession(title = '') {
+const now = Date.now();
+return {
+id: `s${now.toString(36)}${Math.floor(Math.random() * 1e4).toString(36)}`,
+title: title || `会话 ${new Date(now).toLocaleString()}`,
+createdAt: now,
+updatedAt: now,
+messages: []
+};
+}

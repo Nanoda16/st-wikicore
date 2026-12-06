@@ -1,0 +1,1018 @@
+// 页签 2：Wiki 知识库编辑器（分类筛选、WASM 混合检索分数、卡片表单/源码双模编辑、双链跳转、原楼层浮窗、小节/整页锁、重命名与合并）
+
+import {
+    CHARACTER_STANDARD_SECTIONS,
+    createCharacterTemplate,
+    createGenericEntityTemplate,
+    ensureSection,
+    formatSectionBullets,
+    isPageLocked,
+    parsePageMarkdown,
+    parseSectionBullets,
+    serializePageMarkdown,
+    setPageLocked,
+    setSectionLocked
+} from '../engine/markdown-ast.js';
+import { normalizePageId } from '../engine/vault-manager.js';
+import { sanitizeRpMessageForCompile } from '../write-path/extractor.js';
+import { showToast } from './workspace-dialog.js';
+
+const LOCK_SVG = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="3.5" y="7" width="9" height="6.5" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg>`;
+const UNLOCK_SVG = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="3.5" y="7" width="9" height="6.5" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 4.6-1.3"/></svg>`;
+
+const CATEGORIES = [
+    { id: 'all', label: '全部' },
+    { id: '_meta', label: '全局快照' },
+    { id: 'character', label: '人物' },
+    { id: 'location', label: '地点' },
+    { id: 'faction', label: '势力' },
+    { id: 'item', label: '物品' },
+    { id: 'lore', label: '设定' },
+    { id: 'episode', label: '幕与卷' },
+    { id: 'raw', label: '原始楼层' }
+];
+
+const CATEGORY_ORDER = {
+    character: 1,
+    _meta: 2,
+    location: 3,
+    faction: 4,
+    item: 5,
+    lore: 6,
+    episode: 7,
+    arc: 8
+};
+
+// 从条目文本中剥离 cite:raw/...#Fxxxx 底层溯源尾巴，同时提取楼层号供清爽胶囊展示
+function parseDisplayBullet(rawLine) {
+    let text = String(rawLine || '');
+    let floorNum = null;
+    const citeMatch = text.match(/\s*cite:[^\s#]+(?:#F(\d+))?/i);
+    if (citeMatch) {
+        if (citeMatch[1]) floorNum = Number(citeMatch[1]);
+        text = text.replace(/\s*cite:[^\s#]+(?:#F\d+)?/gi, '').trim();
+    }
+    const prefixFloor = text.match(/^\[F(\d+)\]\s*/i);
+    if (prefixFloor) {
+        if (floorNum === null) floorNum = Number(prefixFloor[1]);
+        text = text.slice(prefixFloor[0].length).trim();
+    }
+    // 顺手把 [[实体名]] 渲染为干净可读文本（详情或预览里保留交互双链）
+    const cleanText = text.replace(/\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|([^\]]+))?\]\]/g, (_m, t, d) => d || t);
+    return { cleanText, floorNum, rawLine };
+}
+
+function esc(s) {
+    return String(s ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+}
+
+function renderPreviewHtml(markdown) {
+    const body = String(markdown || '').replace(/^---[\s\S]*?---\s*/, '');
+    const lines = body.split('\n');
+    const out = [];
+    let inList = false;
+
+    const formatInline = (text) => {
+        let html = esc(text);
+        // [[target|display]] -> 可点击页内跳转按钮
+        html = html.replace(/\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|([^\]]+))?\]\]/g, (_m, target, display) => {
+            const label = display || target;
+            return `<button type="button" class="wc-wikilink" data-jump-page="${esc(target.trim())}">${esc(label.trim())}</button>`;
+        });
+        // #F0540 或 [F540] -> 原楼层浮窗触发按钮
+        html = html.replace(/(?:cite:[^\s#]+)?#F(\d+)/gi, (_m, num) => {
+            return `<button type="button" class="wc-floor-link" data-floor-num="${Number(num)}">#F${num}</button>`;
+        });
+        html = html.replace(/\[F(\d+)\]/gi, (_m, num) => {
+            return `<button type="button" class="wc-floor-link" data-floor-num="${Number(num)}">[F${num}]</button>`;
+        });
+        return html;
+    };
+
+    for (const line of lines) {
+        const t = line.trim();
+        if (!t) {
+            if (inList) {
+                out.push('</ul>');
+                inList = false;
+            }
+            continue;
+        }
+        if (/^##\s+/.test(t)) {
+            if (inList) {
+                out.push('</ul>');
+                inList = false;
+            }
+            const cleanH = t.replace(/^##\s+/, '').replace(/<!--\s*locked\s*-->/i, '').trim();
+            const isL = /<!--\s*locked\s*-->/i.test(t);
+            out.push(`<h2>${esc(cleanH)}${isL ? ' <span class="wc-tag">已锁定</span>' : ''}</h2>`);
+        } else if (/^###\s+/.test(t)) {
+            if (inList) {
+                out.push('</ul>');
+                inList = false;
+            }
+            out.push(`<h3>${esc(t.replace(/^###\s+/, ''))}</h3>`);
+        } else if (/^[-*]\s+/.test(t)) {
+            if (!inList) {
+                out.push('<ul>');
+                inList = true;
+            }
+            out.push(`<li>${formatInline(t.replace(/^[-*]\s+/, ''))}</li>`);
+        } else {
+            if (inList) {
+                out.push('</ul>');
+                inList = false;
+            }
+            out.push(`<p>${formatInline(t)}</p>`);
+        }
+    }
+    if (inList) out.push('</ul>');
+    return out.join('\n') || '<p class="wc-muted">暂无正文内容</p>';
+}
+
+export function createWikiEditorTab(app) {
+    let activeCategory = 'all';
+    let searchQuery = '';
+    let selectedRelPath = '';
+    let editorMode = 'card'; // 'card' | 'source' | 'preview'
+    let batchMode = false;
+    const checkedPaths = new Set();
+    const expandedSections = new Set();
+    let floorDialog = null;
+    let itemDialog = null;
+    let floorShowRaw = false;
+
+    function bindBackdropClose(dlg) {
+        dlg.addEventListener('click', (e) => {
+            if (e.target !== dlg) return;
+            const r = dlg.getBoundingClientRect();
+            if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) {
+                dlg.close();
+            }
+        });
+    }
+
+    function openFloorPopover(floorNum) {
+        const msgs = app.getMessages();
+        const msg = msgs[floorNum - 1];
+        if (!floorDialog) {
+            floorDialog = document.createElement('dialog');
+            floorDialog.className = 'wc-root wc-floor-popover';
+            floorDialog.setAttribute('closedby', 'any');
+            bindBackdropClose(floorDialog);
+            document.body.appendChild(floorDialog);
+        }
+        const renderPop = () => {
+            const rawText = msg ? (msg.mes || msg.content || '') : `未在当前聊天中找到第 ${floorNum} 楼原文。`;
+            const stripTags = app.settingsStore.get()?.prompts?.stripTags;
+            const displayText = floorShowRaw
+                ? rawText
+                : (msg ? sanitizeRpMessageForCompile(rawText, { maxCharsPerFloor: 16000, stripTags }) : rawText);
+
+            floorDialog.setAttribute('data-wc-theme', app.settingsStore.get().theme || 'auto');
+            floorDialog.innerHTML = `
+                <div class="wc-header">
+                    <h3 class="wc-title">原楼层 #F${floorNum}${msg ? ` · ${esc(msg.name || (msg.is_user ? '主角' : '角色'))}` : ''}</h3>
+                    <div class="wc-header-actions">
+                        <button type="button" class="wc-btn wc-btn-sm" data-toggle-raw>${floorShowRaw ? '仅看纯剧情' : '原始源码'}</button>
+                        <button type="button" class="wc-btn wc-btn-sm" data-close-pop>关闭</button>
+                    </div>
+                </div>
+                <div class="wc-panel-inner" style="overflow-y:auto;flex:1 1 auto;">
+                    <div class="wc-preview-box" style="white-space:pre-wrap;">${esc(displayText || '（清洗后正文为空，可点右上角查看原始源码）')}</div>
+                </div>
+            `;
+            floorDialog.querySelector('[data-toggle-raw]').addEventListener('click', () => {
+                floorShowRaw = !floorShowRaw;
+                renderPop();
+            });
+            floorDialog.querySelector('[data-close-pop]').addEventListener('click', () => floorDialog.close());
+        };
+        renderPop();
+        if (!floorDialog.open) floorDialog.showModal();
+    }
+
+    function openItemDetailModal({
+        container,
+        files,
+        parsed,
+        sec,
+        bullets,
+        idx,
+        isFactLike,
+        otherChars,
+        onDone
+    }) {
+        if (!itemDialog) {
+            itemDialog = document.createElement('dialog');
+            itemDialog.className = 'wc-root wc-item-modal';
+            itemDialog.setAttribute('closedby', 'any');
+            bindBackdropClose(itemDialog);
+            document.body.appendChild(itemDialog);
+        }
+        const fm = parsed.frontmatter;
+        const rawLine = bullets[idx] || '';
+        const info = parseDisplayBullet(rawLine);
+        const citePartMatch = rawLine.match(/(\s*cite:[^\s#]+(?:#F\d+)?)/i);
+        const preservedCite = citePartMatch ? citePartMatch[1] : '';
+
+        itemDialog.setAttribute('data-wc-theme', app.settingsStore.get().theme || 'auto');
+        itemDialog.innerHTML = `
+            <div class="wc-header">
+                <h3 class="wc-title">${esc(sec.heading)} · 条目详情</h3>
+                <div class="wc-header-actions">
+                    ${info.floorNum ? `<button type="button" class="wc-btn wc-btn-sm" data-pop-floor="${info.floorNum}">看 F${info.floorNum} 原话</button>` : ''}
+                    <button type="button" class="wc-btn wc-btn-sm" data-close-item>关闭</button>
+                </div>
+            </div>
+            <div class="wc-panel-inner" style="overflow-y:auto;flex:1 1 auto;">
+                <label class="wc-field">
+                    <span class="wc-label">条目内容（保存时自动保留底层溯源标记）</span>
+                    <textarea class="wc-textarea" id="wc-item-edit-box" rows="6">${esc(rawLine.replace(/\s*cite:[^\s#]+(?:#F\d+)?/gi, '').trim())}</textarea>
+                </label>
+                <div class="wc-row">
+                    <button type="button" class="wc-btn wc-btn-primary" id="wc-item-save-btn">保存修改</button>
+                    ${isFactLike ? '<button type="button" class="wc-btn" id="wc-item-nonfact-btn">移入非事实区</button>' : ''}
+                    ${otherChars.length > 0 && fm.category === 'character' ? '<button type="button" class="wc-btn" id="wc-item-transfer-btn">转交其他角色</button>' : ''}
+                    <button type="button" class="wc-btn wc-btn-danger" id="wc-item-del-btn">删除条目</button>
+                </div>
+            </div>
+        `;
+
+        itemDialog.querySelector('[data-close-item]').addEventListener('click', () => itemDialog.close());
+        const popFloorBtn = itemDialog.querySelector('[data-pop-floor]');
+        if (popFloorBtn) {
+            popFloorBtn.addEventListener('click', () => openFloorPopover(Number(popFloorBtn.dataset.popFloor)));
+        }
+
+        itemDialog.querySelector('#wc-item-save-btn').addEventListener('click', async () => {
+            const edited = itemDialog.querySelector('#wc-item-edit-box').value.trim();
+            if (!edited) return;
+            bullets[idx] = preservedCite && !/cite:/i.test(edited) ? `${edited}${preservedCite}` : edited;
+            sec.content = formatSectionBullets(bullets);
+            const nextFiles = { ...files, [selectedRelPath]: serializePageMarkdown(parsed) };
+            await saveManualEdit(nextFiles, `修改条目：${fm.title}##${sec.heading}`);
+            itemDialog.close();
+            showToast('条目已更新', 'ok');
+            onDone();
+        });
+
+        const nfBtn = itemDialog.querySelector('#wc-item-nonfact-btn');
+        if (nfBtn) {
+            nfBtn.addEventListener('click', async () => {
+                const label = window.prompt('标注非事实类型（dream / rumor / lie / imagination）：', 'dream') || 'dream';
+                const [moved] = bullets.splice(idx, 1);
+                sec.content = formatSectionBullets(bullets);
+                const nfSec = ensureSection(parsed, '非事实记录');
+                const nfItems = parseSectionBullets(nfSec.content);
+                nfItems.push(`[${label.trim()}] ${moved}`);
+                nfSec.content = formatSectionBullets(nfItems);
+                const nextFiles = { ...files, [selectedRelPath]: serializePageMarkdown(parsed) };
+                await saveManualEdit(nextFiles, `移入非事实区：${fm.title}`);
+                itemDialog.close();
+                showToast('已移入非事实记录区', 'ok');
+                onDone();
+            });
+        }
+
+        const trBtn = itemDialog.querySelector('#wc-item-transfer-btn');
+        if (trBtn) {
+            trBtn.addEventListener('click', async () => {
+                const names = otherChars.map((c) => c.name).join(' / ');
+                const targetName = window.prompt(`转交给哪位角色？（可选：${names}）`, otherChars[0]?.name || '');
+                if (!targetName) return;
+                const target = otherChars.find((c) => c.name === targetName.trim());
+                if (!target) {
+                    showToast('未找到目标角色词条', 'danger');
+                    return;
+                }
+                const [moved] = bullets.splice(idx, 1);
+                sec.content = formatSectionBullets(bullets);
+                const targetPage = parsePageMarkdown(files[target.relPath]);
+                const targetSec = ensureSection(targetPage, sec.heading);
+                const tBullets = parseSectionBullets(targetSec.content);
+                tBullets.push(moved);
+                targetSec.content = formatSectionBullets(tBullets);
+                const nextFiles = {
+                    ...files,
+                    [selectedRelPath]: serializePageMarkdown(parsed),
+                    [target.relPath]: serializePageMarkdown(targetPage)
+                };
+                await saveManualEdit(nextFiles, `条目转交：${fm.title} -> ${target.name}`);
+                itemDialog.close();
+                showToast(`已转交给 ${target.name}`, 'ok');
+                onDone();
+            });
+        }
+
+        itemDialog.querySelector('#wc-item-del-btn').addEventListener('click', async () => {
+            bullets.splice(idx, 1);
+            sec.content = formatSectionBullets(bullets);
+            const nextFiles = { ...files, [selectedRelPath]: serializePageMarkdown(parsed) };
+            await saveManualEdit(nextFiles, `删除条目：${fm.title}##${sec.heading}`);
+            itemDialog.close();
+            showToast('已删除条目');
+            onDone();
+        });
+
+        if (!itemDialog.open) itemDialog.showModal();
+    }
+
+    async function saveManualEdit(nextFiles, summary) {
+        const head = await app.vcs.getHeadCommit();
+        const commit = await app.vcs.createCommit({
+            vaultId: head?.vaultId || `vault_${Date.now().toString(36)}`,
+            parentId: head?.commitId || null,
+            filesMap: nextFiles,
+            floorRange: head?.floorRange || [0, 0],
+            compiledThrough: head?.compiledThrough || 0,
+            source: 'manual-edit',
+            summary
+        });
+        await app.persistMetadataPointer(app.vcs.buildMetadataPointer(commit));
+        app.syncStatus();
+    }
+
+    return async function renderWikiEditor(container, payload = null) {
+        const head = await app.vcs.getHeadCommit();
+        const files = head ? await app.vcs.readTreeFiles(head.tree) : {};
+        const main = app.vaultManager.mainVault;
+
+        // 若通过外部跳转（如体检直跳或双链跳转）指定了 pageId
+        if (payload?.pageId) {
+            const pageInfo = main?.getPage(payload.pageId);
+            if (pageInfo?.found && files[pageInfo.rel_path]) {
+                selectedRelPath = pageInfo.rel_path;
+            }
+        }
+
+        // 组装列表条目（支持搜索与分类过滤）
+        let listItems = [];
+        if (activeCategory === 'raw') {
+            listItems = Object.keys(files)
+                .filter((p) => p.startsWith('raw/'))
+                .sort()
+                .map((relPath) => ({
+                    relPath,
+                    pageId: relPath,
+                    title: relPath.replace(/^raw\//, ''),
+                    category: 'raw',
+                    summary: `${files[relPath].length} 字符`,
+                    scoreLabel: ''
+                }));
+            if (searchQuery.trim()) {
+                const q = searchQuery.trim().toLowerCase();
+                listItems = listItems.filter((i) => i.title.toLowerCase().includes(q) || files[i.relPath].toLowerCase().includes(q));
+            }
+        } else if (searchQuery.trim() && main) {
+            const sr = main.search(searchQuery.trim(), 20, {});
+            listItems = (sr.hits || [])
+                .filter((h) => activeCategory === 'all' || (activeCategory === 'episode' ? (h.category === 'episode' || h.category === 'arc') : h.category === activeCategory))
+                .map((h) => ({
+                    relPath: h.rel_path,
+                    pageId: h.page_id,
+                    title: h.title,
+                    category: h.category,
+                    summary: h.summary,
+                    scoreLabel: `BM25 ${h.bm25_score.toFixed(1)} · 图 ${h.graph_boost.toFixed(3)}`
+                }));
+        } else {
+            const pages = main ? main.listPages() : [];
+            listItems = pages
+                .filter((p) => {
+                    if (activeCategory === 'all') return true;
+                    if (activeCategory === 'episode') return p.category === 'episode' || p.category === 'arc';
+                    return p.category === activeCategory;
+                })
+                .sort((a, b) => {
+                    const oa = CATEGORY_ORDER[a.category] ?? 9;
+                    const ob = CATEGORY_ORDER[b.category] ?? 9;
+                    if (oa !== ob) return oa - ob;
+                    return a.title.localeCompare(b.title, 'zh-CN');
+                })
+                .map((p) => ({
+                    relPath: p.rel_path,
+                    pageId: p.page_id,
+                    title: p.title,
+                    category: p.category,
+                    summary: p.summary,
+                    scoreLabel: `入链 ${p.in_degree}`
+                }));
+        }
+
+        if (!selectedRelPath || !(selectedRelPath in files)) {
+            selectedRelPath = listItems[0]?.relPath || Object.keys(files).find((k) => k.startsWith('wiki/')) || '';
+        }
+
+        container.innerHTML = '';
+
+        // 顶部分类筛选 + 实时搜索 + 新建词条
+        const topBar = document.createElement('div');
+        topBar.className = 'wc-section';
+        topBar.innerHTML = `
+            <div class="wc-row">
+                <input class="wc-input wc-grow" type="search" id="wc-wiki-search" placeholder="混合检索词条 / 别名 / 剧情关键词（直连 wikicore.wasm）" value="${esc(searchQuery)}" />
+                <button type="button" class="wc-btn wc-btn-primary" id="wc-new-page-btn">新建词条</button>
+                <button type="button" class="wc-btn" id="wc-batch-mode-btn" aria-pressed="${batchMode}">${batchMode ? '退出批量' : '批量管理'}</button>
+                <button type="button" class="wc-btn" id="wc-synth-profiles-btn">刷新画像</button>
+                <button type="button" class="wc-btn wc-btn-danger" id="wc-wipe-btn">全量清理</button>
+            </div>
+            <div class="wc-chip-bar" role="group" aria-label="词条分类筛选">
+                ${CATEGORIES.map((c) => `<button type="button" class="wc-chip" data-cat="${c.id}" aria-pressed="${activeCategory === c.id}">${c.label}</button>`).join('')}
+            </div>
+        `;
+        const searchInput = topBar.querySelector('#wc-wiki-search');
+        searchInput.addEventListener('input', (e) => {
+            searchQuery = e.target.value;
+            renderWikiEditor(container);
+            const refreshed = container.querySelector('#wc-wiki-search');
+            if (refreshed) {
+                refreshed.focus();
+                refreshed.setSelectionRange(searchQuery.length, searchQuery.length);
+            }
+        });
+        topBar.querySelectorAll('[data-cat]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                activeCategory = btn.dataset.cat;
+                renderWikiEditor(container);
+            });
+        });
+        topBar.querySelector('#wc-new-page-btn').addEventListener('click', async () => {
+            const name = window.prompt('输入新词条唯一正名（如：苏晚晴、青云峰）：');
+            if (!name || !name.trim()) return;
+            const cat = window.prompt('分类（character / location / faction / item / lore）：', 'character') || 'lore';
+            const cleanCat = ['character', 'location', 'faction', 'item', 'lore'].includes(cat.trim()) ? cat.trim() : 'lore';
+            const dirMap = { character: 'characters', location: 'locations', faction: 'factions', item: 'items', lore: 'lore' };
+            const rel = `wiki/${dirMap[cleanCat]}/${name.trim().replace(/[\\/:*?"<>|]/g, '-')}.md`;
+            const md = cleanCat === 'character'
+                ? createCharacterTemplate({ title: name.trim(), summary: '手动创建角色档案' })
+                : createGenericEntityTemplate({ title: name.trim(), category: cleanCat, summary: '手动创建词条' });
+            const nextFiles = { ...files, [rel]: md };
+            await saveManualEdit(nextFiles, `新建词条：${name.trim()}`);
+            selectedRelPath = rel;
+            showToast(`已创建词条：${name.trim()}`);
+            renderWikiEditor(container);
+        });
+        topBar.querySelector('#wc-synth-profiles-btn').addEventListener('click', async () => {
+            try {
+                const st = await app.jobQueue.getProfileSynthesisStatus();
+                const targets = (st.staleCount > 0 ? st.candidates.filter((c) => c.isStale) : st.candidates).slice(0, 15);
+                if (!targets.length) { showToast('当前没有需要刷新的人物画像'); return; }
+                const names = targets.map((c) => c.title).join('、');
+                if (!window.confirm(`将综合刷新以下 ${targets.length} 名人物的「核心设定 / 当前状态 / 人际关系 / 未兑现约定」：\n${names}\n\n原始事实一条不删，结果可去时光机一键回滚。继续吗？`)) return;
+                showToast(`正在综合刷新 ${targets.length} 名人物画像…`);
+                const { report } = await app.jobQueue.runProfileSynthesisPass({ relPaths: targets.map((c) => c.relPath) });
+                showToast(report.length ? `已刷新 ${report.length} 名人物画像` : '未做变更');
+                renderWikiEditor(container);
+            } catch (err) {
+                showToast(`刷新人物画像失败：${err?.message || err}`);
+            }
+        });
+        topBar.querySelector('#wc-batch-mode-btn').addEventListener('click', () => {
+            batchMode = !batchMode;
+            if (!batchMode) checkedPaths.clear();
+            renderWikiEditor(container);
+        });
+        topBar.querySelector('#wc-wipe-btn').addEventListener('click', async () => {
+            const totalFiles = Object.keys(files).length;
+            if (!totalFiles) { showToast('当前 Wiki 已经是空的'); return; }
+            if (!window.confirm(`全量清理将删除当前 Wiki 的全部 ${totalFiles} 个文件（词条页 + 原始楼层存档），并把编译进度归零、清空待审与批次记录。\n\n聊天记录本身不会动；清理本身是一笔提交，删错了可以去「时光机」回滚恢复。\n\n确定要清空并从第 1 楼重新编译吗？`)) return;
+            if (!window.confirm('再确认一次：真的要全量清理吗？')) return;
+            const headNow = await app.vcs.getHeadCommit();
+            const commit = await app.vcs.createCommit({
+                vaultId: headNow?.vaultId || `vault_${Date.now().toString(36)}`,
+                parentId: headNow?.commitId || null,
+                filesMap: {},
+                floorRange: [0, 0],
+                compiledThrough: 0,
+                source: 'manual-edit',
+                summary: '全量清理 Wiki（重建前清零）'
+            });
+            await app.persistMetadataPointer(app.vcs.buildMetadataPointer(commit));
+            await app.jobQueue.clearAllHistory();
+            checkedPaths.clear();
+            batchMode = false;
+            selectedRelPath = '';
+            await app.syncStatus();
+            showToast('Wiki 已全量清理，编译进度已归零，可以从第 1 楼重新编译');
+            renderWikiEditor(container);
+        });
+        container.appendChild(topBar);
+
+        // 批量管理工具条（仅批量模式显示）
+        if (batchMode) {
+            const batchBar = document.createElement('div');
+            batchBar.className = 'wc-section';
+            batchBar.innerHTML = `
+                <div class="wc-row">
+                    <span class="wc-grow" style="font-weight:600;">已选 ${checkedPaths.size} 条（点列表条目即可勾选/取消）</span>
+                    <button type="button" class="wc-btn wc-btn-sm" id="wc-batch-all">全选当前列表</button>
+                    <button type="button" class="wc-btn wc-btn-sm" id="wc-batch-invert">反选</button>
+                    <button type="button" class="wc-btn wc-btn-sm" id="wc-batch-none">清空选择</button>
+                    <button type="button" class="wc-btn wc-btn-sm wc-btn-danger" id="wc-batch-del" ${checkedPaths.size ? '' : 'disabled'}>删除所选 (${checkedPaths.size})</button>
+                </div>
+            `;
+            batchBar.querySelector('#wc-batch-all').addEventListener('click', () => {
+                listItems.forEach((i) => checkedPaths.add(i.relPath));
+                renderWikiEditor(container);
+            });
+            batchBar.querySelector('#wc-batch-invert').addEventListener('click', () => {
+                listItems.forEach((i) => { if (checkedPaths.has(i.relPath)) checkedPaths.delete(i.relPath); else checkedPaths.add(i.relPath); });
+                renderWikiEditor(container);
+            });
+            batchBar.querySelector('#wc-batch-none').addEventListener('click', () => {
+                checkedPaths.clear();
+                renderWikiEditor(container);
+            });
+            batchBar.querySelector('#wc-batch-del').addEventListener('click', async () => {
+                const targets = [...checkedPaths].filter((rp) => rp in files);
+                if (!targets.length) return;
+                if (!window.confirm(`确定删除所选 ${targets.length} 条吗？（一次提交完成，可在时光机回滚恢复）`)) return;
+                const nextFiles = { ...files };
+                targets.forEach((rp) => { delete nextFiles[rp]; });
+                await saveManualEdit(nextFiles, `批量删除 ${targets.length} 条：${targets.slice(0, 3).join('、')}${targets.length > 3 ? ' 等' : ''}`);
+                if (targets.includes(selectedRelPath)) selectedRelPath = '';
+                checkedPaths.clear();
+                showToast(`已批量删除 ${targets.length} 条`);
+                renderWikiEditor(container);
+            });
+            container.appendChild(batchBar);
+        }
+
+        // 主双栏区域
+        const layout = document.createElement('div');
+        layout.className = 'wc-wiki-layout';
+
+        // 左栏：1px 细线词条列表
+        const sidebar = document.createElement('aside');
+        sidebar.className = 'wc-wiki-sidebar';
+        sidebar.innerHTML = `
+            <div class="wc-section-head">
+                <span class="wc-section-title">词条目录 (${listItems.length})</span>
+            </div>
+            <div class="wc-list" style="max-height:520px;overflow-y:auto;">
+                ${listItems.map((item) => `
+                    <div class="wc-list-row wc-list-row-clickable ${item.relPath === selectedRelPath ? 'wc-list-row-active' : ''}" data-select-path="${esc(item.relPath)}">
+                        ${batchMode ? `<input type="checkbox" data-batch-check="${esc(item.relPath)}" ${checkedPaths.has(item.relPath) ? 'checked' : ''} style="width:18px;height:18px;flex:none;" aria-label="选择 ${esc(item.title)}" />` : ''}
+                        <div class="wc-grow">
+                            <div style="font-weight:600;font-size:14px;">${esc(item.title)}</div>
+                            <div class="wc-muted" style="font-size:12px;">${esc(item.summary || item.relPath)}</div>
+                        </div>
+                        <span class="wc-tag">${esc(item.scoreLabel || item.category)}</span>
+                    </div>
+                `).join('') || '<div class="wc-muted" style="padding:12px 4px;">没有匹配的词条</div>'}
+            </div>
+        `;
+        sidebar.querySelectorAll('[data-select-path]').forEach((row) => {
+            row.addEventListener('click', () => {
+                if (batchMode) {
+                    const rp = row.dataset.selectPath;
+                    if (checkedPaths.has(rp)) checkedPaths.delete(rp); else checkedPaths.add(rp);
+                    renderWikiEditor(container);
+                    return;
+                }
+                selectedRelPath = row.dataset.selectPath;
+                renderWikiEditor(container);
+            });
+        });
+        layout.appendChild(sidebar);
+
+        // 右栏：双模无损编辑器
+        const pane = document.createElement('section');
+        pane.className = 'wc-wiki-editor-pane';
+
+        if (!selectedRelPath || !(selectedRelPath in files)) {
+            pane.innerHTML = '<div class="wc-muted">请从左侧选择一个词条，或点击右上角“新建词条”。</div>';
+            layout.appendChild(pane);
+            container.appendChild(layout);
+            return;
+        }
+
+        const rawContent = files[selectedRelPath];
+        const isRawFile = selectedRelPath.startsWith('raw/');
+        const parsed = isRawFile ? null : parsePageMarkdown(rawContent, { title: normalizePageId(selectedRelPath) });
+        const pageLocked = parsed ? isPageLocked(parsed) : true;
+        const isCharPage = Boolean(parsed && parsed.frontmatter.category === 'character' && !selectedRelPath.endsWith('-archive.md'));
+        const pageMeta = !isRawFile && main ? main.getPage(normalizePageId(selectedRelPath)) : null;
+
+        // 顶部操作栏
+        const toolbar = document.createElement('div');
+        toolbar.className = 'wc-section-head';
+        toolbar.innerHTML = `
+            <div class="wc-grow">
+                <h3 class="wc-section-title" style="font-size:16px;">${esc(parsed ? (parsed.frontmatter.title || selectedRelPath) : selectedRelPath)}</h3>
+                <div class="wc-muted wc-mono" style="font-size:12px;">${esc(selectedRelPath)}</div>
+            </div>
+            <div class="wc-row">
+                ${!isRawFile ? `
+                    <div class="wc-segmented" role="group" aria-label="编辑模式">
+                        <button type="button" class="wc-seg-btn" data-edmode="card" aria-pressed="${editorMode === 'card'}">卡片表单</button>
+                        <button type="button" class="wc-seg-btn" data-edmode="source" aria-pressed="${editorMode === 'source'}">源码</button>
+                        <button type="button" class="wc-seg-btn" data-edmode="preview" aria-pressed="${editorMode === 'preview'}">预览</button>
+                    </div>
+                    ${isCharPage ? `<button type="button" class="wc-btn wc-btn-sm" id="wc-synth-one-btn" ${pageLocked ? 'disabled' : ''}>刷新此人画像</button>` : ''}
+                    <button type="button" class="wc-btn wc-btn-sm ${pageLocked ? 'wc-btn-primary' : ''}" id="wc-page-lock-btn" aria-pressed="${pageLocked}">
+                        ${pageLocked ? LOCK_SVG : UNLOCK_SVG}
+                        <span>${pageLocked ? '整页已锁' : '锁定整页'}</span>
+                    </button>
+                ` : '<span class="wc-tag">只读原始溯源</span> <button type="button" class="wc-btn wc-btn-sm wc-btn-danger" id="wc-delete-raw-btn">删除此存档</button>'}
+            </div>
+        `;
+
+        if (!isRawFile) {
+            toolbar.querySelectorAll('[data-edmode]').forEach((b) => {
+                b.addEventListener('click', () => {
+                    editorMode = b.dataset.edmode;
+                    renderWikiEditor(container);
+                });
+            });
+            const synthOneBtn = toolbar.querySelector('#wc-synth-one-btn');
+            if (synthOneBtn) {
+                synthOneBtn.addEventListener('click', async () => {
+                    const who = parsed?.frontmatter?.title || selectedRelPath;
+                    if (!window.confirm(`根据全量已知事实（含归档）与双向关系，重新综合刷新「${who}」的「核心设定 / 当前状态 / 人际关系 / 未兑现约定」？\n\n原始事实一条不删，可随时在时光机回滚。`)) return;
+                    synthOneBtn.disabled = true;
+                    synthOneBtn.textContent = '刷新中…';
+                    try {
+                        const { report } = await app.jobQueue.runProfileSynthesisPass({ relPaths: [selectedRelPath] });
+                        showToast(report.length ? `已刷新「${who}」画像` : `「${who}」未变更`);
+                        renderWikiEditor(container);
+                    } catch (err) {
+                        showToast(`刷新失败：${err?.message || err}`);
+                        synthOneBtn.disabled = false;
+                        synthOneBtn.textContent = '刷新此人画像';
+                    }
+                });
+            }
+            toolbar.querySelector('#wc-page-lock-btn').addEventListener('click', async () => {
+                setPageLocked(parsed, !pageLocked);
+                const nextFiles = { ...files, [selectedRelPath]: serializePageMarkdown(parsed) };
+                await saveManualEdit(nextFiles, `${!pageLocked ? '锁定' : '解锁'}整页：${parsed.frontmatter.title}`);
+                showToast(!pageLocked ? '已锁定整页（AI 将跳过任何改写）' : '已解除整页锁定');
+                renderWikiEditor(container);
+            });
+        }
+        pane.appendChild(toolbar);
+
+        // 原始文件直接展示只读全文
+        const delRawBtn = toolbar.querySelector('#wc-delete-raw-btn');
+        if (delRawBtn) {
+            delRawBtn.addEventListener('click', async () => {
+                if (!window.confirm(`确认删除原始存档「${selectedRelPath}」？\n重复切分产生的多余切片可在此清理；已抽取入库的事实不会因此消失。删除是一笔提交，可在时光机回滚。`)) return;
+                const nextFiles = { ...files };
+                delete nextFiles[selectedRelPath];
+                await saveManualEdit(nextFiles, `删除原始存档：${selectedRelPath}`);
+                selectedRelPath = '';
+                showToast('已删除原始存档');
+                renderWikiEditor(container);
+            });
+        }
+
+        if (isRawFile) {
+            const rawBox = document.createElement('div');
+            rawBox.className = 'wc-preview-box wc-mono';
+            rawBox.style.whiteSpace = 'pre-wrap';
+            rawBox.textContent = rawContent;
+            pane.appendChild(rawBox);
+            layout.appendChild(pane);
+            container.appendChild(layout);
+            return;
+        }
+
+        // 模式 A：卡片表单模式（手机默认）
+        if (editorMode === 'card') {
+            const fm = parsed.frontmatter;
+            const isCharPage = fm.category === 'character';
+            const metaGrid = document.createElement('div');
+            metaGrid.className = isCharPage ? 'wc-grid-3' : 'wc-grid-2';
+            metaGrid.innerHTML = `
+                <label class="wc-field">
+                    <span class="wc-label">摘要</span>
+                    <input class="wc-input" id="wc-card-summary" value="${esc(fm.summary || '')}" />
+                </label>
+                <label class="wc-field">
+                    <span class="wc-label">角色状态</span>
+                    <select class="wc-select" id="wc-card-status">
+                        <option value="" ${!fm.status ? 'selected' : ''}>无（非角色）</option>
+                        <option value="alive" ${fm.status === 'alive' ? 'selected' : ''}>alive（存活）</option>
+                        <option value="dead" ${fm.status === 'dead' ? 'selected' : ''}>dead（已死亡）</option>
+                        <option value="missing" ${fm.status === 'missing' ? 'selected' : ''}>missing（失踪）</option>
+                        <option value="sealed" ${fm.status === 'sealed' ? 'selected' : ''}>sealed（封印）</option>
+                    </select>
+                </label>
+                ${isCharPage ? `
+                    <label class="wc-field">
+                        <span class="wc-label">人物重要度（决定注入预算）</span>
+                        <select class="wc-select" id="wc-card-tier">
+                            <option value="core" ${fm.tier === 'core' ? 'selected' : ''}>核心人物（高预算）</option>
+                            <option value="major" ${!fm.tier || fm.tier === 'major' ? 'selected' : ''}>主要角色（中预算）</option>
+                            <option value="minor" ${fm.tier === 'minor' ? 'selected' : ''}>次要配角（低预算）</option>
+                        </select>
+                    </label>
+                ` : ''}
+            `;
+            pane.appendChild(metaGrid);
+
+            // 别名标签增删
+            const aliasBlock = document.createElement('div');
+            aliasBlock.className = 'wc-field';
+            aliasBlock.innerHTML = `
+                <span class="wc-label">别名列表（BM25 高权检索）</span>
+                <div class="wc-row">
+                    <div class="wc-chip-bar wc-grow" id="wc-alias-chips">
+                        ${(fm.aliases || []).map((a, idx) => `
+                            <span class="wc-tag">${esc(a)} <button type="button" class="wc-btn-ghost" style="border:none;cursor:pointer;padding:0 3px;color:inherit;" data-del-alias="${idx}" aria-label="删除别名 ${esc(a)}">×</button></span>
+                        `).join('') || '<span class="wc-muted">无别名</span>'}
+                    </div>
+                    <input class="wc-input" id="wc-new-alias" placeholder="新增别名" style="max-width:160px;" />
+                    <button type="button" class="wc-btn wc-btn-sm" id="wc-add-alias-btn">添加</button>
+                </div>
+            `;
+            aliasBlock.querySelectorAll('[data-del-alias]').forEach((btn) => {
+                btn.addEventListener('click', () => {
+                    fm.aliases.splice(Number(btn.dataset.delAlias), 1);
+                    const nextFiles = { ...files, [selectedRelPath]: serializePageMarkdown(parsed) };
+                    saveManualEdit(nextFiles, `删除别名：${fm.title}`).then(() => renderWikiEditor(container));
+                });
+            });
+            aliasBlock.querySelector('#wc-add-alias-btn').addEventListener('click', async () => {
+                const val = aliasBlock.querySelector('#wc-new-alias').value.trim();
+                if (!val) return;
+                if (!fm.aliases.includes(val)) fm.aliases.push(val);
+                const nextFiles = { ...files, [selectedRelPath]: serializePageMarkdown(parsed) };
+                await saveManualEdit(nextFiles, `添加别名 ${val} -> ${fm.title}`);
+                renderWikiEditor(container);
+            });
+            pane.appendChild(aliasBlock);
+
+            // 保证人物页具备标准小节列表便于逐条编辑
+            if (fm.category === 'character') {
+                for (const h of CHARACTER_STANDARD_SECTIONS) ensureSection(parsed, h);
+            }
+
+            // 其他可转交角色清单（排除旧版 -archive.md）
+            const otherChars = Object.keys(files)
+                .filter((p) => p.startsWith('wiki/characters/') && !p.endsWith('-archive.md') && p !== selectedRelPath)
+                .map((p) => ({ relPath: p, name: parsePageMarkdown(files[p]).frontmatter.title || normalizePageId(p) }));
+
+            const FOLD_THRESHOLD = 18;
+            const VISIBLE_RECENT = 15;
+
+            for (const sec of parsed.sections) {
+                const secDiv = document.createElement('div');
+                secDiv.className = 'wc-section-block';
+                const bullets = parseSectionBullets(sec.content);
+                const isFactLike = sec.heading === '已知事实' || sec.heading === '认知边界' || sec.heading === '秘密';
+                const secKey = `${selectedRelPath}::${sec.heading}`;
+                const isLong = bullets.length > FOLD_THRESHOLD;
+                const isExpanded = expandedSections.has(secKey);
+                const startIdx = isLong && !isExpanded ? bullets.length - VISIBLE_RECENT : 0;
+                const hiddenCount = startIdx;
+
+                secDiv.innerHTML = `
+                    <div class="wc-section-head">
+                        <span class="wc-section-title">${esc(sec.heading)} (${bullets.length})</span>
+                        <div class="wc-row">
+                            <button type="button" class="wc-btn wc-btn-sm ${sec.locked ? 'wc-btn-primary' : ''}" data-sec-lock="${esc(sec.heading)}" aria-pressed="${sec.locked}">
+                                ${sec.locked ? LOCK_SVG : UNLOCK_SVG}
+                                <span>${sec.locked ? '已锁定' : '锁定小节'}</span>
+                            </button>
+                            <button type="button" class="wc-btn wc-btn-sm" data-sec-add="${esc(sec.heading)}">添加条目</button>
+                        </div>
+                    </div>
+                    ${isLong ? `
+                        <div class="wc-row" style="margin:4px 0 6px;">
+                            <button type="button" class="wc-btn wc-btn-sm wc-btn-ghost" data-toggle-fold>
+                                ${isExpanded ? `收起更早的 ${bullets.length - VISIBLE_RECENT} 条（仅看最近 ${VISIBLE_RECENT} 条）` : `展开更早的 ${hiddenCount} 条历史记录`}
+                            </button>
+                        </div>
+                    ` : ''}
+                    <div class="wc-list">
+                        ${bullets.slice(startIdx).map((line, offset) => {
+                            const i = startIdx + offset;
+                            const info = parseDisplayBullet(line);
+                            return `
+                                <div class="wc-fact-item" data-open-detail="${i}" role="button" tabindex="0">
+                                    <div class="wc-fact-body">
+                                        <div class="wc-fact-clamp">${esc(info.cleanText || line)}</div>
+                                        ${info.floorNum ? `
+                                            <div class="wc-fact-meta">
+                                                <button type="button" class="wc-floor-link" data-quick-floor="${info.floorNum}">F${info.floorNum}</button>
+                                            </div>
+                                        ` : ''}
+                                    </div>
+                                    <span class="wc-fact-chevron">详情 ›</span>
+                                </div>
+                            `;
+                        }).join('') || '<div class="wc-muted" style="padding:6px 0;">空</div>'}
+                    </div>
+                `;
+
+                secDiv.querySelector('[data-toggle-fold]')?.addEventListener('click', () => {
+                    if (expandedSections.has(secKey)) expandedSections.delete(secKey);
+                    else expandedSections.add(secKey);
+                    renderWikiEditor(container);
+                });
+
+                secDiv.querySelector('[data-sec-lock]').addEventListener('click', async () => {
+                    setSectionLocked(parsed, sec.heading, !sec.locked);
+                    const nextFiles = { ...files, [selectedRelPath]: serializePageMarkdown(parsed) };
+                    await saveManualEdit(nextFiles, `${sec.locked ? '锁定' : '解锁'}小节：${fm.title}##${sec.heading}`);
+                    showToast(sec.locked ? `已锁定小节「${sec.heading}」` : `已解锁小节「${sec.heading}」`);
+                    renderWikiEditor(container);
+                });
+
+                secDiv.querySelector('[data-sec-add]').addEventListener('click', async () => {
+                    const text = window.prompt(`向【${sec.heading}】添加一条记录：`);
+                    if (!text || !text.trim()) return;
+                    bullets.push(text.trim());
+                    sec.content = formatSectionBullets(bullets);
+                    const nextFiles = { ...files, [selectedRelPath]: serializePageMarkdown(parsed) };
+                    await saveManualEdit(nextFiles, `编辑小节：${fm.title}##${sec.heading}`);
+                    renderWikiEditor(container);
+                });
+
+                secDiv.querySelectorAll('[data-quick-floor]').forEach((btn) => {
+                    btn.addEventListener('click', (e) => {
+                        e.stopPropagation();
+                        openFloorPopover(Number(btn.dataset.quickFloor));
+                    });
+                });
+
+                secDiv.querySelectorAll('[data-open-detail]').forEach((row) => {
+                    const trigger = () => {
+                        openItemDetailModal({
+                            container,
+                            files,
+                            parsed,
+                            sec,
+                            bullets,
+                            idx: Number(row.dataset.openDetail),
+                            isFactLike,
+                            otherChars,
+                            onDone: () => renderWikiEditor(container)
+                        });
+                    };
+                    row.addEventListener('click', trigger);
+                    row.addEventListener('keydown', (e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            trigger();
+                        }
+                    });
+                });
+
+                pane.appendChild(secDiv);
+            }
+
+            const saveBar = document.createElement('div');
+            saveBar.className = 'wc-row';
+            saveBar.innerHTML = `
+                <button type="button" class="wc-btn wc-btn-primary" id="wc-card-save-meta">保存摘要与状态</button>
+                <button type="button" class="wc-btn" id="wc-rename-page-btn">重命名并修全库双链</button>
+                <button type="button" class="wc-btn" id="wc-merge-page-btn">合并至其他词条</button>
+                <button type="button" class="wc-btn wc-btn-danger" id="wc-delete-page-btn">删除词条</button>
+            `;
+            saveBar.querySelector('#wc-card-save-meta').addEventListener('click', async () => {
+                fm.summary = metaGrid.querySelector('#wc-card-summary').value.trim();
+                fm.status = metaGrid.querySelector('#wc-card-status').value;
+                const tierSel = metaGrid.querySelector('#wc-card-tier');
+                if (tierSel) fm.tier = tierSel.value;
+                const nextFiles = { ...files, [selectedRelPath]: serializePageMarkdown(parsed) };
+                await saveManualEdit(nextFiles, `更新词条元数据：${fm.title}`);
+                showToast('已保存并生成快照', 'ok');
+                renderWikiEditor(container);
+            });
+            saveBar.querySelector('#wc-rename-page-btn').addEventListener('click', async () => {
+                const oldTitle = fm.title;
+                const newTitle = window.prompt('输入新正名（将自动级联替换全库 [[双链]]）：', oldTitle);
+                if (!newTitle || !newTitle.trim() || newTitle.trim() === oldTitle) return;
+                const cleanNew = newTitle.trim();
+                const dir = selectedRelPath.slice(0, selectedRelPath.lastIndexOf('/'));
+                const newRel = `${dir}/${cleanNew.replace(/[\\/:*?"<>|]/g, '-')}.md`;
+                fm.title = cleanNew;
+                if (!fm.aliases.includes(oldTitle)) fm.aliases.push(oldTitle);
+                const nextFiles = {};
+                const linkRe = new RegExp(`\\[\\[${oldTitle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(\\|[^\\]]+)?\\]\\]`, 'g');
+                for (const [k, v] of Object.entries(files)) {
+                    if (k === selectedRelPath) continue;
+                    nextFiles[k] = k.startsWith('wiki/') ? v.replace(linkRe, `[[${cleanNew}$1]]`) : v;
+                }
+                nextFiles[newRel] = serializePageMarkdown(parsed);
+                await saveManualEdit(nextFiles, `重命名词条：${oldTitle} → ${cleanNew}`);
+                selectedRelPath = newRel;
+                showToast(`已重命名并修复全库双链`);
+                renderWikiEditor(container);
+            });
+            saveBar.querySelector('#wc-merge-page-btn').addEventListener('click', async () => {
+                const targetTitle = window.prompt('输入要并入的目标词条正名（当前词条正文与别名将合并至目标页）：');
+                if (!targetTitle || !targetTitle.trim()) return;
+                const targetMeta = main?.getPage(targetTitle.trim());
+                if (!targetMeta?.found || !files[targetMeta.rel_path] || targetMeta.rel_path === selectedRelPath) {
+                    showToast('未找到有效的目标词条');
+                    return;
+                }
+                const targetPage = parsePageMarkdown(files[targetMeta.rel_path]);
+                const aliasSet = new Set([...(targetPage.frontmatter.aliases || []), fm.title, ...(fm.aliases || [])]);
+                aliasSet.delete(targetPage.frontmatter.title);
+                targetPage.frontmatter.aliases = Array.from(aliasSet);
+                for (const sec of parsed.sections) {
+                    const items = parseSectionBullets(sec.content);
+                    if (!items.length) continue;
+                    const dst = ensureSection(targetPage, sec.heading);
+                    const merged = Array.from(new Set([...parseSectionBullets(dst.content), ...items]));
+                    dst.content = formatSectionBullets(merged);
+                }
+                const nextFiles = { ...files };
+                delete nextFiles[selectedRelPath];
+                nextFiles[targetMeta.rel_path] = serializePageMarkdown(targetPage);
+                await saveManualEdit(nextFiles, `合并词条：${fm.title} → ${targetPage.frontmatter.title}`);
+                selectedRelPath = targetMeta.rel_path;
+                showToast(`已合并至 ${targetPage.frontmatter.title}`);
+                renderWikiEditor(container);
+            });
+            saveBar.querySelector('#wc-delete-page-btn').addEventListener('click', async () => {
+                if (!window.confirm(`确认删除词条「${fm.title}」？（可在时光机回滚恢复）`)) return;
+                const nextFiles = { ...files };
+                delete nextFiles[selectedRelPath];
+                await saveManualEdit(nextFiles, `删除词条：${fm.title}`);
+                selectedRelPath = '';
+                showToast('已删除词条');
+                renderWikiEditor(container);
+            });
+            pane.appendChild(saveBar);
+        } else if (editorMode === 'source') {
+            // 模式 B：Markdown 源码编辑
+            const ta = document.createElement('textarea');
+            ta.className = 'wc-textarea wc-textarea-mono';
+            ta.style.minHeight = '360px';
+            ta.value = rawContent;
+
+            const actions = document.createElement('div');
+            actions.className = 'wc-row';
+            const saveBtn = document.createElement('button');
+            saveBtn.type = 'button';
+            saveBtn.className = 'wc-btn wc-btn-primary';
+            saveBtn.textContent = '保存源码并生成快照';
+            saveBtn.addEventListener('click', async () => {
+                const nextFiles = { ...files, [selectedRelPath]: ta.value };
+                await saveManualEdit(nextFiles, `源码编辑：${selectedRelPath}`);
+                showToast('源码已保存');
+                renderWikiEditor(container);
+            });
+            actions.appendChild(saveBtn);
+            pane.append(ta, actions);
+        } else {
+            // 模式 C：预览模式（支持 [[词条]] 页内跳转 + #F0540 原楼层浮窗 + 反向链接）
+            const preview = document.createElement('div');
+            preview.className = 'wc-preview-box';
+            preview.innerHTML = renderPreviewHtml(rawContent);
+            preview.querySelectorAll('[data-jump-page]').forEach((btn) => {
+                btn.addEventListener('click', () => {
+                    const target = btn.dataset.jumpPage;
+                    const targetMeta = main?.getPage(target);
+                    if (targetMeta?.found && files[targetMeta.rel_path]) {
+                        selectedRelPath = targetMeta.rel_path;
+                        renderWikiEditor(container);
+                    } else {
+                        showToast(`词条「${target}」尚未建立`);
+                    }
+                });
+            });
+            preview.querySelectorAll('[data-floor-num]').forEach((btn) => {
+                btn.addEventListener('click', () => openFloorPopover(Number(btn.dataset.floorNum)));
+            });
+            pane.appendChild(preview);
+        }
+
+        // 底部反向链接区
+        if (pageMeta?.found) {
+            const backlinks = pageMeta.in_links || [];
+            const blDiv = document.createElement('div');
+            blDiv.className = 'wc-section-block';
+            blDiv.innerHTML = `
+                <span class="wc-section-title">反向链接（${backlinks.length}）</span>
+                <div class="wc-chip-bar">
+                    ${backlinks.map((pid) => `<button type="button" class="wc-wikilink" data-bl="${esc(pid)}">[[${esc(pid)}]]</button>`).join('') || '<span class="wc-muted">暂无页面引用此词条</span>'}
+                </div>
+            `;
+            blDiv.querySelectorAll('[data-bl]').forEach((btn) => {
+                btn.addEventListener('click', () => {
+                    const m = main?.getPage(btn.dataset.bl);
+                    if (m?.found && files[m.rel_path]) {
+                        selectedRelPath = m.rel_path;
+                        renderWikiEditor(container);
+                    }
+                });
+            });
+            pane.appendChild(blDiv);
+        }
+
+        layout.appendChild(pane);
+        container.appendChild(layout);
+    };
+}

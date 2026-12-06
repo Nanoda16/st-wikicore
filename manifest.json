@@ -1,0 +1,13 @@
+{
+  "display_name": "ST-WikiCore",
+  "loading_order": 50,
+  "requires": [],
+  "optional": [],
+  "js": "index.js",
+  "css": "style.css",
+  "author": "Nanoda16",
+  "version": "1.1.4",
+  "homePage": "https://github.com/Nanoda16/st-wikicore",
+  "auto_update": true,
+  "generate_interceptor": "stWikiCoreGenerateInterceptor"
+}

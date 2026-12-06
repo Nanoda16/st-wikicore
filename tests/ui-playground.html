@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <title>ST-WikiCore · 独立联调沙盒</title>
+    <link rel="stylesheet" href="../style.css" />
+    <style>
+        body {
+            margin: 0;
+            min-height: 100dvh;
+            background: light-dark(#fafafa, #08090a);
+            color: light-dark(#1d1d1f, #f5f5f7);
+            font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei", sans-serif;
+            color-scheme: light dark;
+        }
+        .pg-topbar {
+            position: sticky;
+            top: 0;
+            z-index: 20;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            padding: 10px 16px;
+            border-bottom: 1px solid light-dark(rgba(0,0,0,0.08), rgba(255,255,255,0.09));
+            background: light-dark(rgba(255,255,255,0.82), rgba(10,10,12,0.82));
+            backdrop-filter: saturate(180%) blur(20px);
+            -webkit-backdrop-filter: saturate(180%) blur(20px);
+        }
+        .pg-brand {
+            font-size: 14px;
+            font-weight: 600;
+            letter-spacing: -0.02em;
+        }
+        .pg-main {
+            max-width: 820px;
+            margin: 0 auto;
+            padding: 20px 16px 80px;
+            display: flex;
+            flex-direction: column;
+            gap: 16px;
+        }
+        .pg-controls {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+        }
+        .pg-chat-list {
+            border-top: 1px solid light-dark(rgba(0,0,0,0.08), rgba(255,255,255,0.08));
+        }
+        .pg-msg {
+            padding: 12px 2px;
+            border-bottom: 1px solid light-dark(rgba(0,0,0,0.08), rgba(255,255,255,0.08));
+            font-size: 14px;
+            line-height: 1.6;
+        }
+        .pg-msg-head {
+            display: flex;
+            justify-content: space-between;
+            font-size: 12px;
+            color: light-dark(#6e6e73, #8a8f98);
+            margin-bottom: 4px;
+        }
+        /* 故意模拟 SillyTavern 全局破坏性 input[type="range"] 样式，验证 .wc-range 完全免疫 */
+        input[type="range"] {
+            background: #666;
+            border: 2px solid #888;
+            border-radius: 14px;
+            height: 36px;
+        }
+        #qr--bar {
+            display: flex;
+            gap: 6px;
+            padding: 8px 12px;
+            border: 1px solid light-dark(rgba(0,0,0,0.1), rgba(255,255,255,0.12));
+            border-radius: 12px;
+            background: light-dark(#f0f0f2, #151619);
+        }
+        #extensions_settings2 {
+            border: 1px solid light-dark(rgba(0,0,0,0.1), rgba(255,255,255,0.12));
+            border-radius: 12px;
+            padding: 10px 12px;
+            background: light-dark(#f0f0f2, #151619);
+        }
+        .menu_button {
+            padding: 6px 12px;
+            border-radius: 8px;
+            border: 1px solid rgba(128,128,128,0.35);
+            background: transparent;
+            color: inherit;
+            cursor: pointer;
+            font-size: 13px;
+        }
+        .inline-drawer-toggle {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            cursor: pointer;
+            padding: 4px 0;
+        }
+    </style>
+</head>
+<body>
+    <header class="pg-topbar">
+        <span class="pg-brand">TauriTavern / SillyTavern 模拟宿主（顶栏零入侵）</span>
+    </header>
+
+    <main class="pg-main wc-root">
+        <div id="extensions_settings2"></div>
+        <div id="qr--bar"><div class="qr--buttons" style="display:flex;gap:6px;flex-wrap:wrap;"><button type="button" class="menu_button">示例QR</button></div></div>
+        <div class="pg-controls">
+            <button type="button" class="wc-btn wc-btn-primary" id="pg-open-btn">打开 WikiCore 工作台</button>
+            <button type="button" class="wc-btn" id="pg-simulate-send">模拟主模型发送拦截</button>
+            <button type="button" class="wc-btn" id="pg-inject-review">注入一条待审高风险 Diff</button>
+            <button type="button" class="wc-btn" id="pg-switch-legacy">切换 564 楼存量老档模式</button>
+        </div>
+        <div class="wc-muted" id="pg-status-line">正在初始化 WASM 引擎与 30 楼测试剧本…</div>
+        <section class="pg-chat-list" id="pg-chat-list"></section>
+    </main>
+
+    <script>
+        // 阻止 index.js 提前自动挂载，由沙盒注入 Mock TauriTavern Store + Mock OpenAI API 后启动
+        window.__ST_WIKICORE_MANUAL_BOOT__ = true;
+
+        // 模拟手机端 TauriTavern extension.store（内存 + 可验证持久化）
+        const ttBacking = new Map();
+        window.__TAURITAVERN__ = {
+            ready: Promise.resolve(true),
+            api: {
+                extension: {
+                    store: {
+                        async get(k) { return ttBacking.has(k) ? ttBacking.get(k) : null; },
+                        async set(k, v) { ttBacking.set(k, v); },
+                        async delete(k) { ttBacking.delete(k); }
+                    }
+                }
+            }
+        };
+    </script>
+
+    <script type="module">
+        import { bootstrapWikiCoreApp } from '../index.js';
+        import { parsePageMarkdown, serializePageMarkdown, setSectionLocked } from '../src/engine/markdown-ast.js';
+
+        // 构造 30 楼仙侠测试剧本（带内嵌小白X 旧总结块）
+        const STORY_BEATS = [
+            ['主角', '秋雨初歇，我提着药篮踏上青云峰后山石阶，远远看见林雪独自站在藏经阁廊下擦拭佩剑。'],
+            ['林雪', '“你来得正好。”林雪收剑入鞘，压低声音，“外门执事赵铁柱昨夜在药园遇袭身亡，戒律堂李长老已封锁山门。”'],
+            ['主角', '我心中一凛，想起昨夜在梦里仿佛见到整座青云峰在血月下崩塌，忙问道：“凶手留下了什么线索？”'],
+            ['林雪', '林雪左右环顾确认四下无人，从袖中取出半枚刻有血月暗纹的残月玉佩塞入我手中：“这东西绝不能让李青-青云宗看见。”'],
+            ['主角', '我接过温润微凉的残月玉佩，暗自记住这是林雪托付给我的信物，点头与她约定暗中追查血月教渗透。'],
+            ['林雪', '“三更时分我在藏经阁二层等你。对了，坊间有弟子胡传血月教圣女就藏在宗门内，别把这些传闻当真。”'],
+            ['主角', '回到外门居所后，我整理了从藏经阁抄录的古籍残页，发现残月玉佩的纹路与百年前血月教密令如出一辙。'],
+            ['林雪', '三更梆子响过，林雪已在藏经阁二层点燃幽暗青灯，桌案上摊开青云宗布防图。<summary>旧版小白X卡片：林雪与主角在藏经阁二层结盟追查赵铁柱死因。</summary>'],
+            ['主角', '门外传来巡山弟子的低语，似乎是李青长老派人前来核查藏经阁深夜异响，我迅速吹熄青灯躲入书架暗影。'],
+            ['林雪', '林雪指尖凝聚灵气抹去案上茶渍，轻声道：“记住，我们结盟一事只有你我二人知晓，李长老绝不知情。”']
+        ];
+
+        const mockChat = [];
+        for (let i = 0; i < 30; i++) {
+            const beat = STORY_BEATS[i % STORY_BEATS.length];
+            mockChat.push({
+                name: beat[0],
+                is_user: beat[0] === '主角',
+                is_system: false,
+                send_date: `2026-12-05T20:${String(i).padStart(2, '0')}:00`,
+                mes: `[F${i + 1}] ${beat[1]}`
+            });
+        }
+
+        const mockStContext = {
+            name1: '主角',
+            name2: '林雪',
+            characterId: 0,
+            characters: [{
+                name: '林雪',
+                description: '青云宗外门剑修，表面清冷克制，暗中调查血月教渗透并持有残月玉佩。'
+            }],
+            chat: mockChat,
+            chatMetadata: {
+                xiaobaix: {
+                    summaries: [
+                        { floor: 10, content: '林雪在藏经阁交付残月玉佩，赵铁柱已于药园身亡。' }
+                    ]
+                }
+            },
+            lastExtensionPrompts: {},
+            setExtensionPrompt(key, val, pos, depth) {
+                this.lastExtensionPrompts[key] = { val, pos, depth };
+            },
+            async saveMetadata() {}
+        };
+
+        // 内置 Mock OpenAI 兼容 API（拦截测试 URL，真实支持 /models 拉取、连通测试与结构化 JSON 编译响应）
+        async function mockFetch(url, init = {}) {
+            const u = String(url);
+            if (u.endsWith('/models')) {
+                await new Promise((r) => setTimeout(r, 60));
+                return {
+                    ok: true,
+                    status: 200,
+                    text: async () => JSON.stringify({
+                        data: [
+                            { id: 'deepseek-chat' },
+                            { id: 'gemini-2.5-flash' },
+                            { id: 'gpt-4o-mini' },
+                            { id: 'qwen-plus' }
+                        ]
+                    })
+                };
+            }
+            if (u.endsWith('/chat/completions')) {
+                await new Promise((r) => setTimeout(r, 90));
+                const body = JSON.parse(init.body || '{}');
+                const lastUser = body.messages?.[body.messages.length - 1]?.content || '';
+                if (lastUser === 'ping') {
+                    return {
+                        ok: true,
+                        status: 200,
+                        text: async () => JSON.stringify({
+                            model: body.model || 'deepseek-chat',
+                            choices: [{ message: { content: '{"ok":true}' } }]
+                        })
+                    };
+                }
+                // 结构化抽取响应
+                const changeset = {
+                    batch_id: 'F0001-F0020',
+                    story_time: { start: '天历三年秋·戌时', end: '天历三年秋·三更' },
+                    locations: ['藏经阁', '青云峰后山'],
+                    episode_summary: '林雪在藏经阁将半枚残月玉佩交予主角并达成暗中同盟，追查外门执事赵铁柱遇袭身亡一案。',
+                    active_cast: ['主角', '林雪'],
+                    events: [
+                        {
+                            floor: 4,
+                            reality: 'fact',
+                            actors: ['林雪', '主角'],
+                            witnesses: ['林雪', '主角'],
+                            summary: '林雪在[[藏经阁]]交出半枚[[残月玉佩]]并与主角秘密结盟',
+                            importance: 5
+                        },
+                        {
+                            floor: 3,
+                            reality: 'dream',
+                            actors: ['主角'],
+                            witnesses: ['主角'],
+                            summary: '梦见青云峰在血月笼罩下崩塌',
+                            importance: 2
+                        },
+                        {
+                            floor: 6,
+                            reality: 'rumor',
+                            actors: ['林雪'],
+                            witnesses: ['林雪', '主角'],
+                            summary: '坊间流言称血月教圣女潜伏在青云宗内',
+                            importance: 2
+                        }
+                    ],
+                    entity_ops: [
+                        { entity: '林雪', category: 'character', op: 'set_state', field: '所在位置', value: '[[藏经阁]]二层', floor: 8 },
+                        { entity: '林雪', category: 'character', op: 'set_relation', target: '主角', value: '秘密盟友（交付残月玉佩）', floor: 4 },
+                        { entity: '李青-青云宗', category: 'character', op: 'add_hearsay', from: '巡山弟子', value: '听说藏经阁深夜有异响', floor: 9 }
+                    ],
+                    new_entities: [
+                        { name: '残月玉佩', category: 'item', aliases: ['半枚残玉'], summary: '刻有血月暗纹的半枚信物玉佩', first_floor: 4 },
+                        { name: '藏经阁', category: 'location', aliases: ['藏书楼'], summary: '青云宗存放秘籍的阁楼', first_floor: 1 }
+                    ],
+                    foreshadowing_ops: [
+                        { op: 'open', id: 'fs-001', text: '残月玉佩暗纹与百年前血月教密令的关系', floor: 7 }
+                    ],
+                    conflicts: []
+                };
+                return {
+                    ok: true,
+                    status: 200,
+                    text: async () => JSON.stringify({
+                        model: body.model || 'deepseek-chat',
+                        choices: [{ message: { content: JSON.stringify(changeset) } }]
+                    })
+                };
+            }
+            return fetch(url, init);
+        }
+
+        // 渲染聊天区预览
+        const chatEl = document.getElementById('pg-chat-list');
+        chatEl.innerHTML = mockChat.slice(0, 10).map((m, i) => `
+            <article class="pg-msg">
+                <div class="pg-msg-head"><strong>${m.name}</strong><span>#F${i + 1}</span></div>
+                <div>${m.mes}</div>
+            </article>
+        `).join('');
+
+        // 启动真实 ST-WikiCore 应用实例（不传容器覆写，实测自动挂载至 #qr--bar 与 #extensions_settings2）
+        const app = await bootstrapWikiCoreApp({
+            stContextOverride: mockStContext,
+            fetchImpl: mockFetch
+        });
+
+        // 预置一个带丰富人物/地点/锁定小节/秘密的初始提交，方便立即体验全 6 个页签
+        await app.settingsStore.update((d) => {
+            d.api.profiles[0].baseUrl = 'https://mock-openai.local/v1';
+            d.api.profiles[0].model = 'deepseek-chat';
+            return d;
+        });
+        await app.settingsStore.setApiKey('default-openai', 'sk-playground-demo-key');
+
+        // 预跑一次 1-10 楼编译，使知识库立刻有真实双链、别名与历史节点
+        const initCommit = await app.vcs.initializeNewVault(app.getCharacterInfo());
+        const baseFiles = await app.vcs.readTreeFiles(initCommit.tree);
+        const lx = parsePageMarkdown(baseFiles['wiki/characters/林雪.md']);
+        lx.frontmatter.aliases = ['雪儿', '林师姐'];
+        lx.sections.find((s) => s.heading === '秘密').content = '- 暗中持有血月教密令，尚未告知主角';
+        setSectionLocked(lx, '核心设定', true);
+        baseFiles['wiki/characters/林雪.md'] = serializePageMarkdown(lx);
+        baseFiles['wiki/characters/赵铁柱.md'] = [
+            '---', 'title: 赵铁柱', 'category: character', 'summary: 已故外门执事', 'status: dead',
+            'first_floor: 2', 'updated_through: 2', '---',
+            '## 当前状态\n- 已于药园遇袭身亡',
+            '## 核心设定\n- 青云宗外门执事'
+        ].join('\n');
+        await app.vcs.createCommit({
+            vaultId: initCommit.vaultId,
+            parentId: initCommit.commitId,
+            filesMap: baseFiles,
+            floorRange: [1, 2],
+            compiledThrough: 2,
+            source: 'manual-edit',
+            summary: '初始人物与死亡执事档案准备'
+        });
+
+        await app.jobQueue.executeSingleBatch({
+            startFloor: 1,
+            endFloor: 10,
+            messages: mockChat,
+            source: 'auto'
+        });
+        await app.syncStatus();
+
+        document.getElementById('pg-status-line').textContent =
+            '就绪 · 已加载单线程 wikicore.wasm 与 30 楼测试剧本（已编译至 F10）';
+
+        document.getElementById('pg-open-btn').addEventListener('click', () => app.workspace.open());
+
+        document.getElementById('pg-simulate-send').addEventListener('click', async () => {
+            const copy = mockChat.slice();
+            const res = await window.stWikiCoreGenerateInterceptor(copy, 32000, () => {}, 'normal');
+            document.getElementById('pg-status-line').textContent =
+                `已拦截模拟发送：裁剪后保留 ${copy.length}/${mockChat.length} 楼 · 注入 ${res.inspection?.totalInjectionTokens || 0} tok (${res.inspection?.elapsedMs?.toFixed(2)}ms)`;
+        });
+
+        document.getElementById('pg-inject-review').addEventListener('click', async () => {
+            await app.jobQueue.executeSingleBatch({
+                startFloor: 11,
+                endFloor: 15,
+                messages: mockChat,
+                source: 'auto',
+                customChangeset: {
+                    batch_id: 'F0011-F0015',
+                    story_time: { start: '天历三年秋·四更', end: '天历三年秋·黎明' },
+                    locations: ['藏经阁'],
+                    episode_summary: '疑似已死亡的赵铁柱再次现身，触发死人复活风控拦截。',
+                    active_cast: ['主角', '赵铁柱'],
+                    events: [{
+                        floor: 12,
+                        reality: 'fact',
+                        actors: ['赵铁柱'],
+                        witnesses: ['主角'],
+                        summary: '赵铁柱现身藏经阁门前拔剑袭击主角',
+                        importance: 5
+                    }],
+                    entity_ops: [],
+                    new_entities: [],
+                    foreshadowing_ops: [],
+                    conflicts: [{ entity: '赵铁柱', floor: 12, detail: '赵铁柱已在 F2 确认身亡，疑似易容冒充或记忆冲突' }]
+                }
+            });
+            app.workspace.open('review');
+        });
+
+        document.getElementById('pg-switch-legacy').addEventListener('click', async () => {
+            const hugeChat = Array.from({ length: 564 }, (_, i) => ({
+                name: i % 2 === 0 ? '主角' : '林雪',
+                is_user: i % 2 === 0,
+                is_system: false,
+                send_date: `2026-12-05T12:00:${String(i % 60).padStart(2, '0')}`,
+                mes: `第 ${i + 1} 楼存量历史对话：涉及「残月玉佩」与「青云宗」。`
+            }));
+            mockStContext.chat = hugeChat;
+            mockStContext.chatMetadata = {
+                xiaobaix: {
+                    summaries: [
+                        { floor: 120, content: '第120楼总结：主角初入青云峰，结识林雪。' },
+                        { floor: 360, content: '第360楼总结：血月教密探潜入，药园执事赵铁柱身亡。' }
+                    ]
+                }
+            };
+            await app.handleChatChanged();
+            app.workspace.open('runner');
+        });
+    </script>
+</body>
+</html>

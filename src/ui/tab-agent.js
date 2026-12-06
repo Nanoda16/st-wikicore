@@ -1,0 +1,458 @@
+// 页签：Wiki 维护助手（Agent）——完整对话式核查/修正工作台
+// 布局：顶栏 1 行会话与权限控制 + 独立带边框对话消息窗（空态引导 + 气泡流 + 内联工具轨迹 + 实时工作气泡）+ 待确认卡片 + 贴底输入栏
+
+import { chatCompletion } from '../write-path/api-client.js';
+import {
+    WikiAgentTools,
+    runAgentTurn,
+    createAgentSession,
+    agentContextChars
+} from '../agent/wiki-agent.js';
+import { showToast } from './workspace-dialog.js';
+
+const PERMISSION_LABELS = {
+    readonly: '只读核查',
+    ask: '改前问我',
+    auto: '自动落盘'
+};
+
+const QUICK_PROMPTS = [
+    '检查目前哪些人物的人际关系或状态和最新剧情脱节，列出来给我看看',
+    '核对某个角色页与对应楼层原文的差异，找出写错或漏记的地方',
+    '列出当前 Wiki 里重复、碎片化或明显路人的词条，给出整理建议'
+];
+
+function esc(s) {
+    return String(s ?? '').replace(/[&<>"']/g, (c) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[c]));
+}
+
+function summarizeToolArgs(callJson) {
+    if (!callJson) return '';
+    try {
+        const obj = JSON.parse(callJson);
+        const args = obj.args || {};
+        if (args.page) return String(args.page);
+        if (args.query) return `「${args.query}」`;
+        if (args.startFloor !== undefined) return `F${args.startFloor}–F${args.endFloor ?? args.startFloor}`;
+        if (args.category) return String(args.category);
+    } catch { /* ignore */ }
+    return '';
+}
+
+export function createAgentTab(app) {
+    let currentId = null;
+    let sessions = [];
+    let sessionsLoaded = false;
+    let busy = false;
+    let statusText = '';
+
+    const tools = new WikiAgentTools({
+        vaultManager: {
+            listPages: () => (app.vaultManager.mainVault?.listPages() || []).map((pg) => ({
+                ...pg,
+                relPath: pg.relPath || pg.rel_path || ''
+            }))
+        },
+        searchFn: async (query) => {
+            const main = app.vaultManager.mainVault;
+            if (!main) return [];
+            const res = main.search(query, 10, {});
+            return (res.hits || []).map((h) => {
+                let page = null;
+                try { page = main.getPage(h.page_id); } catch { /* ignore */ }
+                return {
+                    title: page?.title || h.page_id,
+                    category: page?.category || '',
+                    relPath: page?.rel_path || '',
+                    summary: page?.summary || ''
+                };
+            });
+        },
+        getHeadFiles: () => app.vcs.getActiveFiles(),
+        saveFiles: async (partial, summary) => {
+            const head = await app.vcs.getHeadCommit();
+            const files = await app.vcs.getActiveFiles();
+            const commit = await app.vcs.createCommit({
+                vaultId: head?.vaultId || `vault_${Date.now().toString(36)}`,
+                parentId: head?.commitId || null,
+                filesMap: { ...files, ...partial },
+                floorRange: head?.floorRange || [0, 0],
+                compiledThrough: head?.compiledThrough || 0,
+                source: 'agent-edit',
+                summary
+            });
+            await app.persistMetadataPointer(app.vcs.buildMetadataPointer(commit));
+            app.syncStatus();
+        },
+        readRawRange: async (startFloor, endFloor) => {
+            const files = await app.vcs.getActiveFiles();
+            const picked = [];
+            for (const [relPath, content] of Object.entries(files || {})) {
+                const m = relPath.match(/^raw\/chats\/f(\d+)-(\d+)\.md$/i);
+                if (!m) continue;
+                const s = Number(m[1]);
+                const e = Number(m[2]);
+                if (e < startFloor || s > endFloor) continue;
+                picked.push({ s, relPath, content });
+            }
+            picked.sort((a, b) => a.s - b.s);
+            if (picked.length) {
+                return picked.map((p) => `=== ${p.relPath} ===\n${p.content}`).join('\n\n');
+            }
+            // 无存档时退回当前聊天数组（全插件统一 1-based 楼层：F1 = msgs[0]）
+            const msgs = app.getMessages ? app.getMessages() : [];
+            const lines = [];
+            const fromF = Math.max(1, startFloor);
+            const toF = Math.min(msgs.length, endFloor);
+            for (let f = fromF; f <= toF; f++) {
+                const msg = msgs[f - 1];
+                if (!msg) continue;
+                lines.push(`## F${f} ${msg.name || ''}\n${msg.mes || ''}`);
+            }
+            return lines.join('\n\n');
+        },
+        permission: 'ask'
+    });
+
+    async function loadSessions() {
+        const keys = await app.storage.keys('agent_sessions');
+        sessions = [];
+        for (const k of keys) {
+            const s = await app.storage.get('agent_sessions', k);
+            if (s && s.id) sessions.push(s);
+        }
+        sessions.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+        if (!sessions.length) {
+            const s = createAgentSession('新核查会话');
+            sessions = [s];
+            await persistSession(s);
+        }
+        if (!currentId || !sessions.some((s) => s.id === currentId)) {
+            currentId = sessions[0].id;
+        }
+        sessionsLoaded = true;
+    }
+
+    async function persistSession(session) {
+        session.updatedAt = Date.now();
+        if (session.messages.length > 200) {
+            session.messages = session.messages.slice(-200);
+        }
+        await app.storage.set('agent_sessions', session.id, session);
+    }
+
+    function currentSession() {
+        return sessions.find((s) => s.id === currentId) || null;
+    }
+
+    async function callModel(messages) {
+        const settings = app.settingsStore.get();
+        const profile = app.settingsStore.getProfileForTask('polish') || app.settingsStore.getProfileForTask('extract');
+        if (!profile) throw new Error('还没有配置副模型 API（去「API 连接」页签配置）');
+        const apiKey = await app.settingsStore.getApiKey(profile.id);
+        return chatCompletion({
+            profile,
+            apiKey,
+            messages,
+            responseFormatJson: false,
+            connectionMode: settings.api.connectionMode,
+            stContext: app.getStContext ? app.getStContext() : (app.jobQueue?.stContextProvider ? app.jobQueue.stContextProvider() : null),
+            useStProxy: settings.api.useStProxy,
+            fetchImpl: app.fetchImpl
+        });
+    }
+
+    function renderChatTimeline(session) {
+        const msgs = session?.messages || [];
+        if (msgs.length === 0 && !busy) {
+            return `
+                <div class="wc-agent-empty">
+                    <div class="wc-agent-empty-title">Wiki 核查与修正助手</div>
+                    <p class="wc-muted" style="margin:0;max-width:420px;line-height:1.6;">
+                        直接告诉我怀疑哪里写错了。我会自己查 Wiki 页面、读对应楼层原文比对，再按你的权限设定修正（所有修改均可去时光机回滚）。
+                    </p>
+                    <div class="wc-agent-starters">
+                        ${QUICK_PROMPTS.map((q) => `<button type="button" class="wc-agent-starter" data-starter="${esc(q)}">${esc(q)}</button>`).join('')}
+                    </div>
+                </div>
+            `;
+        }
+
+        // 按真实对话顺序渲染：相邻的多条工具调用合并为一个紧凑折叠轨迹组，不割裂对话阅读流
+        const blocks = [];
+        let toolBuf = [];
+        const flushTools = () => {
+            if (!toolBuf.length) return;
+            const summaryNames = toolBuf.map((t) => {
+                const detail = summarizeToolArgs(t.callJson);
+                return detail ? `${t.tool}(${detail})` : (t.tool || '工具');
+            });
+            blocks.push(`
+                <details class="wc-agent-trace">
+                    <summary>已执行 ${toolBuf.length} 步工具：${esc(summaryNames.slice(0, 3).join(' → '))}${summaryNames.length > 3 ? ' …' : ''}</summary>
+                    <div class="wc-agent-trace-body">
+                        ${toolBuf.map((t) => `
+                            <div class="wc-agent-trace-item">
+                                <span class="wc-mono">${esc(t.tool || '工具')}${summarizeToolArgs(t.callJson) ? ` · ${esc(summarizeToolArgs(t.callJson))}` : ''}</span>
+                                <div class="wc-muted">${esc(String(t.content || '').slice(0, 220))}${String(t.content || '').length > 220 ? '…' : ''}</div>
+                            </div>
+                        `).join('')}
+                    </div>
+                </details>
+            `);
+            toolBuf = [];
+        };
+
+        for (const m of msgs) {
+            if (m.role === 'tool') {
+                toolBuf.push(m);
+                continue;
+            }
+            flushTools();
+            if (m.role === 'user') {
+                blocks.push(`
+                    <div class="wc-agent-bubble wc-agent-bubble-user">
+                        <div class="wc-agent-bubble-body">${esc(m.content)}</div>
+                    </div>
+                `);
+            } else if (m.role === 'assistant') {
+                blocks.push(`
+                    <div class="wc-agent-bubble wc-agent-bubble-assistant">
+                        <div class="wc-agent-bubble-role">维护助手</div>
+                        <div class="wc-agent-bubble-body">${esc(m.content)}</div>
+                    </div>
+                `);
+            }
+        }
+        flushTools();
+
+        if (busy) {
+            blocks.push(`
+                <div class="wc-agent-bubble wc-agent-bubble-assistant wc-agent-thinking" data-agent-live-status role="status">
+                    <div class="wc-agent-bubble-role">维护助手 · 工作中</div>
+                    <div class="wc-agent-bubble-body">${esc(statusText || '正在查页并比对原文…')}</div>
+                </div>
+            `);
+        }
+        return blocks.join('');
+    }
+
+    function paint(container) {
+        const settings = app.settingsStore.get();
+        const permission = settings.agent?.permission || 'ask';
+        tools.setPermission(permission);
+        const session = currentSession();
+        const pending = tools.pendingWrites;
+        const chars = session ? agentContextChars(session) : 0;
+
+        container.innerHTML = `
+            <div class="wc-agent-shell">
+                <div class="wc-agent-topbar">
+                    <div class="wc-agent-topbar-row">
+                        <select class="wc-select wc-agent-sess-select" data-agent="session-select" aria-label="切换会话">
+                            ${sessions.map((s) => `<option value="${esc(s.id)}" ${s.id === currentId ? 'selected' : ''}>${esc(s.title)} (${s.messages.filter((m) => m.role === 'user' || m.role === 'assistant').length})</option>`).join('')}
+                        </select>
+                        <select class="wc-select wc-agent-perm-select" data-agent="permission" aria-label="修改权限">
+                            ${Object.entries(PERMISSION_LABELS).map(([k, v]) => `<option value="${k}" ${k === permission ? 'selected' : ''}>${v}</option>`).join('')}
+                        </select>
+                    </div>
+                    <div class="wc-agent-topbar-row">
+                        <div class="wc-row" style="gap:6px;">
+                            <button type="button" class="wc-btn wc-btn-sm" data-agent="new-session" ${busy ? 'disabled' : ''}>新建会话</button>
+                            <button type="button" class="wc-btn wc-btn-sm wc-btn-ghost" data-agent="delete-session" ${busy ? 'disabled' : ''}>删除</button>
+                        </div>
+                        <span class="wc-muted wc-mono" style="font-size:12px;">上下文 ${chars} 字</span>
+                    </div>
+                </div>
+
+                <div class="wc-agent-chat" data-agent-chat>
+                    ${renderChatTimeline(session)}
+                </div>
+
+                ${pending.length ? `
+                    <div class="wc-agent-pending">
+                        <div class="wc-section-head">
+                            <span class="wc-section-title">待确认修改（${pending.length}）</span>
+                            ${pending.length > 1 ? `
+                                <div class="wc-row">
+                                    <button type="button" class="wc-btn wc-btn-sm wc-btn-primary" data-agent="confirm-all">全部同意</button>
+                                    <button type="button" class="wc-btn wc-btn-sm" data-agent="reject-all">全部放弃</button>
+                                </div>
+                            ` : ''}
+                        </div>
+                        <div class="wc-agent-pending-list">
+                            ${pending.map((p) => `
+                                <div class="wc-agent-pending-item">
+                                    <div class="wc-grow" style="min-width:0;">
+                                        <strong>${esc(p.pageTitle)}</strong>
+                                        <div class="wc-muted" style="font-size:12px;word-break:break-word;">${esc(p.preview)}</div>
+                                    </div>
+                                    <div class="wc-row" style="flex-shrink:0;">
+                                        <button type="button" class="wc-btn wc-btn-sm wc-btn-primary" data-agent="confirm-write" data-id="${esc(p.id)}">同意</button>
+                                        <button type="button" class="wc-btn wc-btn-sm" data-agent="reject-write" data-id="${esc(p.id)}">放弃</button>
+                                    </div>
+                                </div>
+                            `).join('')}
+                        </div>
+                    </div>
+                ` : ''}
+
+                <div class="wc-agent-composer">
+                    <textarea class="wc-textarea wc-agent-input" rows="2" data-agent="input" placeholder="输入核查指令，例如：核对某角色页与对应楼层原文，找出并修正错误…" ${busy ? 'disabled' : ''}></textarea>
+                    <button type="button" class="wc-btn wc-btn-primary wc-agent-send" data-agent="send" ${busy ? 'disabled' : ''}>${busy ? '工作中…' : '发送'}</button>
+                </div>
+            </div>
+        `;
+
+        const chatEl = container.querySelector('[data-agent-chat]');
+        if (chatEl) chatEl.scrollTop = chatEl.scrollHeight;
+
+        const rerender = () => paint(container);
+        const q = (sel) => container.querySelector(sel);
+
+        q('[data-agent="session-select"]')?.addEventListener('change', (e) => {
+            currentId = e.target.value;
+            rerender();
+        });
+        q('[data-agent="new-session"]')?.addEventListener('click', async () => {
+            const s = createAgentSession('新核查会话');
+            sessions.unshift(s);
+            currentId = s.id;
+            await persistSession(s);
+            rerender();
+        });
+        q('[data-agent="delete-session"]')?.addEventListener('click', async () => {
+            const s = currentSession();
+            if (!s) return;
+            if (!window.confirm(`删除会话「${s.title}」？对话记录会一并删除（不影响 Wiki 本身）。`)) return;
+            await app.storage.del('agent_sessions', s.id);
+            sessions = sessions.filter((x) => x.id !== s.id);
+            currentId = null;
+            sessionsLoaded = false;
+            await loadSessions();
+            showToast('会话已删除');
+            rerender();
+        });
+        q('[data-agent="permission"]')?.addEventListener('change', async (e) => {
+            const value = e.target.value;
+            await app.settingsStore.update((draft) => {
+                draft.agent = draft.agent || {};
+                draft.agent.permission = value;
+                return draft;
+            });
+            tools.setPermission(value);
+            showToast(`修改权限：${PERMISSION_LABELS[value]}`);
+            rerender();
+        });
+
+        container.querySelectorAll('[data-starter]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                const input = q('[data-agent="input"]');
+                if (!input) return;
+                input.value = btn.dataset.starter || '';
+                input.focus();
+            });
+        });
+
+        q('[data-agent="confirm-all"]')?.addEventListener('click', async () => {
+            const ids = tools.pendingWrites.map((p) => p.id);
+            const s = currentSession();
+            let okCount = 0;
+            for (const id of ids) {
+                const res = await tools.confirmPendingWrite(id);
+                if (res.ok) okCount++;
+                if (s) s.messages.push({ role: 'tool', tool: '用户确认修改', content: res.text, ts: Date.now() });
+            }
+            if (s) await persistSession(s);
+            showToast(`已落盘 ${okCount}/${ids.length} 处修改`);
+            rerender();
+        });
+        q('[data-agent="reject-all"]')?.addEventListener('click', async () => {
+            const ids = tools.pendingWrites.map((p) => p.id);
+            const s = currentSession();
+            for (const id of ids) {
+                const res = tools.rejectPendingWrite(id);
+                if (s) s.messages.push({ role: 'tool', tool: '用户放弃修改', content: res.text, ts: Date.now() });
+            }
+            if (s) await persistSession(s);
+            showToast(`已放弃 ${ids.length} 处修改`);
+            rerender();
+        });
+        container.querySelectorAll('[data-agent="confirm-write"]').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+                const res = await tools.confirmPendingWrite(btn.dataset.id);
+                const s = currentSession();
+                if (s) {
+                    s.messages.push({ role: 'tool', tool: '用户确认修改', content: res.text, ts: Date.now() });
+                    await persistSession(s);
+                }
+                showToast(res.text);
+                rerender();
+            });
+        });
+        container.querySelectorAll('[data-agent="reject-write"]').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+                const res = tools.rejectPendingWrite(btn.dataset.id);
+                const s = currentSession();
+                if (s) {
+                    s.messages.push({ role: 'tool', tool: '用户放弃修改', content: res.text, ts: Date.now() });
+                    await persistSession(s);
+                }
+                showToast(res.text);
+                rerender();
+            });
+        });
+
+        const send = async () => {
+            const input = q('[data-agent="input"]');
+            const text = String(input?.value || '').trim();
+            const s = currentSession();
+            if (!text || !s || busy) return;
+            busy = true;
+            statusText = '正在查页并比对原文…';
+            rerender();
+            try {
+                tools.setPermission(app.settingsStore.get().agent?.permission || 'ask');
+                await runAgentTurn({
+                    session: s,
+                    userText: text,
+                    callModel,
+                    tools,
+                    onActivity: (t) => {
+                        statusText = t;
+                        const liveBody = container.querySelector('[data-agent-live-status] .wc-agent-bubble-body');
+                        if (liveBody) {
+                            liveBody.textContent = statusText;
+                        } else {
+                            paint(container);
+                        }
+                    }
+                });
+                if (s.messages.filter((m) => m.role === 'user').length === 1) {
+                    s.title = text.slice(0, 20);
+                }
+                await persistSession(s);
+            } catch (err) {
+                s.messages.push({ role: 'assistant', content: `执行出错：${err?.message || err}`, ts: Date.now() });
+                await persistSession(s);
+            } finally {
+                busy = false;
+                statusText = '';
+                rerender();
+            }
+        };
+        q('[data-agent="send"]')?.addEventListener('click', send);
+        q('[data-agent="input"]')?.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) send();
+        });
+    }
+
+    return async function renderAgentTab(container) {
+        if (!busy && !sessionsLoaded) {
+            await loadSessions();
+        }
+        paint(container);
+    };
+}

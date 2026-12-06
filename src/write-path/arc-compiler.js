@@ -1,0 +1,200 @@
+// 整卷归档编译器：把已完成的幕摘要（wiki/episodes/ep-XXXX-YYYY.md）按卷成组，
+// 用提示词模板 ③（整卷归档提炼）调用副模型提炼成一页整卷归档（wiki/arcs/arc-XXXX-YYYY.md）。
+//
+// 设计约束（与用户定下的原则一致）：
+// - 只读幕摘要，不碰原始楼层与实体页；归档页是新增的汇总层，旧内容一条不动。
+// - 一卷默认 = runner.arcRemindEpisodes 幕（默认 8 幕，约 160 楼）；不满一卷的幕先留着，
+// 等攒够再结卷，不硬凑。
+// - 已归档过的区间跳过（按 arc 页文件名区间判断）；想重编某卷时删掉对应 arc 页再跑即可。
+// - 归档是一笔独立 commit（见 CompileJobQueue.runArcCompilationPass），错了单独回滚，不伤正文。
+
+import { DEFAULT_PROMPTS} from '../config/defaults.js';
+import { parsePageMarkdown, serializePageMarkdown, formatSectionBullets} from '../engine/markdown-ast.js';
+import { padFloor} from './extractor.js';
+
+export const ARC_DIR = 'wiki/arcs';
+export const EPISODE_DIR = 'wiki/episodes';
+export const ARC_DEFAULT_EPISODES_PER_VOLUME = 8;
+// 每幕喂给归档模型的摘要上限（字符）：8 幕 × 800 字 ≈ 6.4k 字，留足提示词余量。
+export const ARC_EPISODE_TEXT_BUDGET = 800;
+
+export function makeArcRelPath(startFloor, endFloor) {
+return `${ARC_DIR}/arc-${padFloor(startFloor)}-${padFloor(endFloor)}.md`;
+}
+
+export function makeArcTitle(startFloor, endFloor) {
+return `整卷归档 F${startFloor}–F${endFloor}`;
+}
+
+function parseRangeFromPath(relPath, dir, prefix) {
+const re = new RegExp(`^${dir.replace(/\//g, '\\/')}\\/${prefix}-(\\d+)-(\\d+)\\.md$`);
+const m = String(relPath || '').match(re);
+if (!m) return null;
+const start = Number(m[1]);
+const end = Number(m[2]);
+if (!Number.isFinite(start) ||!Number.isFinite(end) || end < start) return null;
+return [start, end];
+}
+
+export function parseEpisodeRangeFromPath(relPath) {
+return parseRangeFromPath(relPath, EPISODE_DIR, 'ep');
+}
+
+export function parseArcRangeFromPath(relPath) {
+return parseRangeFromPath(relPath, ARC_DIR, 'arc');
+}
+
+// 从 filesMap（relPath -> markdown）里列出全部幕摘要页，按起始楼层升序。
+// 摘要正文取「客观剧情摘要」小节；没有该小节时退回整页去 frontmatter 后的正文前 800 字。
+export function listEpisodePages(files) {
+const out = [];
+for (const [relPath, markdown] of Object.entries(files || {})) {
+const range = parseEpisodeRangeFromPath(relPath);
+if (!range) continue;
+let title = '';
+let summaryText = '';
+try {
+const page = parsePageMarkdown(markdown || '');
+title = page.frontmatter?.title || '';
+const sec = (page.sections || []).find((s) => s.heading === '客观剧情摘要')
+|| (page.sections || []).find((s) => s.heading === '关键事件索引');
+summaryText = String(sec?.content || '').trim();
+if (!summaryText && page.intro) summaryText = String(page.intro).trim();
+} catch {
+// 解析失败也不丢这一幕：用原始文本兜底
+summaryText = String(markdown || '').replace(/^---[\s\S]*?---/, '').trim().slice(0, ARC_EPISODE_TEXT_BUDGET);
+}
+out.push({
+relPath,
+startFloor: range[0],
+endFloor: range[1],
+title,
+summaryText: summaryText.slice(0, ARC_EPISODE_TEXT_BUDGET)
+});
+}
+out.sort((a, b) => a.startFloor - b.startFloor || a.endFloor - b.endFloor);
+return out;
+}
+
+// 已有归档页覆盖的楼层区间（按文件名区间算）。
+export function listArcRanges(files) {
+const out = [];
+for (const relPath of Object.keys(files || {})) {
+const range = parseArcRangeFromPath(relPath);
+if (range) out.push({ relPath, startFloor: range[0], endFloor: range[1]});
+}
+out.sort((a, b) => a.startFloor - b.startFloor);
+return out;
+}
+
+function isCoveredByArcs(episode, arcRanges) {
+return arcRanges.some((a) => episode.startFloor >= a.startFloor && episode.endFloor <= a.endFloor);
+}
+
+// 把未归档的幕按顺序切成卷：每卷 episodesPerArc 幕；尾部不满一卷的幕留在 pending 里等攒够。
+// 返回 { readyGroups: [{ episodes, startFloor, endFloor}], pendingEpisodes, archivedCount}。
+export function planArcGroups(files, { episodesPerArc = ARC_DEFAULT_EPISODES_PER_VOLUME} = {}) {
+const perArc = Math.max(2, Number(episodesPerArc) || ARC_DEFAULT_EPISODES_PER_VOLUME);
+const episodes = listEpisodePages(files);
+const arcs = listArcRanges(files);
+const archivedCount = episodes.filter((ep) => isCoveredByArcs(ep, arcs)).length;
+const unarchived = episodes.filter((ep) =>!isCoveredByArcs(ep, arcs));
+const readyGroups = [];
+for (let i = 0; i + perArc <= unarchived.length; i += perArc) {
+const group = unarchived.slice(i, i + perArc);
+readyGroups.push({
+episodes: group,
+startFloor: group[0].startFloor,
+endFloor: group[group.length - 1].endFloor
+});
+}
+const consumed = readyGroups.length * perArc;
+return {
+readyGroups,
+pendingEpisodes: unarchived.slice(consumed),
+archivedCount,
+totalEpisodes: episodes.length
+};
+}
+
+// 拼模板 ③ 的消息：{{custom_rules}} / {{arc_range}} / {{episodes_text}}。
+// 归档输出是散文（非 JSON），所以不加 response_format 约束。
+export function buildArcMessages({ arcRange, episodes, settings}) {
+const tpl = settings?.prompts?.templates?.arc || DEFAULT_PROMPTS.arc;
+const customRules = (settings?.prompts?.customRules || '').trim() || '（无额外自定义约束）';
+const rangeText = `F${arcRange[0]}–F${arcRange[1]}（共 ${episodes.length} 幕）`;
+const episodesText = episodes
+.map((ep, idx) => `### 第 ${idx + 1} 幕（F${ep.startFloor}–F${ep.endFloor}${ep.title ? ` · ${ep.title}` : ''}）\n${ep.summaryText || '（本幕无摘要）'}`)
+.join('\n\n');
+const userContent = tpl
+.replaceAll('{{custom_rules}}', customRules)
+.replaceAll('{{arc_range}}', rangeText)
+.replaceAll('{{episodes_text}}', episodesText);
+return [{ role: 'user', content: userContent}];
+}
+
+// 清洗归档模型回文：去 <think> 推理段与 ``` 围栏，取正文。
+export function cleanArcText(rawText) {
+let s = String(rawText || '').trim();
+s = s.replace(/<(?:think|thinking)>[\s\S]*?<\/(?:think|thinking)>/gi, '').trim();
+const fence = s.match(/```(?:markdown|md)?\s*([\s\S]*?)```/i);
+if (fence) s = fence[1].trim();
+else if (/^```/i.test(s)) s = s.replace(/^```[^\n]*\n?/i, '').replace(/\s*```$/i, '').trim();
+return s;
+}
+
+// 生成一页整卷归档 Markdown：摘要是模型正文原样落库（不二次压缩），
+// 另附来源幕摘要清单，方便回查与重编。
+export function buildArcPageMarkdown({ startFloor, endFloor, summary, episodes}) {
+const cleanSummary = cleanArcText(summary);
+if (!cleanSummary) throw new Error('整卷归档内容为空，无法落库');
+const title = makeArcTitle(startFloor, endFloor);
+return serializePageMarkdown({
+frontmatter: {
+title,
+category: 'arc',
+summary: cleanSummary.replace(/\s+/g, ' ').slice(0, 100),
+tags: ['arc'],
+first_floor: startFloor,
+updated_through: endFloor,
+sources: (episodes || []).map((ep) => ep.relPath)
+},
+intro: '',
+sections: [
+{
+heading: '整卷归档摘要',
+locked: false,
+content: cleanSummary
+},
+{
+heading: '来源幕摘要',
+locked: false,
+content: formatSectionBullets((episodes || []).map((ep) => {
+const link = ep.title? `[[${ep.title}]]`: ep.relPath;
+return `${link}（F${ep.startFloor}–F${ep.endFloor}）`;
+}))
+}
+]
+});
+}
+
+// 编一卷：拼消息 -> 调模型 -> 落页。callModel 由调用方注入
+// （生产走 chatCompletion；单测注入 stub），签名 ({ messages}) => rawText。
+export async function compileArcGroup({ group, settings, callModel}) {
+if (typeof callModel!== 'function') throw new Error('缺少副模型调用函数');
+const messages = buildArcMessages({ arcRange: [group.startFloor, group.endFloor], episodes: group.episodes, settings});
+const rawText = await callModel({ messages});
+const summary = cleanArcText(rawText);
+if (!summary) throw new Error(`整卷归档 F${group.startFloor}–F${group.endFloor} 模型返回为空`);
+const relPath = makeArcRelPath(group.startFloor, group.endFloor);
+return {
+relPath,
+markdown: buildArcPageMarkdown({
+startFloor: group.startFloor,
+endFloor: group.endFloor,
+summary,
+episodes: group.episodes
+}),
+summary
+};
+}

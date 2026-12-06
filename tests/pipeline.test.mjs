@@ -1,0 +1,1178 @@
+import assert from 'node:assert/strict';
+import { createStorageAdapter } from '../src/storage/adapter.js';
+import { SettingsStore } from '../src/config/settings-store.js';
+import { VaultManager } from '../src/engine/vault-manager.js';
+import { MiniVCS, computeTreeHash } from '../src/storage/mini-vcs.js';
+import { exportObsidianZip, importObsidianZip } from '../src/storage/obsidian-zip.js';
+import { parsePageMarkdown, serializePageMarkdown, setSectionLocked, parseSectionBullets } from '../src/engine/markdown-ast.js';
+import { CompileJobQueue } from '../src/write-path/job-queue.js';
+import { ReadPipeline, computeSteppedWindow } from '../src/read-path/interceptor.js';
+import { fetchModels } from '../src/write-path/api-client.js';
+import { repairTruncatedJson, sanitizeRpMessageForCompile, formatRawBatchMarkdown, buildExtractionMessages } from '../src/write-path/extractor.js';
+import { isCompilableMessage, totalFloors } from '../src/engine/floors.js';
+import { renderPageForInjection, estimateTokens, selectFactsForInjection } from '../src/read-path/view-renderer.js';
+import { detectLegacyXiaoBaiXData } from '../src/migrate/cold-start.js';
+import { buildLinkResolver, resolveLinkTarget } from '../src/write-path/rp-lint.js';
+import { mergeChangeset, purgeFloorRangeFromFiles } from '../src/write-path/merger.js';
+import { compactVaultFiles } from '../src/write-path/compactor.js';
+import { planArcGroups, buildArcMessages, cleanArcText, buildArcPageMarkdown, compileArcGroup, makeArcRelPath } from '../src/write-path/arc-compiler.js';
+
+function makeMockMessages(count) {
+    const list = [];
+    for (let i = 1; i <= count; i++) {
+        list.push({
+            name: i % 2 === 1 ? '主角' : '林雪',
+            is_user: i % 2 === 1,
+            is_system: false,
+            send_date: `2026-12-05T10:${String(i).padStart(2, '0')}:00`,
+            mes: `第${i}楼剧情推进：主角与林雪在青云峰藏经阁核对残月玉佩的血月暗纹线索。`
+        });
+    }
+    return list;
+}
+
+async function run() {
+    console.log('[M2] 启动存储底座、Mini-VCS、读写核心管线与防幻觉单测...');
+
+    const storage = await createStorageAdapter({ forceMemory: true });
+    const settingsStore = new SettingsStore(storage);
+    await settingsStore.load();
+
+    // 写入一个测试 API Key 到独立 secrets 表，后面验证所有导出物绝不泄露此密钥
+    const TEST_SECRET_KEY = 'sk-test-never-leak-wikicore-99887766';
+    await settingsStore.setApiKey('default-openai', TEST_SECRET_KEY);
+    assert.equal(await settingsStore.getApiKey('default-openai'), TEST_SECRET_KEY);
+    assert.ok(
+        !settingsStore.exportSanitizedConfig().includes(TEST_SECRET_KEY),
+        '脱敏配置导出必须物理剥离 apiKey'
+    );
+
+    const vaultManager = new VaultManager();
+    await vaultManager.init();
+    const vcs = new MiniVCS(storage, vaultManager);
+
+    // 0. 验证新聊天 0 楼自动初始化与存量老档识别
+    const newChatMeta = {};
+    const bindNew = await vcs.bindChatContext({
+        chatMetadata: newChatMeta,
+        validFloorCount: 3,
+        characterName: '林雪',
+        characterDescription: '青云宗外门剑修，表面清冷，实则暗查血月教渗透。',
+        userName: '主角'
+    });
+    assert.equal(bindNew.status, 'auto-initialized');
+    assert.ok(newChatMeta.wikicore.vault_id);
+    assert.ok(newChatMeta.wikicore.head_commit);
+    assert.ok(JSON.stringify(newChatMeta.wikicore).length < 512, 'chat_metadata 指针必须 <2KB');
+
+    // 验证存量老档（564 楼）不会盲目自动建库，而是进入 needs-cold-start
+    const legacyVcs = new MiniVCS(storage, vaultManager);
+    const bindLegacy = await legacyVcs.bindChatContext({
+        chatMetadata: {},
+        validFloorCount: 564,
+        characterName: '林雪',
+        userName: '主角'
+    });
+    assert.equal(bindLegacy.status, 'needs-cold-start');
+
+    // 切回已初始化的测试库
+    await vcs.checkoutCommit(bindNew.commit.commitId);
+
+    // 预先建立角色“李青-青云宗”（不在场，且给其「核心设定」小节加锁）以及已死亡角色“赵铁柱”
+    const initFiles = await vcs.getActiveFiles();
+    const liqingPage = parsePageMarkdown([
+        '---',
+        'title: 李青-青云宗',
+        'category: character',
+        'summary: 青云宗戒律长老',
+        'aliases: [李长老]',
+        'status: alive',
+        'first_floor: 1',
+        'updated_through: 1',
+        '---',
+        '## 当前状态',
+        '- 所在位置：青云主殿',
+        '## 核心设定',
+        '- 绝对不可被 AI 改写的原设定：执掌戒律堂三十年。',
+        '## 人际关系',
+        '- [[主角]]：普通门下弟子',
+        '## 已知事实',
+        '- [F1] 主持外门大比',
+        '## 认知边界',
+        '## 秘密',
+        '## 非事实记录',
+        '## 过往历程'
+    ].join('\n'));
+    setSectionLocked(liqingPage, '核心设定', true);
+    initFiles['wiki/characters/李青-青云宗.md'] = serializePageMarkdown(liqingPage);
+
+    initFiles['wiki/characters/赵铁柱.md'] = [
+        '---',
+        'title: 赵铁柱',
+        'category: character',
+        'summary: 已故外门执事',
+        'status: dead',
+        'first_floor: 2',
+        'updated_through: 5',
+        '---',
+        '## 当前状态',
+        '- 已于 F5 陨落',
+        '## 核心设定',
+        '- 曾看守药园',
+        '## 人际关系',
+        '## 已知事实',
+        '## 认知边界',
+        '## 秘密',
+        '## 非事实记录',
+        '## 过往历程'
+    ].join('\n');
+
+    // 给林雪的「核心设定」也加锁，验证锁保护一字不变
+    const linxueLocked = parsePageMarkdown(initFiles['wiki/characters/林雪.md']);
+    setSectionLocked(linxueLocked, '核心设定', true);
+    const originalLinxueCore = linxueLocked.sections.find((s) => s.heading === '核心设定').content;
+    initFiles['wiki/characters/林雪.md'] = serializePageMarkdown(linxueLocked);
+
+    const seedCommit = await vcs.createCommit({
+        vaultId: bindNew.commit.vaultId,
+        parentId: bindNew.commit.commitId,
+        filesMap: initFiles,
+        floorRange: [1, 10],
+        compiledThrough: 10,
+        source: 'manual-edit',
+        summary: '种子数据与锁定小节准备'
+    });
+
+    // 关闭风险策略中的 secretChanged 之外的项以便先测试正常批次自动入库（待会测死人复活转待审）
+    const queue = new CompileJobQueue({
+        storage,
+        settingsStore,
+        vcs,
+        vaultManager
+    });
+
+    const messages = makeMockMessages(35);
+
+    // =========================================================================
+    // 验收 1、2、3：不在场不写 fact / dream&rumor 隔离至非事实区 / 加锁小节一字不变
+    // =========================================================================
+    const batch1Changeset = {
+        batch_id: 'F0011-F0030',
+        story_time: { start: '天历三年秋·戌时', end: '天历三年秋·子时' },
+        locations: ['藏经阁'],
+        episode_summary: '林雪在藏经阁向主角交付半枚残月玉佩并达成秘密同盟，李青不在场仅听说传闻。',
+        active_cast: ['主角', '林雪'],
+        events: [
+            {
+                floor: 18,
+                reality: 'fact',
+                actors: ['林雪', '主角'],
+                witnesses: ['林雪', '主角'], // 李青-青云宗 明确不在场！
+                summary: '林雪秘密交出半枚[[残月玉佩]]并与主角结盟',
+                importance: 5
+            },
+            {
+                floor: 22,
+                reality: 'dream',
+                actors: ['主角'],
+                witnesses: ['主角'],
+                summary: '梦见青云宗山门在血月中崩塌',
+                importance: 3
+            },
+            {
+                floor: 25,
+                reality: 'rumor',
+                actors: ['林雪'],
+                witnesses: ['李青-青云宗'],
+                summary: '坊间传言血月教圣女潜伏在青云峰',
+                importance: 2
+            }
+        ],
+        entity_ops: [
+            // 企图修改已锁定的「核心设定」——必须被锁拦截！
+            { entity: '林雪', category: 'character', op: 'set_core', value: '企图覆写已锁定小节的非法内容', floor: 19 },
+            { entity: '李青-青云宗', category: 'character', op: 'set_core', value: '企图篡改李青核心设定', floor: 19 },
+            { entity: '林雪', category: 'character', op: 'set_state', field: '所在位置', value: '[[藏经阁]]二层', floor: 20 },
+            { entity: '林雪', category: 'character', op: 'set_relation', target: '主角', value: '秘密盟友（交出残玉）', floor: 18 },
+            { entity: '李青-青云宗', category: 'character', op: 'add_hearsay', from: '巡山弟子', value: '听说藏经阁深夜有异响', floor: 28 }
+        ],
+        new_entities: [
+            { name: '残月玉佩', category: 'item', aliases: ['半枚残玉'], summary: '林雪贴身信物', first_floor: 18 },
+            { name: '路人', category: 'character', aliases: [], summary: '应被黑名单过滤', first_floor: 21 }
+        ],
+        foreshadowing_ops: [
+            { op: 'open', id: 'fs-001', text: '残月玉佩背面的血月暗纹来历', floor: 18 }
+        ],
+        conflicts: []
+    };
+
+    const res1 = await queue.executeSingleBatch({
+        startFloor: 11,
+        endFloor: 30,
+        messages,
+        source: 'auto',
+        customChangeset: batch1Changeset
+    });
+    assert.equal(res1.queuedForReview, false, '正常无高风险批次应自动入库');
+    assert.ok(res1.protectedLogs.length >= 2, '应记录两条锁定小节保护日志');
+
+    const afterFiles1 = await vcs.getActiveFiles();
+    const linxueAfter = parsePageMarkdown(afterFiles1['wiki/characters/林雪.md']);
+    const liqingAfter = parsePageMarkdown(afterFiles1['wiki/characters/李青-青云宗.md']);
+    const heroAfter = parsePageMarkdown(afterFiles1['wiki/characters/主角.md']);
+
+    // (1) 不在场角色（李青）绝不自动写入 fact
+    const linxueFacts = linxueAfter.sections.find((s) => s.heading === '已知事实').content;
+    const heroFacts = heroAfter.sections.find((s) => s.heading === '已知事实').content;
+    const liqingFacts = liqingAfter.sections.find((s) => s.heading === '已知事实').content;
+    const liqingBoundary = liqingAfter.sections.find((s) => s.heading === '认知边界').content;
+
+    assert.ok(linxueFacts.includes('秘密交出半枚[[残月玉佩]]'), '见证人林雪必须记录该客观事实');
+    assert.ok(heroFacts.includes('秘密交出半枚[[残月玉佩]]'), '见证人主角必须记录该客观事实');
+    assert.ok(!liqingFacts.includes('残月玉佩'), '不在场角色李青绝不能自动写入该 fact');
+    assert.ok(liqingBoundary.includes('[转述自:巡山弟子]'), '转述传闻应记入认知边界并注明来源');
+
+    // (2) dream / rumor 100% 隔离至「非事实记录」，绝不混入「已知事实」
+    const heroNonFacts = heroAfter.sections.find((s) => s.heading === '非事实记录').content;
+    const linxueNonFacts = linxueAfter.sections.find((s) => s.heading === '非事实记录').content;
+    assert.ok(heroNonFacts.includes('[F22][dream]') && heroNonFacts.includes('山门在血月中崩塌'));
+    assert.ok(!heroFacts.includes('山门在血月中崩塌'), '梦境绝不可混入已知事实');
+    assert.ok(linxueNonFacts.includes('[F25][rumor]') && linxueNonFacts.includes('血月教圣女'));
+    assert.ok(!linxueFacts.includes('血月教圣女'), '传言绝不可混入已知事实');
+
+    // (3) 加锁小节一字不变 + 黑名单实体未建页
+    assert.equal(
+        linxueAfter.sections.find((s) => s.heading === '核心设定').content,
+        originalLinxueCore,
+        '加锁小节内容必须一字不变'
+    );
+    assert.ok(
+        !liqingAfter.sections.find((s) => s.heading === '核心设定').content.includes('篡改'),
+        '李青加锁的核心设定必须一字不变'
+    );
+    assert.equal(afterFiles1['wiki/characters/路人.md'], undefined, '命中黑名单的实体禁止建页');
+
+    // =========================================================================
+    // 验收 4：status=dead 角色再次作为 fact 行动者触发 rp_lint ERROR 并转入待审
+    // =========================================================================
+    const headBeforeDead = vcs.activeHeadCommitId;
+    const deadBatchChangeset = {
+        batch_id: 'F0031-F0035',
+        story_time: { start: '天历三年秋·丑时', end: '天历三年秋·寅时' },
+        locations: ['藏经阁'],
+        episode_summary: '测试死人复活拦截。',
+        active_cast: ['主角', '赵铁柱'],
+        events: [
+            {
+                floor: 32,
+                reality: 'fact',
+                actors: ['赵铁柱'], // 赵铁柱 status === dead!
+                witnesses: ['主角'],
+                summary: '赵铁柱突然持剑刺杀主角',
+                importance: 5
+            }
+        ],
+        entity_ops: [],
+        new_entities: [],
+        foreshadowing_ops: [],
+        conflicts: []
+    };
+
+    const resDead = await queue.executeSingleBatch({
+        startFloor: 31,
+        endFloor: 35,
+        messages,
+        source: 'auto',
+        customChangeset: deadBatchChangeset
+    });
+    assert.equal(resDead.queuedForReview, true, '死人复活必须被拦截转入待审队列');
+    assert.ok(
+        resDead.lintReport.issues.some((i) => i.code === 'DEAD_ACTOR_REVIVED' && i.severity === 'ERROR'),
+        'rp_lint 必须报出 DEAD_ACTOR_REVIVED ERROR'
+    );
+    assert.equal(vcs.activeHeadCommitId, headBeforeDead, '未审批前绝不可移动主库 HEAD 指针');
+    assert.equal(queue.getState().pendingReviewCount, 1);
+
+    // =========================================================================
+    // 验收 5：阶梯式原文窗口在同批 20 楼内 windowStart 恒定不变 + GM/POV 秘密隔离
+    // =========================================================================
+    const chatSnapshotBefore = messages.slice();
+    const starts = new Set();
+    for (let floor = 31; floor <= 50; floor++) {
+        const growingChat = makeMockMessages(floor);
+        const w = computeSteppedWindow(growingChat, {
+            compiledThrough: 30,
+            overlap: 4,
+            historyCap: 28000,
+            takeoverWindow: true
+        });
+        starts.add(w.windowStart);
+    }
+    assert.equal(starts.size, 1, '同批 20 楼推进期间 windowStart 必须恒定不变以保护 Prompt Cache');
+    assert.equal(Array.from(starts)[0], 26, 'windowStart 应精确等于 compiledThrough(30) - overlap(4) = 26');
+
+    // 验证 GM 伏笔模式 vs 严格 POV 模式秘密小节渲染
+    const secretFiles = await vcs.getActiveFiles();
+    const lxWithSecret = parsePageMarkdown(secretFiles['wiki/characters/林雪.md']);
+    lxWithSecret.sections.find((s) => s.heading === '秘密').content = '- 暗中持有血月教密令';
+    secretFiles['wiki/characters/林雪.md'] = serializePageMarkdown(lxWithSecret);
+    const commitWithSecret = await vcs.createCommit({
+        vaultId: vcs.activeVaultId,
+        parentId: vcs.activeHeadCommitId,
+        filesMap: secretFiles,
+        floorRange: [11, 30],
+        compiledThrough: 30,
+        source: 'manual-edit',
+        summary: '添加测试秘密'
+    });
+
+    const readPipeline = new ReadPipeline({ vaultManager, vcs, settingsStore });
+
+    // GM 模式应保留秘密并强制加注禁剧透警告
+    await settingsStore.setPath('injection.secretMode', 'gm');
+    const gmRes = await readPipeline.retrieveAndAssemble({
+        queryText: '林雪 半枚残玉',
+        allMessages: messages
+    });
+    assert.ok(gmRes.recallText.includes('[叙事层机密：角色本人尚不知情'));
+    assert.ok(gmRes.recallText.includes('血月教密令'));
+    assert.ok(gmRes.recallText.includes('[非客观事实：梦境/臆想/谎言/传言'));
+
+    // 严格 POV 模式必须物理剥离秘密小节
+    await settingsStore.setPath('injection.secretMode', 'pov');
+    const povRes = await readPipeline.retrieveAndAssemble({
+        queryText: '林雪 半枚残玉',
+        allMessages: messages
+    });
+    assert.ok(!povRes.recallText.includes('血月教密令'), '严格 POV 模式必须物理剥离秘密');
+    assert.equal(messages.length, chatSnapshotBefore.length, '读路径绝不修改原始聊天消息数组');
+
+    // =========================================================================
+    // 验收 6：Obsidian .zip 导出再导入树哈希一致 & 物理绝不含 apiKey + Mini-VCS 50ms 回滚
+    // =========================================================================
+    const headBeforeZip = await vcs.getHeadCommit();
+    const zipBytes = await exportObsidianZip(vcs, vaultManager);
+    assert.ok(zipBytes instanceof Uint8Array && zipBytes.byteLength > 200);
+    // 扫描导出 ZIP 原始字节流绝不含测试密钥
+    const zipAscii = Buffer.from(zipBytes).toString('latin1');
+    assert.ok(!zipAscii.includes(TEST_SECRET_KEY), '导出的 Obsidian ZIP 绝不可包含任何 apiKey');
+
+    const imported = await importObsidianZip(zipBytes, vcs, vaultManager);
+    assert.equal(
+        imported.commit.treeHash,
+        headBeforeZip.treeHash,
+        'Obsidian ZIP 导出再导入后的树哈希必须完全一致'
+    );
+    assert.equal(imported.diff.added.length, 0);
+    assert.equal(imported.diff.modified.length, 0);
+    assert.equal(imported.diff.removed.length, 0);
+
+    // Mini-VCS 50ms 内回滚到 seedCommit
+    const rollbackRes = await vcs.checkoutCommit(seedCommit.commitId);
+    console.log(`[M2] Mini-VCS 回滚耗时: ${rollbackRes.elapsedMs.toFixed(2)}ms (snapshot=${rollbackRes.loadedFromSnapshot})`);
+    assert.ok(rollbackRes.elapsedMs < 50, `回滚耗时应 <50ms，实际 ${rollbackRes.elapsedMs.toFixed(2)}ms`);
+    assert.equal(vcs.activeHeadCommitId, seedCommit.commitId);
+    const rolledFiles = await vcs.getActiveFiles();
+    assert.equal(rolledFiles['wiki/items/残月玉佩.md'], undefined, '回滚后应恢复至旧节点文件树');
+
+    // 验证分支隔离：从 seedCommit 派生分支提交，与 commitWithSecret 互不干扰
+    const branchFiles = { ...rolledFiles, 'wiki/lore/分支线事件.md': '---\ntitle: 分支线事件\ncategory: lore\nsummary: 仅存于分支\n---\n平行世界分支。\n' };
+    const branchCommit = await vcs.createCommit({
+        vaultId: seedCommit.vaultId,
+        parentId: seedCommit.commitId,
+        filesMap: branchFiles,
+        floorRange: [11, 15],
+        compiledThrough: 15,
+        source: 'auto',
+        summary: '平行分支测试'
+    });
+    const branchHistory = await vcs.getHistory(branchCommit.commitId);
+    const mainHistory = await vcs.getHistory(commitWithSecret.commitId);
+    assert.ok(!branchHistory.some((c) => c.commitId === commitWithSecret.commitId), '分支线不应混入主线后续提交');
+    assert.ok(!mainHistory.some((c) => c.commitId === branchCommit.commitId), '主线不应混入分支线提交');
+
+    // 顺便测试 API /models 拉取与小白X 探测函数
+    const mockModels = await fetchModels({
+        baseUrl: 'https://mock.api.local',
+        apiKey: TEST_SECRET_KEY,
+        fetchImpl: async (url) => {
+            assert.equal(url, 'https://mock.api.local/v1/models');
+            return {
+                ok: true,
+                status: 200,
+                text: async () => JSON.stringify({ data: [{ id: 'gpt-4o-mini' }, { id: 'deepseek-chat' }] })
+            };
+        }
+    });
+    assert.deepEqual(mockModels, ['deepseek-chat', 'gpt-4o-mini']);
+
+    const legacyCards = detectLegacyXiaoBaiXData({
+        chatMetadata: { xiaobaix: { summaries: [{ floor: 50, content: '第50楼总结：主角初入青云宗。' }] } },
+        messages: [{ mes: '正文内容 <summary>第51楼内嵌总结</summary>' }]
+    });
+    assert.equal(legacyCards.length, 2);
+
+    // 验证 HTML 状态栏噪音、自定义闭合标签（think_nya / UpdateVariable / comment / 自闭合）过滤与 DeepSeek 截断 JSON 自动救回
+    const dirtyRp = [
+        '<style>.card{color:red}</style>',
+        '<think_nya>猫娘思维链复盘内容，绝不能进入Wiki</think_nya>',
+        '<UpdateVariable><JSONPatch>[{"op":"replace","path":"/好感"}]</JSONPatch></UpdateVariable>',
+        '<div class="box">剧情正文：林雪递来残月玉佩。</div>',
+        '<comment>小猫之神悄悄话点评，不应进入剧情事实</comment>',
+        '<StatusPlaceHolderImpl/>'
+    ].join('\n');
+    const cleaned = sanitizeRpMessageForCompile(dirtyRp);
+    assert.ok(!cleaned.includes('color:red'));
+    assert.ok(!cleaned.includes('猫娘思维链'), '<think_nya> 必须被剥离');
+    assert.ok(!cleaned.includes('JSONPatch'), '<UpdateVariable> 必须被剥离');
+    assert.ok(!cleaned.includes('小猫之神悄悄话'), '<comment> 必须被剥离');
+    assert.ok(!cleaned.includes('StatusPlaceHolderImpl'), '自闭合占位符必须被剥离');
+    assert.ok(cleaned.includes('林雪递来残月玉佩'), '真实剧情正文必须完整保留');
+
+    // 验证地点粒度收敛（同一小学的夜间操场 / 四年2班教室归并到一级主地点，不再拆成多个空页）
+    const locMergeRes = await queue.executeSingleBatch({
+        startFloor: 11,
+        endFloor: 15,
+        messages,
+        source: 'auto',
+        customChangeset: {
+            batch_id: 'F0011-F0015',
+            story_time: { start: '周三', end: '周三夜' },
+            locations: ['青云实验小学', '青云实验小学 夜间操场', '青云实验小学·夜间操场', '青云实验小学四年2班教室'],
+            episode_summary: '测试地点粒度收敛，顺带提及未建页双链 [[临时名词]] 不应触发强制拦截。',
+            active_cast: ['主角', '林雪'],
+            events: [],
+            entity_ops: [],
+            new_entities: [
+                { name: '青云实验小学', category: 'location', aliases: [], summary: '小学主地点', first_floor: 11 },
+                { name: '青云实验小学 夜间操场', category: 'location', aliases: [], summary: '子区域', first_floor: 12 },
+                { name: '青云实验小学四年2班教室', category: 'location', aliases: [], summary: '子区域', first_floor: 13 }
+            ],
+            foreshadowing_ops: [],
+            conflicts: []
+        }
+    });
+    assert.equal(locMergeRes.queuedForReview, false, '普通未建页双链 BROKEN_LINK 不应阻塞入库');
+    const locFiles = await vcs.getActiveFiles();
+    const schoolPages = Object.keys(locFiles).filter((k) => k.includes('青云实验小学'));
+    assert.equal(schoolPages.length, 1, `同属一级主地点的子区域应收敛为 1 页，实际：${schoolPages.join(', ')}`);
+
+    // 回归：/hide 楼（is_system=true 的正常对话）必须计数与编译；酒馆注释（extra.type=comment）才排除
+    const hideChat = [
+        { name: '主角', is_user: true, is_system: true, mes: '被隐藏的用户楼也要编译' },
+        { name: '林雪', is_user: false, is_system: true, mes: '被隐藏的角色楼也要编译' },
+        { name: 'Note', is_user: false, is_system: true, mes: '这是一条酒馆注释不该编译', extra: { type: 'comment' } },
+        { name: '林雪', is_user: false, is_system: false, mes: '正常可见楼' }
+    ];
+    assert.equal(totalFloors(hideChat), 4, '楼层口径应为 chat 数组位置总数（含 /hide 楼）');
+    assert.equal(isCompilableMessage(hideChat[0]), true, '/hide 的用户楼应可编译');
+    assert.equal(isCompilableMessage(hideChat[2]), false, '酒馆注释应不可编译');
+    const hideRaw = formatRawBatchMarkdown(hideChat, 1, 4, { sanitize: false });
+    assert.ok(hideRaw.includes('被隐藏的用户楼也要编译') && hideRaw.includes('被隐藏的角色楼也要编译'), '/hide 楼内容必须进入原文切片');
+    assert.ok(!hideRaw.includes('这是一条酒馆注释不该编译'), '酒馆注释不得进入原文切片');
+    assert.ok(hideRaw.includes('F0001') && hideRaw.includes('F0004'), '楼层号必须与数组位置对齐（含被跳过的注释楼）');
+
+    // 回归：别名/小名/简称双链不得报断链；正文内联别名双链应归一为正名
+    const aliasFiles = {
+        'wiki/items/残月玉佩.md': '---\ntitle: 残月玉佩\ncategory: item\naliases: [半枚残玉]\n---\n## 概要\n信物\n',
+        'wiki/characters/林婉清.md': '---\ntitle: 林婉清\ncategory: character\naliases: [清]\n---\n## 已知事实\n\n',
+        'wiki/characters/沈明远.md': '---\ntitle: 沈明远\ncategory: character\naliases: []\n---\n## 已知事实\n\n'
+    };
+    const resolver = buildLinkResolver(aliasFiles, []);
+    assert.equal(resolveLinkTarget('半枚残玉', resolver), '残月玉佩', '注册别名应解析到正名页');
+    assert.equal(resolveLinkTarget('小清', resolver), '林婉清', '小名「小清」应解析到林婉清');
+    assert.equal(resolveLinkTarget('明远', resolver), '沈明远', '简称「明远」应解析到沈明远');
+    assert.equal(resolveLinkTarget('不存在的人', resolver), null, '完全未知目标应返回 null（降级 WARNING 而非 ERROR）');
+    const aliasMerge = await mergeChangeset({
+        currentFiles: aliasFiles,
+        changeset: {
+            batch_id: 'F0005-F0005', episode_summary: '别名归一测试', active_cast: ['林婉清'],
+            events: [{ floor: 5, reality: 'fact', actors: ['林婉清'], witnesses: [], summary: '小清把[[半枚残玉]]递给明远' }],
+            entity_ops: [], new_entities: [], foreshadowing_ops: [], conflicts: []
+        },
+        rawRelPath: 'raw/chats/f0005-0005.md', rawMarkdown: '# raw', floorRange: [5, 5],
+        settings: { prompts: { blacklist: [], canonicalAliases: [] }, injection: {} }
+    });
+    const allMergedText = Object.values(aliasMerge.nextFiles).join('\n');
+    assert.ok(!allMergedText.includes('[[半枚残玉]]'), '正文里的别名双链 [[半枚残玉]] 应被归一');
+    assert.ok(allMergedText.includes('[[残月玉佩]]'), '归一后应出现正名双链 [[残月玉佩]]');
+
+    const truncatedJson = '```json\n{"batch_id":"F0001-F0020","episode_summary":"林雪交付残月玉佩","active_cast":["主角","林雪"],"events":[{"floor":4,"reality":"fact","actors":["林雪"],"witnesses":["主角"],"summary":"交出玉佩"},{"floor":9,"reality":"fact","actors":["主角"],"summary":"截断在这半句没写完';
+    const repaired = repairTruncatedJson(truncatedJson);
+    assert.equal(repaired.batch_id, 'F0001-F0020');
+    assert.equal(repaired.events.length, 1);
+    assert.equal(repaired.events[0].floor, 4);
+
+    // 验证人物重要度三级差异化预算：core 高预算完整保留更多事实与高 Token，minor 低预算严格裁剪
+    const manyFacts = Array.from({ length: 18 }, (_, i) => `- [F${i + 1}] 第${i + 1}条关键人物事件记录：描述了角色在青云城与青云实验小学及青云道馆之间的详细互动与心理变化。`).join('\n');
+    const coreCharMd = `---\ntitle: 林婉清\ncategory: character\nstatus: alive\ntier: core\nsummary: 核心女主\n---\n## 已知事实\n${manyFacts}\n`;
+    const minorCharMd = `---\ntitle: 路人裁判\ncategory: character\nstatus: alive\ntier: minor\nsummary: 次要配角\n---\n## 已知事实\n${manyFacts}\n`;
+    const customTiers = {
+        core: { label: '核心人物', tokenBudget: 5000, maxFacts: 15, foldFacts: 36 },
+        major: { label: '主要角色', tokenBudget: 1600, maxFacts: 8, foldFacts: 20 },
+        minor: { label: '次要配角', tokenBudget: 260, maxFacts: 3, foldFacts: 10 }
+    };
+    const coreRendered = renderPageForInjection(coreCharMd, { characterTiers: customTiers });
+    const minorRendered = renderPageForInjection(minorCharMd, { characterTiers: customTiers });
+    assert.ok(coreRendered.includes('精选 15 条') && coreRendered.includes('重要度:核心人物'));
+    assert.ok(minorRendered.includes('精选 3 条') && minorRendered.includes('重要度:次要配角'));
+    assert.ok(estimateTokens(coreRendered) > estimateTokens(minorRendered) * 2, '核心人物注入信息量应显著大于次要配角');
+    assert.ok(estimateTokens(minorRendered) <= 275, '次要配角必须受专属低 Token 预算约束');
+
+    // =========================================================================
+    // 验收 9：待审乱序审批防护 + 三方合并不覆盖（师父实测 bug：先批后批互相覆盖）
+    // 两批都转待审且基于同一 HEAD：批 B（31-35）与批 A（36-40 的死人批次已在队列中）
+    // 这里用已在队列中的 dead 批次（F0031-F0035）验证：待审项不得保存整库快照
+    // =========================================================================
+    const pendingBefore = queue.getState().reviews;
+    assert.ok(pendingBefore.length >= 1, '应至少有 1 条待审');
+    for (const rev of pendingBefore) {
+        assert.equal(rev.nextFiles, undefined, '待审项不得再保存整库快照 nextFiles（持久化膨胀 + 覆盖根源）');
+    }
+    // 再造一批更晚的待审（policy=always 强制转审），验证乱序审批被拒、顺序审批不丢内容
+    await settingsStore.setPath('review.policy', 'always');
+    const lateChangeset = {
+        batch_id: 'F0036-F0040', episode_summary: '晚批次待审测试', active_cast: ['主角', '林雪'],
+        events: [{ floor: 38, reality: 'fact', actors: ['林雪'], witnesses: ['主角'], summary: '林雪在藏经阁抄录血月暗纹拓片', importance: 3 }],
+        entity_ops: [], new_entities: [], foreshadowing_ops: [], conflicts: []
+    };
+    const resLate = await queue.executeSingleBatch({ startFloor: 36, endFloor: 40, messages, source: 'manual', customChangeset: lateChangeset });
+    assert.equal(resLate.queuedForReview, true);
+    await settingsStore.setPath('review.policy', 'risk');
+    const preHero = parsePageMarkdown((await vcs.getActiveFiles())['wiki/characters/主角.md']);
+    const preFacts = preHero.sections.find((s) => s.heading === '已知事实').content;
+    const lateRev = queue.getState().reviews.find((r) => r.batchId === 'F0036-F0040');
+    const earlyRev = queue.getState().reviews.find((r) => r.batchId === 'F0031-F0035');
+    assert.ok(lateRev && earlyRev, '两条待审都应在队列中');
+    let orderBlocked = false;
+    try { await queue.approveReview(lateRev.id); } catch (e) { orderBlocked = /请先审批更早的批次/.test(e.message); }
+    assert.ok(orderBlocked, '乱序审批（先批晚批次）必须被拒绝');
+    await queue.approveReview(earlyRev.id);
+    await queue.approveReview(lateRev.id);
+    const finalFiles = await vcs.getActiveFiles();
+    const finalHero = parsePageMarkdown(finalFiles['wiki/characters/主角.md']);
+    const finalFacts = finalHero.sections.find((s) => s.heading === '已知事实').content;
+    assert.ok(finalFacts.includes('抄录血月暗纹拓片'), '顺序审批后晚批次事实应合入（见证人主角页）');
+    for (const line of preFacts.split('\n').filter((l) => l.trim())) {
+        assert.ok(finalFacts.includes(line.trim().replace(/^- /, '')), `顺序审批后审批前已有事实不得丢失：${line}`);
+    }
+    assert.equal(queue.getState().pendingReviewCount, 0, '审批完待审队列应清空');
+
+    // 回归：区间重编清旧只摘目标区间的楼层标记行，别区间一条不动
+    const purgeSrc = {
+        'wiki/characters/林雪.md': '---\ntitle: 林雪\ncategory: character\n---\n## 已知事实\n- [F5] 五楼的事 cite:raw/chats/f0001-0020.md#F0005\n- [F15] 十五楼的事 cite:raw/chats/f0001-0020.md#F0015\n- [F25] 二十五楼的事 cite:raw/chats/f0021-0040.md#F0025\n- 没有楼层标记的常驻描述\n',
+        'wiki/episodes/ep-0011-0020.md': '---\ntitle: 幕摘要 F0011-F0020\ncategory: episode\n---\n## 本幕概况\n旧幕\n',
+        'wiki/episodes/ep-0021-0040.md': '---\ntitle: 幕摘要 F0021-F0040\ncategory: episode\n---\n## 本幕概况\n新幕保留\n'
+    };
+    const purged = purgeFloorRangeFromFiles(purgeSrc, 11, 20);
+    assert.ok(!purged.files['wiki/characters/林雪.md'].includes('[F15]'), '目标区间 F15 旧事实应被摘除');
+    assert.ok(purged.files['wiki/characters/林雪.md'].includes('五楼的事'), '别区间 F5 事实不得误伤');
+    assert.ok(purged.files['wiki/characters/林雪.md'].includes('二十五楼的事'), '别区间 F25 事实不得误伤');
+    assert.ok(purged.files['wiki/characters/林雪.md'].includes('没有楼层标记的常驻描述'), '无楼层标记的内容不得误删');
+    assert.equal(purged.files['wiki/episodes/ep-0011-0020.md'], undefined, '重叠的旧幕摘要页应删除待重建');
+    assert.ok(purged.files['wiki/episodes/ep-0021-0040.md'], '不重叠的幕摘要页应保留');
+
+    // 回归：预算整理独立且无损——点名高预算的人物不动，低预算的旧事实搬到归档页且原文不丢
+    const compFacts = Array.from({ length: 10 }, (_, i) => `- [F${i + 1}] 第${i + 1}条互动细节`).join('\n');
+    const compSrc = {
+        'wiki/characters/林婉清.md': `---\ntitle: 林婉清\ncategory: character\ntier: core\n---\n## 已知事实\n${compFacts}\n`,
+        'wiki/characters/沈明远.md': `---\ntitle: 沈明远\ncategory: character\ntier: core\n---\n## 已知事实\n${compFacts}\n`
+    };
+    const compRes = compactVaultFiles(compSrc, { byTitle: { '林婉清': 100, '沈明远': 3 } });
+    assert.equal(compRes.report.length, 1, '只有超预算的明远应被整理，点名高预算的婉清不应动');
+    assert.ok(compRes.files['wiki/characters/林婉清.md'].includes('第1条互动细节'), '高预算人物最早的细节也必须保留在主页');
+    const yaichiAll = (compRes.files['wiki/characters/沈明远.md'] + compRes.files['wiki/characters/沈明远-archive.md']);
+    for (let i = 1; i <= 10; i++) assert.ok(yaichiAll.includes(`第${i}条互动细节`), `整理后第${i}条细节必须仍在库中（搬家不是删除）`);
+
+    // 回归：抽取详略三档预设的尾部指令各不相同，缺省仍是电报体
+    const tailOf = (id) => buildExtractionMessages({ rawBatch: 'x', batchId: 'F0001-F0020', entityIndex: 'y', settings: { prompts: { detailPreset: id } } })[1].content;
+    assert.ok(tailOf('telegraph').includes('60 字以内'), '电报体应限制每条 60 字');
+    assert.ok(tailOf('rich').includes('120 字以内'), '叙事体应放宽到每条 120 字');
+    assert.ok(tailOf('detailed').includes('200 字'), '细节体应放宽到每条 200 字');
+    assert.ok(tailOf(undefined).includes('60 字以内'), '未设置档位时默认电报体，行为不变');
+
+    // 回归：区间重编不得回滚当前状态——state.md 快照与人物 status 保持最新进度
+    const recompBase = {
+        'wiki/_meta/state.md': '---\ntitle: 当前场景状态快照\ncategory: _meta\n---\n## 当前时间与地点\n- 剧情时间：第六百楼的现在\n',
+        'wiki/characters/林雪.md': '---\ntitle: 林雪\ncategory: character\nstatus: dead\n---\n## 已知事实\n- [F500] 后来的事实 cite:raw/chats/f0481-0500.md#F0500\n'
+    };
+    const recompCs = {
+        batch_id: 'F0011-F0020', story_time: { start: '早期', end: '早期' }, locations: ['旧地点'], active_cast: ['林雪'],
+        events: [{ floor: 15, reality: 'fact', actors: ['林雪'], witnesses: ['林雪'], summary: '重编补回的十五楼事实', importance: 3 }],
+        entity_ops: [{ entity: '林雪', category: 'character', op: 'set_status', value: 'alive', floor: 15 }],
+        new_entities: [], foreshadowing_ops: [], conflicts: []
+    };
+    const recompRes = await mergeChangeset({ currentFiles: recompBase, changeset: recompCs, rawRelPath: 'raw/chats/f0011-0020.md', rawMarkdown: '原文', floorRange: [11, 20], settings: {}, recompileRange: true });
+    assert.ok(recompRes.nextFiles['wiki/_meta/state.md'].includes('第六百楼的现在'), '重编旧区间不得覆盖当前场景快照');
+    assert.ok(recompRes.nextFiles['wiki/characters/林雪.md'].includes('status: dead'), '重编旧区间不得把已死角色状态改回 alive');
+    assert.ok(recompRes.nextFiles['wiki/characters/林雪.md'].includes('重编补回的十五楼事实'), '重编区间的事实应正常补回');
+    assert.ok(recompRes.nextFiles['wiki/characters/林雪.md'].includes('后来的事实'), '别区间的事实不得受影响');
+
+    // 回归：写回时已知事实按楼层升序排列（重编旧区间的新事实不再吊车尾）
+    const sortBase = {
+        'wiki/characters/林雪.md': '---\ntitle: 林雪\ncategory: character\n---\n## 已知事实\n- [F100] 一百楼的事 cite:raw/chats/f0081-0100.md#F0100\n- [F500] 五百楼的事 cite:raw/chats/f0481-0500.md#F0500\n'
+    };
+    const sortCs = {
+        batch_id: 'F0011-F0020', story_time: { start: 'a', end: 'b' }, locations: [], active_cast: ['林雪'],
+        events: [{ floor: 15, reality: 'fact', actors: ['林雪'], witnesses: ['林雪'], summary: '十五楼补编的事', importance: 3 }],
+        entity_ops: [], new_entities: [], foreshadowing_ops: [], conflicts: []
+    };
+    const sortRes = await mergeChangeset({ currentFiles: sortBase, changeset: sortCs, rawRelPath: 'raw/chats/f0011-0020.md', rawMarkdown: '原文', floorRange: [11, 20], settings: {} });
+    const sortedFacts = sortRes.nextFiles['wiki/characters/林雪.md'];
+    const idx15 = sortedFacts.indexOf('十五楼补编的事');
+    const idx100 = sortedFacts.indexOf('一百楼的事');
+    const idx500 = sortedFacts.indexOf('五百楼的事');
+    assert.ok(idx15 > -1 && idx15 < idx100 && idx100 < idx500, '已知事实应按楼层升序：F15 < F100 < F500');
+
+    // 回归：事实级挑选——聊到旧事时，相关的旧事实能挤进名额，不再只取最近 N 条
+    const factPoolQ = Array.from({ length: 20 }, (_, i) => `[F${i + 1}] 第${i + 1}件事`);
+    factPoolQ[2] = '[F3] 林婉清在青云道馆把一枚玉佩交给了陆沉';
+    const pickedFacts = selectFactsForInjection(factPoolQ, { maxFacts: 4, factQuery: '那枚玉佩还在吗', focusNames: ['林婉清', '陆沉'] });
+    assert.ok(pickedFacts.some((f) => f.includes('玉佩')), '与话题相关的旧事实（玉佩）应被优先选中');
+    assert.equal(pickedFacts.length, 4, '挑选条数应等于名额');
+
+    // 回归：整卷归档——幕摘要攒够一卷才结卷，已归档区间跳过，模板变量全部填上
+    const makeEpFile = (s, e) => serializePageMarkdown({
+        frontmatter: { title: `幕摘要 F${String(s).padStart(4, '0')}-F${String(e).padStart(4, '0')}`, category: 'episode', summary: `第${s}楼剧情`, tags: ['episode'], first_floor: s, updated_through: e },
+        intro: '',
+        sections: [
+            { heading: '本幕概况', locked: false, content: `- 时间跨度：F${s} → F${e}` },
+            { heading: '客观剧情摘要', locked: false, content: `第${s}到${e}楼：主角与林雪在青云峰推进玉佩线索。` },
+            { heading: '关键事件索引', locked: false, content: `- [F${s}] 玉佩线索推进` }
+        ]
+    });
+    const arcFiles = {};
+    for (let i = 0; i < 10; i++) {
+        const s = i * 20 + 1, e = (i + 1) * 20;
+        arcFiles[`wiki/episodes/ep-${String(s).padStart(4, '0')}-${String(e).padStart(4, '0')}.md`] = makeEpFile(s, e);
+    }
+    const arcPlan = planArcGroups(arcFiles, { episodesPerArc: 8 });
+    assert.equal(arcPlan.readyGroups.length, 1, '10 幕、每卷 8 幕应恰好可结 1 卷');
+    assert.equal(arcPlan.readyGroups[0].startFloor, 1, '首卷应从 F1 开始');
+    assert.equal(arcPlan.readyGroups[0].endFloor, 160, '首卷应收到 F160');
+    assert.equal(arcPlan.pendingEpisodes.length, 2, '尾部不满一卷的 2 幕应留在 pending');
+    assert.equal(arcPlan.totalEpisodes, 10, '应识别出 10 幕摘要');
+    const arcMsgs = buildArcMessages({ arcRange: [1, 160], episodes: arcPlan.readyGroups[0].episodes, settings: {} });
+    assert.ok(!arcMsgs[0].content.includes('{{'), '归档提示词不应残留未替换的 {{变量}}');
+    assert.ok(arcMsgs[0].content.includes('F1–F160'), '归档提示词应写明卷跨度');
+    assert.ok(arcMsgs[0].content.includes('第1到20楼'), '归档提示词应带上各幕摘要');
+    assert.equal(cleanArcText('```\n主线推进……\n```'), '主线推进……', '归档回文的围栏应被剥掉');
+    assert.equal(cleanArcText('<think>想想</think>正文'), '正文', '归档回文的 think 段应被剥掉');
+    const arcBuilt = await compileArcGroup({
+        group: arcPlan.readyGroups[0],
+        settings: {},
+        callModel: async ({ messages }) => {
+            assert.ok(messages[0].content.includes('F1–F160'), '编卷时应把卷跨度发给模型');
+            return '```\n主线推进：玉佩线索贯穿全卷。\n```';
+        }
+    });
+    assert.equal(arcBuilt.relPath, makeArcRelPath(1, 160), '归档页应落在 wiki/arcs/ 下');
+    const arcPage = parsePageMarkdown(arcBuilt.markdown);
+    assert.equal(arcPage.frontmatter.category, 'arc', '归档页分类应为 arc');
+    assert.ok(arcBuilt.markdown.includes('主线推进：玉佩线索贯穿全卷'), '归档摘要应原样落库');
+    assert.ok(arcBuilt.markdown.includes('来源幕摘要'), '归档页应附来源幕摘要清单');
+    // 已归档区间不再重复结卷
+    const arcFiles2 = { ...arcFiles, [arcBuilt.relPath]: arcBuilt.markdown };
+    const arcPlan2 = planArcGroups(arcFiles2, { episodesPerArc: 8 });
+    assert.equal(arcPlan2.readyGroups.length, 0, '已归档的区间不应重复结卷');
+    assert.equal(arcPlan2.archivedCount, 8, '应识别出 8 幕已被归档');
+
+    // ============ Wiki 维护助手（Agent Harness） ============
+    {
+        const {
+            parseAgentToolCall, buildEditedContent, WikiAgentTools,
+            runAgentTurn, createAgentSession, agentContextChars
+        } = await import('../src/agent/wiki-agent.js');
+
+        // 工具调用解析：纯 JSON / 代码块 / 纯文本
+        assert.equal(parseAgentToolCall('{"tool":"list_pages","args":{}}')?.tool, 'list_pages');
+        assert.equal(parseAgentToolCall('```json\n{"tool":"read_page","args":{"page":"晚晴"}}\n```')?.tool, 'read_page');
+        assert.equal(parseAgentToolCall('好的，我先查一下 {"tool":"search_wiki","args":{"query":"玉佩"}} 后续')?.tool, 'search_wiki');
+        assert.equal(parseAgentToolCall('这是一句普通回复'), null);
+
+        const pageMd = [
+            '---', 'id: char_wanqing', 'title: 苏晚晴', 'category: character', '---', '',
+            '# 苏晚晴', '', '## 已知事实', '- 旧事实甲（F10）', '- 旧事实乙（F20）', '',
+            '## 人际关系', '- [[陆沉]]：初识（F99）', ''
+        ].join('\n');
+
+        // replace_text：命中 / 未命中 / 多次出现
+        const rep = buildEditedContent('replace_text', { oldText: '旧事实甲', newText: '新事实甲' }, pageMd);
+        assert.ok(rep.newContent.includes('新事实甲'));
+        assert.ok(buildEditedContent('replace_text', { oldText: '不存在的', newText: 'x' }, pageMd).error);
+        const dupMd = pageMd + '\n旧事实甲\n';
+        assert.ok(buildEditedContent('replace_text', { oldText: '旧事实甲', newText: 'x' }, dupMd).error, '多次出现应拒绝替换');
+        // delete_bullets / edit_section
+        const del = buildEditedContent('delete_bullets', { heading: '已知事实', matchText: '旧事实乙' }, pageMd);
+        assert.ok(!del.newContent.includes('旧事实乙') && del.newContent.includes('旧事实甲'));
+        const edi = buildEditedContent('edit_section', { heading: '人际关系', content: '- [[陆沉]]：亲近信赖（F300）' }, pageMd);
+        assert.ok(edi.newContent.includes('亲近信赖'));
+        assert.ok(buildEditedContent('edit_section', { heading: '不存在的小节', content: 'x' }, pageMd).error);
+
+        // 工具执行 + 权限三档
+        let savedFiles = null;
+        const fakeVm = { listPages: () => [{ id: 'char_wanqing', title: '苏晚晴', category: 'character', relPath: 'wiki/characters/苏晚晴.md', summary: '' }] };
+        const makeTools = (permission) => new WikiAgentTools({
+            vaultManager: fakeVm,
+            getHeadFiles: async () => ({ 'wiki/characters/苏晚晴.md': pageMd }),
+            saveFiles: async (partial) => { savedFiles = partial; },
+            readRawRange: async () => '## F99 陆沉\n初次见面',
+            searchFn: async () => [{ title: '苏晚晴', category: 'character', summary: '' }],
+            permission
+        });
+        const ro = makeTools('readonly');
+        const roRes = await ro.run('replace_text', { page: '苏晚晴', oldText: '旧事实甲', newText: 'x' });
+        assert.equal(roRes.ok, false, '只读档应拒绝写入');
+        assert.equal(savedFiles, null);
+
+        const askTools = makeTools('ask');
+        const askRes = await askTools.run('replace_text', { page: '苏晚晴', oldText: '旧事实甲', newText: '新事实甲' });
+        assert.ok(askRes.pending, 'ask 档应产生待确认修改');
+        assert.equal(savedFiles, null, 'ask 档未确认前不应落盘');
+        const conf = await askTools.confirmPendingWrite(askRes.pending);
+        assert.equal(conf.ok, true);
+        assert.ok(savedFiles['wiki/characters/苏晚晴.md'].includes('新事实甲'), '确认后应落盘');
+
+        savedFiles = null;
+        const autoTools = makeTools('auto');
+        const autoRes = await autoTools.run('delete_bullets', { page: '苏晚晴', heading: '已知事实', matchText: '旧事实乙' });
+        assert.equal(autoRes.ok, true);
+        assert.ok(savedFiles && !savedFiles['wiki/characters/苏晚晴.md'].includes('旧事实乙'), 'auto 档应直接落盘');
+
+        // 一轮对话：先调工具再答复
+        const session = createAgentSession('测试会话');
+        const script = ['{"tool":"list_pages","args":{}}', '查到了，一共有 1 页。'];
+        let callIdx = 0;
+        const turn = await runAgentTurn({
+            session,
+            userText: '有哪些页？',
+            callModel: async () => script[callIdx++],
+            tools: makeTools('readonly')
+        });
+        assert.equal(turn.reply, '查到了，一共有 1 页。');
+        assert.equal(session.messages.filter((m) => m.role === 'tool').length, 1);
+        assert.ok(agentContextChars(session) > 0);
+        // 回归（真实接线形状）：WASM listPages 给的是 rel_path（snake_case），不是 relPath——
+        // 曾因此 read_page 永远读不到内容（用户实测维护助手全程读不到页）
+        const snakeVm = { listPages: () => [{ id: 'char_wanqing', title: '苏晚晴', category: 'character', rel_path: 'wiki/characters/苏晚晴.md', summary: '' }] };
+        const snakeTools = new WikiAgentTools({
+            vaultManager: snakeVm,
+            getHeadFiles: async () => ({ 'wiki/characters/苏晚晴.md': pageMd }),
+            saveFiles: async () => {},
+            permission: 'readonly'
+        });
+        const snakeRead = await snakeTools.run('read_page', { page: '苏晚晴' });
+        assert.equal(snakeRead.ok, true, 'snake_case rel_path 的页面也应能读到');
+        assert.ok(snakeRead.text.includes('旧事实甲'));
+        console.log('[Agent] harness/权限/工具协议 tests passed');
+    }
+
+    // ============ 过时关系四件套：简表现状 / 字段归一 / 关系过时警告 ============
+    {
+        const { buildEntityBriefTable } = await import('../src/write-path/extractor.js');
+        const { canonicalStateField } = await import('../src/write-path/merger.js');
+        const { runRpLint } = await import('../src/write-path/rp-lint.js');
+
+        // 字段归一
+        assert.equal(canonicalStateField('status'), '状态');
+        assert.equal(canonicalStateField('状态'), '状态');
+        assert.equal(canonicalStateField('health'), '身体状况');
+        assert.equal(canonicalStateField('所在地'), '所在地');
+        assert.equal(canonicalStateField('目标'), '目标', '未登记的字段名应原样保留');
+
+        // 简表附带现状/关系
+        const wanqingMd = [
+            '---', 'id: char_wanqing', 'title: 苏晚晴', 'category: character', '---', '',
+            '# 苏晚晴', '', '## 当前状态', '- 状态：在宅邸养伤（F189）', '',
+            '## 人际关系', '- [[陆沉]]：初识（F99）', ''
+        ].join('\n');
+        const fakeVm = { mainVault: { listPages: () => [
+            { title: '苏晚晴', category: 'character', relPath: 'wiki/characters/苏晚晴.md', aliases: ['晚晴'], summary: '青云剑宗大师姐' }
+        ] } };
+        const brief = buildEntityBriefTable(fakeVm, 120, { 'wiki/characters/苏晚晴.md': wanqingMd });
+        assert.ok(brief.includes('关系：') && brief.includes('初识（F99）'), '简表应附带现记关系，模型才看得见旧值');
+        assert.ok(brief.includes('现状：'), '简表应附带现记状态');
+        const briefNoFiles = buildEntityBriefTable(fakeVm);
+        assert.ok(!briefNoFiles.includes('关系：'), '无文件时简表退回旧行为');
+
+        // set_state 字段归一后能替换旧行（status 应覆盖 状态 行）
+        const csStatus = {
+            batch_id: 'F400-F419', start_floor: 400, end_floor: 419,
+            events: [],
+            entity_ops: [{ op: 'set_state', entity: '苏晚晴', field: 'status', value: '已康复', floor: 410 }],
+            new_entities: [], state_updates: {}, foreshadowing_ops: [], episode_summary: null
+        };
+        const mergedStatusRes = await mergeChangeset({ currentFiles: { 'wiki/characters/苏晚晴.md': wanqingMd }, changeset: csStatus, rawRelPath: 'raw/chats/f0400-0419.md', rawMarkdown: '原文', floorRange: [400, 419], settings: {} });
+        const wanqingParsed = parsePageMarkdown(mergedStatusRes.nextFiles['wiki/characters/苏晚晴.md']);
+        const stateItems = parseSectionBullets(wanqingParsed.sections.find((x) => x.heading === '当前状态').content);
+        assert.equal(stateItems.length, 1, 'status 与 状态 应归一为同一行，不并存');
+        assert.ok(stateItems[0].startsWith('状态：已康复'), '新状态应替换旧行');
+
+        // 关系过时警告：事实到 F400、关系停在 F99 → 警告；关系较新 → 无警告
+        const stalePage = [
+            '---', 'id: char_wanqing', 'title: 苏晚晴', 'category: character', '---', '',
+            '# 苏晚晴', '', '## 已知事实', '- 最近的大事（F400）', '- 早期事件（F120）', '',
+            '## 人际关系', '- [[陆沉]]：初识（F99）', '- [[沈明远]]：师姐弟（F380）', ''
+        ].join('\n');
+        const lintRes = runRpLint({ currentFiles: {}, nextFiles: { 'wiki/characters/苏晚晴.md': stalePage }, changeset: null, maxValidFloor: 500 });
+        const staleIssues = (lintRes.issues || []).filter((i) => i.code === 'STALE_RELATION');
+        assert.equal(staleIssues.length, 1, '只有停在 F99 的关系应被警告，F380 的不应');
+        assert.equal(staleIssues[0].severity, 'WARNING');
+        console.log('[StaleRel] 简表现状/字段归一/过时警告 tests passed');
+    }
+
+    // ============ v1.1 全面回归：12 项逻辑修复 + 写路径护栏 + 画像综合刷新 + 归档古早精准召回 ============
+    {
+        const { threeWayMergeFile } = await import('../src/write-path/job-queue.js');
+        const { buildEntityBriefTable } = await import('../src/write-path/extractor.js');
+        const {
+            canonicalStateField,
+            normalizeBatchFloor,
+            isGenericMobEntityName
+        } = await import('../src/write-path/merger.js');
+        const { runRpLint } = await import('../src/write-path/rp-lint.js');
+        const { resolveKeepFacts } = await import('../src/write-path/compactor.js');
+        const {
+            WikiAgentTools,
+            buildEditedContent,
+            buildAgentMessages,
+            runAgentTurn,
+            createAgentSession
+        } = await import('../src/agent/wiki-agent.js');
+        const {
+            inspectCharacterProfileHealth,
+            collectCharacterSynthesisContext,
+            parseSynthesisResult,
+            applySynthesisToPage
+        } = await import('../src/write-path/profile-synthesizer.js');
+
+        // 1. threeWayMergeFile：仅改 frontmatter 时不得跌落拼接到文末
+        const baseFm = '---\ntitle: 苏晚晴\ncategory: character\naliases: [晚晴]\nupdated_through: 100\n---\n\n## 已知事实\n- [F99] 初遇\n';
+        const curFm = '---\ntitle: 苏晚晴\ncategory: character\naliases: [晚晴]\nupdated_through: 200\n---\n\n## 已知事实\n- [F99] 初遇\n- [F200] 后续\n';
+        const inFm = '---\ntitle: 苏晚晴\ncategory: character\naliases: [晚晴, 浪速白雪姬]\nupdated_through: 120\n---\n\n## 已知事实\n- [F99] 初遇\n';
+        const mergedFm = threeWayMergeFile(baseFm, curFm, inFm);
+        assert.ok(!mergedFm.trim().endsWith('updated_through: 120'), 'threeWayMergeFile 不得把 frontmatter 行拼到文末');
+        assert.ok(mergedFm.includes('浪速白雪姬'), 'frontmatter 新增别名应合并保留');
+        assert.ok(mergedFm.includes('[F200] 后续'), '主库已有最新事实应保留');
+
+        // 2. buildEntityBriefTable 兼容 WASM snake_case rel_path 且排除 archive
+        const realRelMd = '---\ntitle: 苏晚晴\ncategory: character\n---\n\n## 当前状态\n- 状态：已康复（F631）\n\n## 人际关系\n- [[陆沉]]：亲密（F640）\n\n## 未兑现约定\n- [F579] 七点半回道场吃早饭\n';
+        const snakeBriefVm = {
+            mainVault: {
+                listPages: () => [
+                    { title: '苏晚晴', category: 'character', rel_path: 'wiki/characters/苏晚晴.md', aliases: ['晚晴'], summary: '青云剑宗大师姐' },
+                    { title: '苏晚晴·归档', category: 'archive', rel_path: 'wiki/characters/苏晚晴-archive.md', aliases: [], summary: '归档' }
+                ]
+            }
+        };
+        const snakeBrief = buildEntityBriefTable(snakeBriefVm, 120, { 'wiki/characters/苏晚晴.md': realRelMd });
+        assert.ok(snakeBrief.includes('现状：状态：已康复') && snakeBrief.includes('关系：[[陆沉]]：亲密') && snakeBrief.includes('未了约定：'), 'snake_case rel_path 必须读取到现状/关系/未了约定');
+        assert.ok(!snakeBrief.includes('苏晚晴·归档'), '实体简表应排除 archive 归档页');
+
+        // 3. STALE_RELATION 对真实 [F640] / #F0640 已知事实格式准确报警
+        const realFactStalePage = [
+            '---', 'title: 苏晚晴', 'category: character', '---', '',
+            '## 已知事实',
+            '- [F640] 河堤晨跑后私下约定 cite:raw/chats/f0621-0640.md#F0640',
+            '', '## 人际关系',
+            '- [[陆沉]]：初识（F99） cite:raw/chats/f0081-0100.md#F0099', ''
+        ].join('\n');
+        const realLint = runRpLint({ currentFiles: {}, nextFiles: { 'wiki/characters/苏晚晴.md': realFactStalePage }, maxValidFloor: 640 });
+        assert.equal(realLint.issues.filter((i) => i.code === 'STALE_RELATION').length, 1, '真实 [F640] 格式必须触发 STALE_RELATION');
+
+        // 4. 写路径硬护栏：相对楼层纠偏 / set_status 枚举防脏写 / 僵尸键归一 / 路人过滤 / 归档汇总行清旧 / compactor 优先级
+        assert.equal(normalizeBatchFloor(9, [361, 380]), 369, '批内相对楼层 9 应纠偏为 369');
+        assert.equal(normalizeBatchFloor(375, [361, 380]), 375, '绝对楼层应保持不变');
+        assert.equal(canonicalStateField('暂存约定'), '进度');
+        assert.equal(canonicalStateField('棋力升档进度'), '进度');
+        assert.equal(canonicalStateField('处境'), '状态');
+        assert.equal(isGenericMobEntityName('排队市民', 'character'), true);
+        assert.equal(isGenericMobEntityName('四年2班同学', 'character'), true);
+        assert.equal(isGenericMobEntityName('黑人安保两名', 'character'), true);
+        assert.equal(isGenericMobEntityName('苏晚晴', 'character'), false);
+
+        const guardMerge = await mergeChangeset({
+            currentFiles: { 'wiki/characters/苏晚晴.md': realFactStalePage },
+            changeset: {
+                batch_id: 'F0361-F0380',
+                story_time: {},
+                locations: [],
+                episode_summary: '测试护栏',
+                active_cast: ['苏晚晴'],
+                events: [
+                    { floor: 3, reality: 'fact', actors: ['苏晚晴'], witnesses: ['苏晚晴', '排队市民'], summary: '在会馆复盘', importance: 3 }
+                ],
+                entity_ops: [
+                    { entity: '苏晚晴', category: 'character', op: 'set_status', value: '被扣留于黑市暗牢六层贵宾套房', floor: 9 },
+                    { entity: '苏晚晴', category: 'character', op: 'set_state', field: '暂存约定', value: '77个', floor: 370 }
+                ],
+                new_entities: [{ name: '黑猫', category: 'character', aliases: [], summary: '路边猫' }],
+                foreshadowing_ops: [],
+                conflicts: []
+            },
+            rawRelPath: 'raw/chats/f0361-0380.md',
+            rawMarkdown: '原文',
+            floorRange: [361, 380],
+            settings: {}
+        });
+        const guardedWanqing = parsePageMarkdown(guardMerge.nextFiles['wiki/characters/苏晚晴.md']);
+        assert.notEqual(guardedWanqing.frontmatter.status, '被扣留于黑市暗牢六层贵宾套房', '非枚举剧情长句不得污染 frontmatter.status');
+        assert.ok(guardMerge.nextFiles['wiki/characters/苏晚晴.md'].includes('[F363] 在会馆复盘'), '批内相对楼层 3 应纠偏为 F363');
+        assert.ok(guardMerge.nextFiles['wiki/characters/苏晚晴.md'].includes('进度：77个（F370）'), '僵尸键应收敛到标准槽位');
+        assert.ok(!guardMerge.nextFiles['wiki/characters/排队市民.md'] && !guardMerge.nextFiles['wiki/characters/黑猫.md'], '无名路人与动物不得自动建人物页');
+
+        const purgedArcLine = purgeFloorRangeFromFiles({
+            'wiki/characters/测试.md': '---\ntitle: 测试\ncategory: character\n---\n\n## 过往历程\n- [F1-F20 归档 5 条] 早期汇总\n- [F21-F40 归档 5 条] 后续汇总\n'
+        }, 1, 20);
+        assert.ok(!purgedArcLine.files['wiki/characters/测试.md'].includes('[F1-F20 归档 5 条]'), '归档汇总行落入重编区间应被清理');
+        assert.ok(purgedArcLine.files['wiki/characters/测试.md'].includes('[F21-F40 归档 5 条]'), '区间外归档汇总行应保留');
+
+        const prioKeep = resolveKeepFacts(
+            { frontmatter: { title: '普通核心', category: 'character', tier: 'core' } },
+            { byTier: { core: 60 }, byCategory: { character: 20 } }
+        );
+        assert.equal(prioKeep, 60, '预算整理优先级应为 byTitle > byTier > byCategory');
+
+        // 5. WikiAgentTools：ask 模式同页多写叠加不覆盖 + replace_text 尊重小节锁 + 消息严格交替
+        let liveMd = '---\ntitle: 测试角色\ncategory: character\nlocked_sections: [核心设定]\n---\n\n## 核心设定 <!-- locked -->\n- 不可改设定\n\n## 已知事实\n- 事实甲\n- 事实乙\n';
+        const agentTools = new WikiAgentTools({
+            vaultManager: { listPages: () => [{ id: 'test', title: '测试角色', category: 'character', rel_path: 'wiki/characters/测试角色.md' }] },
+            getHeadFiles: async () => ({ 'wiki/characters/测试角色.md': liveMd }),
+            saveFiles: async (partial) => { liveMd = partial['wiki/characters/测试角色.md']; },
+            permission: 'ask'
+        });
+        const lockBlocked = buildEditedContent('replace_text', { oldText: '不可改设定', newText: '篡改' }, liveMd);
+        assert.ok(lockBlocked.error && lockBlocked.error.includes('已锁定'), 'replace_text 不得绕过小节锁');
+        const pw1 = await agentTools.run('replace_text', { page: '测试角色', oldText: '事实甲', newText: '事实甲·改' });
+        const pw2 = await agentTools.run('replace_text', { page: '测试角色', oldText: '事实乙', newText: '事实乙·改' });
+        assert.ok(pw1.ok && pw2.ok && agentTools.pendingWrites.length === 2);
+        const c1 = await agentTools.confirmPendingWrite(pw1.pending);
+        const c2 = await agentTools.confirmPendingWrite(pw2.pending);
+        assert.ok(c1.ok && c2.ok, '连续确认同页两处修改都应成功');
+        assert.ok(liveMd.includes('事实甲·改') && liveMd.includes('事实乙·改'), '同页多处待确认修改不得互相覆盖');
+
+        const sess = createAgentSession('交替测试');
+        let roundIdx = 0;
+        let seenAltMessages = null;
+        await runAgentTurn({
+            session: sess,
+            userText: '查一下测试角色',
+            tools: agentTools,
+            callModel: async (msgs) => {
+                seenAltMessages = msgs;
+                roundIdx++;
+                if (roundIdx === 1) return '{"tool":"list_pages","args":{}}';
+                if (roundIdx === 2) return '{"tool":"read_page","args":{"page":"测试角色"}}';
+                return '核查完成';
+            }
+        });
+        for (let i = 1; i < seenAltMessages.length; i++) {
+            assert.notEqual(seenAltMessages[i].role, seenAltMessages[i - 1].role, 'buildAgentMessages 必须严格保持 user/assistant 交替');
+        }
+
+        // 6. 队列级 clearAllHistory 不报错 + recompileRange 穿透防覆盖 + 人物画像综合刷新独立 commit
+        const q2 = new CompileJobQueue({
+            storage: await createStorageAdapter({ forceMemory: true }),
+            settingsStore,
+            vcs,
+            vaultManager
+        });
+        await q2.clearAllHistory(); // 修复前这里因 _saveState 不存在直接抛 TypeError
+        const curHead = await vcs.getHeadCommit();
+        const curHeadFiles = await vcs.readTreeFiles(curHead.tree);
+        const wanqingDirty = [
+            '---', 'title: 苏晚晴', 'category: character', 'status: 被扣留于黑市暗牢', 'aliases: [晚晴]', 'updated_through: 640', '---', '',
+            '## 核心设定', '',
+            '## 当前状态', '- 状态：刚离开会所（F189）', '- status：卫冕成功（F347）', '- 身体状况：心肺旧疾稳固（F631）', '',
+            '## 人际关系', '- [[陆沉]]：初识（F99）', '',
+            '## 已知事实', '- [F631] 河堤晨跑确认旧疾稳固', '- [F640] 约下午在道场下长考局', ''
+        ].join('\n');
+        const wanqingArc = '---\ntitle: 苏晚晴·归档\ncategory: archive\n---\n\n## 归档事实\n- [F35] 与陆沉在青云实验小学初识并约定冬季比赛后请喝桂花糖\n- [F189] 被陆沉从会所救出\n';
+        const yangSide = '---\ntitle: 陆沉\ncategory: character\n---\n\n## 人际关系\n- [[苏晚晴]]：非常亲密，每日晨跑并有私下约定（F640）\n';
+        const synthCommitBase = await vcs.createCommit({
+            vaultId: curHead.vaultId,
+            parentId: curHead.commitId,
+            filesMap: {
+                ...curHeadFiles,
+                'wiki/characters/苏晚晴.md': wanqingDirty,
+                'wiki/characters/苏晚晴-archive.md': wanqingArc,
+                'wiki/characters/陆沉.md': yangSide
+            },
+            floorRange: [1, 640],
+            compiledThrough: 640,
+            source: 'manual-edit',
+            summary: '准备画像刷新与归档召回测试',
+            activate: true
+        });
+
+        // 队列级旧区间重编测试：compiledThrough=640，重编 F1-F20 时绝不能用旧 set_state 覆盖苏晚晴最新状态
+        q2.setMessageProvider(() => makeMockMessages(640));
+        await q2.executeSingleBatch({
+            messages: makeMockMessages(640),
+            startFloor: 1,
+            endFloor: 20,
+            source: 'manual',
+            customChangeset: {
+                batch_id: 'F0001-F0020',
+                story_time: {},
+                locations: [],
+                episode_summary: '重编早期测试',
+                active_cast: ['苏晚晴'],
+                events: [{ floor: 10, reality: 'fact', actors: ['苏晚晴'], witnesses: ['苏晚晴'], summary: '早期棋局', importance: 3 }],
+                entity_ops: [{ entity: '苏晚晴', category: 'character', op: 'set_relation', target: '陆沉', value: '陌生人', floor: 10 }],
+                new_entities: [],
+                foreshadowing_ops: [],
+                conflicts: []
+            }
+        });
+        const afterRecompileFiles = await vcs.getActiveFiles();
+        assert.ok(!afterRecompileFiles['wiki/characters/苏晚晴.md'].includes('陌生人'), '队列重编旧区间必须自动传 recompileRange=true 防止覆盖现有关系');
+
+        // 人物画像健康度诊断 + 上下文收集 + 队列级 runProfileSynthesisPass
+        const health = inspectCharacterProfileHealth('wiki/characters/苏晚晴.md', afterRecompileFiles);
+        assert.equal(health.isStale, true, '应检出苏晚晴存在脏 status/空核心设定/过时关系');
+        const synthCtx = collectCharacterSynthesisContext('wiki/characters/苏晚晴.md', afterRecompileFiles);
+        assert.ok(synthCtx.sampledFacts.some((f) => f.text.includes('桂花糖')), '综合上下文必须包含归档页中的古早约定');
+        assert.ok(synthCtx.incomingRelations.some((r) => r.includes('非常亲密')), '综合上下文必须包含其他角色页里的双向关系参考');
+
+        const synthPass = await q2.runProfileSynthesisPass({
+            relPaths: ['wiki/characters/苏晚晴.md'],
+            callModelOverride: async () => JSON.stringify({
+                status: 'alive',
+                summary: '青云剑宗大师姐，沈明远师姐，旧疾已愈并与陆沉关系亲密。',
+                core_profile: ['青云剑宗大师姐职业将棋棋士，清泷钢介门下', '外冷内热，棋风锐利'],
+                current_state: [
+                    { field: '身体状况', value: '心肺旧疾经温养彻底稳固，可正常晨跑', floor: 631 },
+                    { field: '状态', value: '在清泷道场备战并与陆沉每日晨跑复盘', floor: 640 }
+                ],
+                relations: [
+                    { target: '陆沉', stage: '亲密暧昧', value: '每日晨跑、彼此信任并有私下约定', floor: 640 }
+                ],
+                open_promises: [
+                    { text: '冬季比赛后请陆沉喝桂花糖', floor: 35 }
+                ]
+            })
+        });
+        assert.equal(synthPass.report.length, 1);
+        assert.equal(synthPass.commit.source, 'profile-sync');
+        const syncedFiles = await vcs.getActiveFiles();
+        const syncedWanqing = parsePageMarkdown(syncedFiles['wiki/characters/苏晚晴.md']);
+        assert.equal(syncedWanqing.frontmatter.status, 'alive', '脏 status 应修正为 alive');
+        assert.ok(syncedFiles['wiki/characters/苏晚晴.md'].includes('## 核心设定\n- 青云剑宗大师姐'), '核心设定应补全');
+        assert.ok(syncedFiles['wiki/characters/苏晚晴.md'].includes('亲密暧昧'), '人际关系应更新为最新亲密状态');
+        assert.ok(syncedFiles['wiki/characters/苏晚晴.md'].includes('## 未兑现约定') && syncedFiles['wiki/characters/苏晚晴.md'].includes('[F35] 冬季比赛后请陆沉喝桂花糖'), '未兑现古早约定应独立保留');
+        assert.ok(syncedFiles['wiki/characters/苏晚晴.md'].includes('[F631] 河堤晨跑确认旧疾稳固'), '原始已知事实不得丢失');
+
+        // 回归：刚刚综合刷新过的角色，即使保留了一位久未出场的老熟人（如 F171），也不得再被误报为“待整理/过时”
+        const postHealth = inspectCharacterProfileHealth('wiki/characters/苏晚晴.md', syncedFiles);
+        assert.equal(postHealth.isStale, false, '刚综合刷新完毕的角色不应再被误判为过时');
+        assert.equal(postHealth.synthesizedThrough, 640, '刷新后应持久化记录 synthesized_through');
+        // 未刷新过的角色，若老熟人停在 F171 且 F171 之后事实里根本没再出现过此人，也不应误报过时
+        const quietOldFriendPage = [
+            '---', 'title: 陆沉', 'category: character', 'status: alive', 'updated_through: 640', '---', '',
+            '## 核心设定', '- 真祖', '',
+            '## 当前状态', '- 状态：备考奖励会（F640）', '',
+            '## 人际关系', '- [[顾行舟]]：邻家大哥哥（F171）', '',
+            '## 已知事实', '- [F171] 与顾行舟初识', '- [F640] 在道场下棋', ''
+        ].join('\n');
+        const oldFriendHealth = inspectCharacterProfileHealth('wiki/characters/陆沉.md', { 'wiki/characters/陆沉.md': quietOldFriendPage });
+        assert.equal(oldFriendHealth.isStale, false, 'F171 后从未再互动的老熟人不应误报关系过时');
+
+        // 回归：旧版 *-archive.md 无损合回人物主页「已知事实」并清除拆页
+        const { mergeArchivesIntoMainPages } = await import('../src/write-path/compactor.js');
+        const mergedArcRes = mergeArchivesIntoMainPages({
+            'wiki/characters/苏晚晴.md': syncedFiles['wiki/characters/苏晚晴.md'],
+            'wiki/characters/苏晚晴-archive.md': wanqingArc
+        });
+        assert.equal(mergedArcRes.report.length, 1);
+        assert.equal(mergedArcRes.report[0].restored, 2, '应无损恢复 2 条归档事实');
+        assert.equal(mergedArcRes.files['wiki/characters/苏晚晴-archive.md'], undefined, '合并后应清理旧归档拆页');
+        assert.ok(mergedArcRes.files['wiki/characters/苏晚晴.md'].includes('[F35] 与陆沉在青云实验小学初识'), '合回主页后古早事实应完整保留');
+        const mergedBullets = parseSectionBullets(parsePageMarkdown(mergedArcRes.files['wiki/characters/苏晚晴.md']).sections.find((s) => s.heading === '已知事实').content);
+        const mergedFloors = mergedBullets.map((b) => Number((b.match(/\[F(\d+)/) || [])[1] || 0));
+        for (let i = 1; i < mergedFloors.length; i++) {
+            assert.ok(mergedFloors[i] >= mergedFloors[i - 1], `合回后事实应按楼层升序排列：${mergedFloors.join(',')}`);
+        }
+        assert.ok(mergedFloors.includes(35) && mergedFloors.includes(640), '合回后应同时包含古早 F35 与最新 F640');
+
+        // 7. 读路径：归档池古早事实精准捞取 + 未兑现约定常驻带出 + 自身别名不误拿同框加分
+        const dedupePicked = selectFactsForInjection([
+            '[F10] 苏晚晴独自在棋士室复盘（晚晴记谱）',
+            '[F20] 苏晚晴独自去买咖啡（晚晴散步）',
+            '[F30] 苏晚晴与陆沉一起在河堤晨跑'
+        ], {
+            maxFacts: 1,
+            factQuery: '聊聊今天的事',
+            selfNames: ['苏晚晴', '晚晴'],
+            focusNames: ['苏晚晴', '陆沉']
+        });
+        assert.ok(dedupePicked[0].includes('与陆沉一起'), '自身别名重复不得压过真正的双人同框事实');
+
+        const renderedWithArc = renderPageForInjection(syncedFiles['wiki/characters/苏晚晴.md'], {
+            maxFactsPerCharacter: 3,
+            factQuery: '还记得以前说好的桂花糖吗',
+            focusNames: ['陆沉'],
+            archiveMarkdown: wanqingArc
+        });
+        assert.ok(renderedWithArc.includes('未兑现约定'), '人物注入视图必须常驻带出未兑现约定');
+        assert.ok(renderedWithArc.includes('桂花糖'), '聊到古早关键词时必须从 archiveMarkdown 精准捞出 F35 古早事实');
+        assert.ok(renderedWithArc.includes('F640'), '同时保底保留最新事实');
+
+        // 真实 WASM ReadPipeline 反向归档命中：即使只提古早关键词未直接点名，也能从归档命中反向召回主角色页并抽古早事实
+        const readTest = await readPipeline.retrieveAndAssemble({
+            queryText: '那瓶冬季比赛后的桂花糖约定',
+            recentMessages: [{ is_user: true, mes: '那瓶冬季比赛后的桂花糖约定' }],
+            allMessages: [{ is_user: true, mes: '那瓶冬季比赛后的桂花糖约定' }]
+        });
+        assert.ok(readTest.recallText.includes('苏晚晴') && readTest.recallText.includes('桂花糖'), '归档页命中应反向召回主角色页并精准注入古早事实');
+        assert.ok(!readTest.inspection.hits.some((h) => h.category === 'archive'), '归档页本体不应占用 topK 页数名额');
+
+        // 8. 跨页事实去重注入 + 写路径无关旁观者过滤
+        const sharedKeySet = new Set();
+        const sharedCharA = '---\ntitle: 甲角色\ncategory: character\n---\n\n## 已知事实\n- [F51] 共同战斗事件一\n- [F53] 共同战斗事件二\n- [F60] 甲角色独有互动\n';
+        const sharedCharB = '---\ntitle: 乙角色\ncategory: character\n---\n\n## 已知事实\n- [F51] 共同战斗事件一\n- [F53] 共同战斗事件二\n- [F61] 乙角色独有互动\n';
+        const outA = renderPageForInjection(sharedCharA, { maxFactsPerCharacter: 2, factQuery: '共同战斗', excludeFactKeys: sharedKeySet });
+        const outB = renderPageForInjection(sharedCharB, { maxFactsPerCharacter: 2, factQuery: '共同战斗', excludeFactKeys: sharedKeySet });
+        assert.ok(outA.includes('共同战斗事件一') || outA.includes('共同战斗事件二'), '首位角色应正常注入共同事件');
+        assert.ok(outB.includes('乙角色独有互动'), '后续角色跳过重复事实后应优先注入独有事件');
+        if (outA.includes('[F51] 共同战斗事件一')) {
+            assert.ok(!outB.includes('[F51] 共同战斗事件一'), '同一事实不得在同时召回的两个角色卡片中重复发送');
+        }
+
+        const bystanderMerge = await mergeChangeset({
+            currentFiles: {},
+            changeset: {
+                batch_id: 'F0050-F0060',
+                story_time: {},
+                locations: [],
+                episode_summary: '测试旁观者归属',
+                active_cast: ['主角', '甲角色', '乙角色'],
+                events: [
+                    { floor: 57, reality: 'fact', actors: ['甲角色'], witnesses: ['主角', '甲角色', '乙角色'], summary: '甲角色独自完成法阵布置', importance: 4 }
+                ],
+                entity_ops: [],
+                new_entities: [],
+                foreshadowing_ops: [],
+                conflicts: []
+            },
+            rawRelPath: 'raw/chats/f0050-0060.md',
+            rawMarkdown: '原文',
+            floorRange: [50, 60],
+            settings: {}
+        });
+        assert.ok(bystanderMerge.nextFiles['wiki/characters/甲角色.md']?.includes('独自完成法阵布置'), '核心当事人应记录该事实');
+        assert.ok(!bystanderMerge.nextFiles['wiki/characters/乙角色.md']?.includes('独自完成法阵布置'), '未在摘要中被提及且非当事人的旁观者不应被塞入他人事件');
+
+        // 清理测试 commit 状态（回滚回 synthCommitBase 之前不影响后续）
+        await vcs.checkoutCommit(curHead.commitId);
+        console.log('[v1.1] 12 bugfixes + guards + profile-sync + archive recall tests passed');
+    }
+
+    vaultManager.dispose();
+    console.log('[M2] ALL PIPELINE & ANTI-HALLUCINATION TESTS PASSED ✓');
+}
+
+run().catch((err) => {
+    console.error('[M2] TEST FAILED:', err);
+    process.exit(1);
+});

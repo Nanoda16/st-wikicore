@@ -17,7 +17,7 @@ import { mountSendStatusBar } from './src/ui/send-status-bar.js';
 import { mountTopPill, registerNativeQuickReply } from './src/ui/top-pill.js';
 import { WorkspaceDialog, showToast } from './src/ui/workspace-dialog.js';
 import { CompileJobQueue } from './src/write-path/job-queue.js';
-import { totalFloors } from './src/engine/floors.js';
+import { totalFloors, detectFloorShift } from './src/engine/floors.js';
 
 function getSillyTavernContext() {
     if (typeof window !== 'undefined' && typeof window.SillyTavern?.getContext === 'function') {
@@ -346,14 +346,14 @@ export async function bootstrapWikiCoreApp({
             onMsgMutate();
         };
 
-        const onMsgDeleted = async (deletedArg) => {
+        const onMsgDeleted = async () => {
             try {
                 const head = await vcs.getHeadCommit();
                 const compiledThrough = Number(head?.compiledThrough ?? 0);
-                const nowTotal = totalFloors(getMessages());
-                const deletedIdx = typeof deletedArg === 'number' ? deletedArg : -1;
-                if (compiledThrough > 0 && (nowTotal < compiledThrough || (deletedIdx >= 0 && deletedIdx < compiledThrough))) {
-                    const hint = `检测到已编译旧楼被删除（当前 ${nowTotal} 楼，原已编至 F${compiledThrough}），楼层编号可能已偏移，建议重编受影响区间或去时光机回滚。`;
+                const msgs = getMessages();
+                const shift = detectFloorShift(msgs, head?.boundaryAnchor, compiledThrough);
+                if (shift.shifted) {
+                    const hint = `检测到已编译旧楼可能被删除（${shift.reason}），建议在「概览与调度」重编受影响区间或去时光机回滚。`;
                     jobQueue._pushLog(`⚠ ${hint}`);
                     showToast(hint, 'warn');
                 }

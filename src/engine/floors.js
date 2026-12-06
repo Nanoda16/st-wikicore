@@ -115,6 +115,86 @@ export function extractRangesFrom(ranges = [], keepHiddenBeforeIdx = 0) {
     return out;
 }
 
+// 精确区间减法：从 sourceRanges 中扣掉 removeRanges（用于回滚恢复部分楼层后扣减隐藏账本，避免日后误恢复用户手动 /hide 的同段楼层）
+export function subtractIndexRanges(sourceRanges = [], removeRanges = []) {
+    const src = mergeIndexRanges(sourceRanges);
+    const rem = mergeIndexRanges(removeRanges);
+    if (!src.length || !rem.length) return src;
+    const out = [];
+    for (const s of src) {
+        let curStart = s.startIdx;
+        const curEnd = s.endIdx;
+        for (const r of rem) {
+            if (r.endIdx < curStart) continue;
+            if (r.startIdx > curEnd) break;
+            if (r.startIdx > curStart) {
+                const leftEnd = r.startIdx - 1;
+                out.push({ startIdx: curStart, endIdx: leftEnd, startFloor: curStart + 1, endFloor: leftEnd + 1 });
+            }
+            curStart = Math.max(curStart, r.endIdx + 1);
+            if (curStart > curEnd) break;
+        }
+        if (curStart <= curEnd) {
+            out.push({ startIdx: curStart, endIdx: curEnd, startFloor: curStart + 1, endFloor: curEnd + 1 });
+        }
+    }
+    return mergeIndexRanges(out);
+}
+
+// 边界楼层锚点指纹：对 messages[compiledThrough - 1] 生成稳定轻量签名（不依赖宿主事件参数，可精准检出删除中间旧楼造成的下标整体偏移）
+function fnv1aHex(str) {
+    let h = 0x811c9dc5;
+    const s = String(str || '');
+    for (let i = 0; i < s.length; i++) {
+        h ^= s.charCodeAt(i);
+        h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    return h.toString(16).padStart(8, '0');
+}
+
+export function computeFloorBoundaryAnchor(messages, compiledThrough = 0) {
+    const floor = Math.floor(Number(compiledThrough) || 0);
+    if (!Array.isArray(messages) || floor <= 0 || floor > messages.length) return null;
+    const msg = messages[floor - 1];
+    if (!msg || typeof msg !== 'object') return null;
+    const name = String(msg.name || '').trim();
+    const sendDate = String(msg.send_date ?? '').trim();
+    const headText = String(msg.mes ?? msg.content ?? '').replace(/\s+/g, ' ').trim().slice(0, 80);
+    const sig = fnv1aHex(`${name}|${sendDate}|${headText}`);
+    return { floor, sig };
+}
+
+export function detectFloorShift(messages, boundaryAnchor, compiledThrough = 0) {
+    const msgs = Array.isArray(messages) ? messages : [];
+    const expectedFloor = Math.max(
+        Math.floor(Number(boundaryAnchor?.floor) || 0),
+        Math.floor(Number(compiledThrough) || 0)
+    );
+    if (expectedFloor <= 0) {
+        return { shifted: false, expectedFloor: 0, currentTotal: msgs.length, reason: '' };
+    }
+    if (msgs.length < expectedFloor) {
+        return {
+            shifted: true,
+            expectedFloor,
+            currentTotal: msgs.length,
+            reason: `当前仅剩 ${msgs.length} 楼，小于已编译进度 F${expectedFloor}`
+        };
+    }
+    if (boundaryAnchor?.floor > 0 && boundaryAnchor?.sig) {
+        const currentAnchor = computeFloorBoundaryAnchor(msgs, boundaryAnchor.floor);
+        if (!currentAnchor || currentAnchor.sig !== boundaryAnchor.sig) {
+            return {
+                shifted: true,
+                expectedFloor: boundaryAnchor.floor,
+                currentTotal: msgs.length,
+                reason: `第 F${boundaryAnchor.floor} 楼内容指纹已变化（可能删除了中间旧楼导致楼层编号整体偏移）`
+            };
+        }
+    }
+    return { shifted: false, expectedFloor, currentTotal: msgs.length, reason: '' };
+}
+
 // 在酒馆宿主中取消隐藏指定区间（只针对当前仍处于 is_system === true 的楼层，绝不误伤未隐藏楼）
 export async function applyUnhideRangesInHost(stContext, rawRanges = []) {
     if (!stContext || !Array.isArray(stContext.chat) || stContext.chat.length === 0) {

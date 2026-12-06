@@ -1,7 +1,7 @@
 // 内容寻址版本库 Mini-VCS：SHA-256 Blob 去重、Commit 树、50ms 回滚、分支自动隔离与 0 楼自动建库
 
 import { createCharacterTemplate, serializePageMarkdown } from '../engine/markdown-ast.js';
-import { mergeIndexRanges } from '../engine/floors.js';
+import { mergeIndexRanges, subtractIndexRanges } from '../engine/floors.js';
 
 const MAX_RETAINED_SNAPSHOTS = 12;
 
@@ -83,6 +83,16 @@ export class MiniVCS {
         this.activeVaultId = null;
         this.activeHeadCommitId = null;
         this._listeners = new Set();
+        this._writeDepth = 0;   // 写入互斥深度：createCommit 进行中禁止并发执行孤立 Blob GC
+        this._bindingDepth = 0; // 切聊绑定深度：bindChatContext 进行中拦截器直接跳过注入防竞态
+    }
+
+    isWriting() {
+        return this._writeDepth > 0;
+    }
+
+    isBinding() {
+        return this._bindingDepth > 0;
     }
 
     subscribe(fn) {
@@ -182,59 +192,66 @@ export class MiniVCS {
         lockedMap = {},
         changeset = null,
         hiddenByWikicore = [],
+        boundaryAnchor = null,
         stagingVault = null,
         activate = true
     }) {
-        const tree = {};
-        const rawHashes = {};
-        for (const [relPath, content] of Object.entries(filesMap || {})) {
-            if (content === null || content === undefined) continue;
-            const normPath = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
-            const sha = await this.putBlob(content);
-            tree[normPath] = sha;
-            if (normPath.startsWith('raw/')) {
-                rawHashes[normPath] = sha;
+        this._writeDepth += 1;
+        try {
+            const tree = {};
+            const rawHashes = {};
+            for (const [relPath, content] of Object.entries(filesMap || {})) {
+                if (content === null || content === undefined) continue;
+                const normPath = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+                const sha = await this.putBlob(content);
+                tree[normPath] = sha;
+                if (normPath.startsWith('raw/')) {
+                    rawHashes[normPath] = sha;
+                }
             }
-        }
 
-        const commitId = generateId('cm');
-        const commit = {
-            commitId,
-            vaultId,
-            parentId: parentId || null,
-            chatId: String(chatId || ''),
-            timestamp: Date.now(),
-            floorRange,
-            compiledThrough,
-            source,
-            starTag,
-            summary,
-            tree,
-            treeHash: computeTreeHash(tree),
-            lockedMap,
-            changeset,
-            hiddenByWikicore: mergeIndexRanges(hiddenByWikicore)
-        };
+            const commitId = generateId('cm');
+            const commit = {
+                commitId,
+                vaultId,
+                parentId: parentId || null,
+                chatId: String(chatId || ''),
+                timestamp: Date.now(),
+                floorRange,
+                compiledThrough,
+                source,
+                starTag,
+                summary,
+                tree,
+                treeHash: computeTreeHash(tree),
+                lockedMap,
+                changeset,
+                hiddenByWikicore: mergeIndexRanges(hiddenByWikicore),
+                boundaryAnchor: boundaryAnchor || null
+            };
 
-        await this.storage.set('commits', commitId, commit);
+            await this.storage.set('commits', commitId, commit);
 
-        // 将已验证的 StagingVault 晋升为 MainVault，或直接用 filesMap 重建 MainVault 并落盘二进制快照
-        if (activate) {
-            this.activeVaultId = vaultId;
-            this.activeHeadCommitId = commitId;
-            await this.vaultManager.init();
-            if (stagingVault) {
-                this.vaultManager.promoteStagingToMain(stagingVault);
-            } else {
-                this.vaultManager.loadFilesIntoVault(this.vaultManager.mainVault, filesMap, rawHashes);
+            // 将已验证的 StagingVault 晋升为 MainVault，或直接用 filesMap 重建 MainVault 并落盘二进制快照
+            if (activate) {
+                this.activeVaultId = vaultId;
+                this.activeHeadCommitId = commitId;
+                await this.vaultManager.init();
+                if (stagingVault) {
+                    this.vaultManager.promoteStagingToMain(stagingVault);
+                } else {
+                    this.vaultManager.loadFilesIntoVault(this.vaultManager.mainVault, filesMap, rawHashes);
+                }
+                const snapBytes = this.vaultManager.mainVault.exportSnapshot();
+                await this.storage.set('snapshots', commitId, snapBytes);
+                await this._pruneOldSnapshots(vaultId);
+                this._emit({ type: 'commit', commit });
             }
-            const snapBytes = this.vaultManager.mainVault.exportSnapshot();
-            await this.storage.set('snapshots', commitId, snapBytes);
-            await this._pruneOldSnapshots(vaultId);
-            this._emit({ type: 'commit', commit });
-        }
 
-        return commit;
+            return commit;
+        } finally {
+            this._writeDepth = Math.max(0, this._writeDepth - 1);
+        }
     }
 
     // 毫秒级切换或回滚到任意历史 Commit（优先二进制快照 <5ms，否则从 Blob 树即时重建）
@@ -277,19 +294,35 @@ export class MiniVCS {
         return commit;
     }
 
-    // 记录本插件在某笔提交后自动隐藏过的楼层区间（供回滚取消隐藏与一键恢复使用，绝不碰用户手动 /hide 的楼层）
-    async recordHiddenRanges(commitId, ranges = []) {
-        if (!commitId || !Array.isArray(ranges) || ranges.length === 0) return null;
-        const commit = await this.getCommit(commitId);
-        if (!commit) return null;
-        commit.hiddenByWikicore = mergeIndexRanges([...(commit.hiddenByWikicore || []), ...ranges]);
-        await this.storage.set('commits', commitId, commit);
-        return commit.hiddenByWikicore;
+    _hiddenLedgerKey(vaultId) {
+        return `hidden_ledger::${String(vaultId || '')}`;
     }
 
-    // 汇总指定记忆库中本插件所有提交记录过的已隐藏区间
+    // 记录本插件隐藏过的楼层区间：独立持久化到 settings 表（按 vaultId），清理旧备份绝不丢失隐藏账本
+    async recordHiddenRanges(commitId, ranges = [], vaultIdOverride = null) {
+        if (!Array.isArray(ranges) || ranges.length === 0) return null;
+        const commit = commitId ? await this.getCommit(commitId) : null;
+        const vaultId = vaultIdOverride || commit?.vaultId || this.activeVaultId;
+        if (!vaultId) return null;
+
+        const existing = await this.getVaultHiddenRanges(vaultId);
+        const merged = mergeIndexRanges([...existing, ...ranges]);
+        await this.storage.set('settings', this._hiddenLedgerKey(vaultId), merged);
+
+        if (commit) {
+            commit.hiddenByWikicore = mergeIndexRanges([...(commit.hiddenByWikicore || []), ...ranges]);
+            await this.storage.set('commits', commitId, commit);
+        }
+        return merged;
+    }
+
+    // 读取指定记忆库中本插件记录过的已隐藏区间（优先读独立账本，兼容旧版本 commit 字段自动迁入）
     async getVaultHiddenRanges(vaultId = this.activeVaultId) {
         if (!vaultId) return [];
+        const saved = await this.storage.get('settings', this._hiddenLedgerKey(vaultId));
+        if (Array.isArray(saved)) {
+            return mergeIndexRanges(saved);
+        }
         const commits = await this.listVaultCommits(vaultId);
         const all = [];
         for (const c of commits) {
@@ -297,12 +330,26 @@ export class MiniVCS {
                 all.push(...c.hiddenByWikicore);
             }
         }
-        return mergeIndexRanges(all);
+        const merged = mergeIndexRanges(all);
+        if (merged.length > 0) {
+            await this.storage.set('settings', this._hiddenLedgerKey(vaultId), merged);
+        }
+        return merged;
+    }
+
+    // 从独立隐藏账本中扣减已恢复显示的区间（回滚取消差额隐藏后调用，防止日后误恢复用户手动 /hide 的同段楼层）
+    async removeVaultHiddenRanges(vaultId = this.activeVaultId, removedRanges = []) {
+        if (!vaultId || !Array.isArray(removedRanges) || removedRanges.length === 0) return [];
+        const existing = await this.getVaultHiddenRanges(vaultId);
+        const remaining = subtractIndexRanges(existing, removedRanges);
+        await this.storage.set('settings', this._hiddenLedgerKey(vaultId), remaining);
+        return remaining;
     }
 
     // 清空本插件在该记忆库上记录的已隐藏区间（一键恢复全部插件隐藏后调用）
     async clearVaultHiddenRanges(vaultId = this.activeVaultId) {
         if (!vaultId) return;
+        await this.storage.set('settings', this._hiddenLedgerKey(vaultId), []);
         const commits = await this.listVaultCommits(vaultId);
         for (const c of commits) {
             if (Array.isArray(c.hiddenByWikicore) && c.hiddenByWikicore.length) {
@@ -458,51 +505,56 @@ export class MiniVCS {
         userName = '主角',
         persistMetadata = null
     }) {
-        const ptr = chatMetadata?.wikicore;
-        if (ptr && ptr.head_commit) {
-            const existing = await this.getCommit(ptr.head_commit);
-            if (existing) {
-                const res = await this.checkoutCommit(existing.commitId);
+        this._bindingDepth += 1;
+        try {
+            const ptr = chatMetadata?.wikicore;
+            if (ptr && ptr.head_commit) {
+                const existing = await this.getCommit(ptr.head_commit);
+                if (existing) {
+                    const res = await this.checkoutCommit(existing.commitId);
+                    return {
+                        status: 'bound',
+                        commit: res.commit,
+                        loadedFromSnapshot: res.loadedFromSnapshot,
+                        elapsedMs: res.elapsedMs
+                    };
+                }
+            }
+
+            // 未绑定记忆库：区分新开局与存量老档
+            if (validFloorCount <= autoInitThreshold) {
+                const commit = await this.initializeNewVault({
+                    characterName,
+                    characterDescription,
+                    userName
+                });
+                const nextPtr = this.buildMetadataPointer(commit);
+                if (chatMetadata && typeof chatMetadata === 'object') {
+                    chatMetadata.wikicore = nextPtr;
+                }
+                if (typeof persistMetadata === 'function') {
+                    await persistMetadata(nextPtr);
+                }
                 return {
-                    status: 'bound',
-                    commit: res.commit,
-                    loadedFromSnapshot: res.loadedFromSnapshot,
-                    elapsedMs: res.elapsedMs
+                    status: 'auto-initialized',
+                    commit,
+                    pointer: nextPtr
                 };
             }
-        }
 
-        // 未绑定记忆库：区分新开局与存量老档
-        if (validFloorCount <= autoInitThreshold) {
-            const commit = await this.initializeNewVault({
-                characterName,
-                characterDescription,
-                userName
-            });
-            const nextPtr = this.buildMetadataPointer(commit);
-            if (chatMetadata && typeof chatMetadata === 'object') {
-                chatMetadata.wikicore = nextPtr;
-            }
-            if (typeof persistMetadata === 'function') {
-                await persistMetadata(nextPtr);
-            }
+            // 存量老档（如 564 楼）：不盲目扣费跑批，切为空待建库状态提示冷启动向导
+            this.activeVaultId = null;
+            this.activeHeadCommitId = null;
+            await this.vaultManager.init();
+            this.vaultManager.mainVault.clear();
+            this._emit({ type: 'needs-cold-start', validFloorCount });
             return {
-                status: 'auto-initialized',
-                commit,
-                pointer: nextPtr
+                status: 'needs-cold-start',
+                validFloorCount
             };
+        } finally {
+            this._bindingDepth = Math.max(0, this._bindingDepth - 1);
         }
-
-        // 存量老档（如 564 楼）：不盲目扣费跑批，切为空待建库状态提示冷启动向导
-        this.activeVaultId = null;
-        this.activeHeadCommitId = null;
-        await this.vaultManager.init();
-        this.vaultManager.mainVault.clear();
-        this._emit({ type: 'needs-cold-start', validFloorCount });
-        return {
-            status: 'needs-cold-start',
-            validFloorCount
-        };
     }
 
     // 删除指定备份（commit 记录 + 其二进制快照）。当前 HEAD 永不删；
@@ -522,8 +574,11 @@ export class MiniVCS {
     }
 
     // 标记-清除式孤立 Blob 垃圾回收：
-    // 收集全部剩余 commit 的 tree 引用的 blob hash（以及显式保护的额外 hash），清除所有不可达孤立 blob。
+    // 若当前存在进行中的 createCommit 写入或切聊绑定，直接拒绝执行，防止误删尚未写入 commit tree 的新 blob。
     async gcOrphanBlobs({ extraProtectedHashes = [] } = {}) {
+        if (this._writeDepth > 0 || this._bindingDepth > 0) {
+            throw new Error('记忆库正在写入或切换中，请稍后再执行孤立存储块清理');
+        }
         const reachable = new Set(extraProtectedHashes || []);
         const commitKeys = await this.storage.keys('commits');
         for (const cid of commitKeys) {

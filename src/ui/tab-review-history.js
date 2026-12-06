@@ -482,6 +482,10 @@ export function createReviewHistoryTab(app) {
         `;
         histSec.appendChild(cleanBtn);
         cleanBtn.querySelector('#wc-clean-backups').addEventListener('click', async () => {
+            if (app.jobQueue.getState().isRunning || app.vcs.isWriting()) {
+                showToast('编译或写入任务进行中，请暂停或完成后再清理备份与存储块', 'warn');
+                return;
+            }
             const headNow = await app.vcs.getHeadCommit();
             if (!headNow) return;
             const all = await app.vcs.listVaultCommits(headNow.vaultId);
@@ -491,17 +495,29 @@ export function createReviewHistoryTab(app) {
                 .map((c) => c.commitId);
             if (!targets.length) { showToast('没有可清理的旧备份'); return; }
             if (!window.confirm(`将删除 ${targets.length} 笔未星标的旧备份，只保留当前版本、星标备份与待审依赖，并自动回收孤立存储块。确定吗？`)) return;
-            const n = await app.vcs.deleteCommits(targets);
-            const gc = await app.vcs.gcOrphanBlobs();
-            showToast(`已清理 ${n} 笔旧备份，回收 ${gc.removedCount} 个孤立块（${formatBytes(gc.removedBytes)}）`);
-            renderReviewHistory(container);
+            try {
+                const n = await app.vcs.deleteCommits(targets);
+                const gc = await app.vcs.gcOrphanBlobs();
+                showToast(`已清理 ${n} 笔旧备份，回收 ${gc.removedCount} 个孤立块（${formatBytes(gc.removedBytes)}）`);
+                renderReviewHistory(container);
+            } catch (err) {
+                showToast(`清理失败：${err?.message || err}`, 'danger');
+            }
         });
         cleanBtn.querySelector('#wc-gc-blobs').addEventListener('click', async () => {
-            const gc = await app.vcs.gcOrphanBlobs();
-            if (gc.removedCount === 0) {
-                showToast(`当前无孤立存储块（共 ${gc.remainingCount} 块有效）`);
-            } else {
-                showToast(`GC 完成：已回收 ${gc.removedCount} 个孤立块（约释放 ${formatBytes(gc.removedBytes)}）`);
+            if (app.jobQueue.getState().isRunning || app.vcs.isWriting()) {
+                showToast('编译或写入任务进行中，请暂停或完成后再执行 GC', 'warn');
+                return;
+            }
+            try {
+                const gc = await app.vcs.gcOrphanBlobs();
+                if (gc.removedCount === 0) {
+                    showToast(`当前无孤立存储块（共 ${gc.remainingCount} 块有效）`);
+                } else {
+                    showToast(`GC 完成：已回收 ${gc.removedCount} 个孤立块（约释放 ${formatBytes(gc.removedBytes)}）`);
+                }
+            } catch (err) {
+                showToast(`GC 跳过：${err?.message || err}`, 'warn');
             }
         });
         histSec.querySelectorAll('[data-star]').forEach((b) => {

@@ -1644,6 +1644,137 @@ async function run() {
         console.log('[v1.2.0] cross-chat guard + wiki-only raw preserve + rollback unhide + blob GC + agent pagination + 429 backoff tests passed');
     }
 
+    // 13. v1.2.1 边界加固回归测试：GC 写锁拒绝并发、删旧备份保留隐藏账本与回滚扣减、删中间旧楼指纹检出、切聊绑定中跳过注入
+    {
+        const {
+            subtractIndexRanges,
+            computeFloorBoundaryAnchor,
+            detectFloorShift
+        } = await import('../src/engine/floors.js');
+
+        // 13.1 区间减法验证
+        const sub = subtractIndexRanges([{ startIdx: 0, endIdx: 19 }], [{ startIdx: 6, endIdx: 19 }]);
+        assert.deepEqual(sub.map((r) => [r.startIdx, r.endIdx]), [[0, 5]]);
+        const subMid = subtractIndexRanges([{ startIdx: 0, endIdx: 20 }], [{ startIdx: 5, endIdx: 10 }]);
+        assert.deepEqual(subMid.map((r) => [r.startIdx, r.endIdx]), [[0, 4], [11, 20]]);
+
+        // 13.2 GC 写锁互斥：createCommit 写入进行中调用 gcOrphanBlobs 必须拒绝
+        vcs._writeDepth = 1;
+        let gcRejected = false;
+        try {
+            await vcs.gcOrphanBlobs();
+        } catch {
+            gcRejected = true;
+        } finally {
+            vcs._writeDepth = 0;
+        }
+        assert.equal(gcRejected, true, 'createCommit 写锁活跃时必须拒绝并发 GC 防止误删新 blob');
+
+        // 13.3 独立隐藏账本：删除全部历史旧备份后隐藏账本仍完整保留；回滚恢复差额后账本同步扣减，绝不误恢复用户后续手动 /hide
+        const curHead121 = await vcs.getHeadCommit();
+        const curFiles121 = await vcs.readTreeFiles(curHead121.tree);
+        const cmOld = await vcs.createCommit({
+            vaultId: curHead121.vaultId,
+            parentId: curHead121.commitId,
+            filesMap: curFiles121,
+            floorRange: [1, 10],
+            compiledThrough: 10,
+            source: 'manual',
+            summary: '旧节点 F10',
+            activate: true
+        });
+        const cmMid = await vcs.createCommit({
+            vaultId: curHead121.vaultId,
+            parentId: cmOld.commitId,
+            filesMap: curFiles121,
+            floorRange: [11, 24],
+            compiledThrough: 24,
+            source: 'manual',
+            summary: '中间节点 F24',
+            activate: true
+        });
+        await vcs.recordHiddenRanges(cmMid.commitId, [{ startIdx: 0, endIdx: 19 }]);
+        const cmTop = await vcs.createCommit({
+            vaultId: curHead121.vaultId,
+            parentId: cmMid.commitId,
+            filesMap: curFiles121,
+            floorRange: [25, 30],
+            compiledThrough: 30,
+            source: 'manual',
+            summary: '顶部节点 F30',
+            activate: true
+        });
+        // 删除记录了隐藏区间的中间旧备份 cmMid
+        await vcs.deleteCommits([cmMid.commitId]);
+        const ledgerAfterDel = await vcs.getVaultHiddenRanges(curHead121.vaultId);
+        assert.deepEqual(ledgerAfterDel.map((r) => [r.startIdx, r.endIdx]), [[0, 19]], '删除旧备份后独立隐藏账本不得丢失');
+
+        // 回滚至 cmOld(F10) 自动恢复 #6~#19 后，账本应扣减为仅剩 #0~#5；随后若用户手动 /hide #10，一键恢复插件隐藏不得误恢复 #10
+        const chat30 = Array.from({ length: 30 }, (_, i) => ({ name: '主角', is_user: true, is_system: i <= 19, mes: `F${i + 1}` }));
+        const rbQ121 = new CompileJobQueue({
+            storage,
+            settingsStore,
+            vcs,
+            vaultManager,
+            stContextProvider: () => ({ getCurrentChatId: () => 'c121', chat: chat30, async saveChat() {} })
+        });
+        await vcs.checkoutCommit(cmOld.commitId);
+        const delta121 = await rbQ121.unhideAfterRollback(cmOld);
+        assert.equal(delta121.unhiddenCount, 14);
+        const ledgerAfterRb = await vcs.getVaultHiddenRanges(curHead121.vaultId);
+        assert.deepEqual(ledgerAfterRb.map((r) => [r.startIdx, r.endIdx]), [[0, 5]], '回滚恢复后账本应精准扣减已恢复区间');
+        chat30[10].is_system = true; // 用户自己手动 /hide 了 #10
+        await rbQ121.unhideAllByWikicore();
+        assert.equal(chat30[10].is_system, true, '账本扣减后，一键恢复绝不误恢复用户后来手动 /hide 的 #10');
+        // 复原提交状态
+        await vcs.checkoutCommit(curHead121.commitId);
+        await vcs.deleteCommits([cmOld.commitId, cmTop.commitId]);
+        await vcs.clearVaultHiddenRanges(curHead121.vaultId);
+
+        // 13.4 边界楼层指纹：共 30 楼、已编至 F20，删掉中间 F5（剩余 29 楼仍 > 20）也能精准检出编号偏移！
+        const chat30Clean = Array.from({ length: 30 }, (_, i) => ({
+            name: i % 2 === 0 ? '主角' : '苏晚晴',
+            send_date: `2026-12-06T20:${String(i).padStart(2, '0')}:00`,
+            mes: `第 ${i + 1} 楼唯一剧情内容_${i + 1}`
+        }));
+        const anchor20 = computeFloorBoundaryAnchor(chat30Clean, 20);
+        assert.equal(detectFloorShift(chat30Clean, anchor20, 20).shifted, false);
+        const afterDelMid = chat30Clean.slice();
+        afterDelMid.splice(4, 1); // 删掉中间第 5 楼，总楼数 29 仍 > 20
+        const shiftMid = detectFloorShift(afterDelMid, anchor20, 20);
+        assert.equal(shiftMid.shifted, true, '删掉中间旧楼即使总楼数仍大于 compiledThrough 也必须检出偏移');
+
+        // 13.5 切聊绑定进行中（isBinding=true），即使新聊天无 chatMetadata.wikicore 拦截器也应直接跳过注入
+        vcs._bindingDepth = 1;
+        let bindBypassRes;
+        try {
+            bindBypassRes = await readPipeline.interceptGeneration(
+                [{ is_user: true, mes: '新聊天首条消息' }],
+                32000,
+                () => {},
+                'normal',
+                { chatMetadata: {}, chat: [{ is_user: true, mes: '新聊天首条消息' }] }
+            );
+        } finally {
+            vcs._bindingDepth = 0;
+        }
+        assert.equal(bindBypassRes.bypassed, true);
+        assert.equal(bindBypassRes.reason, 'chat-binding', '绑定进行中应安全跳过注入防新旧聊天竞态');
+
+        // 同时验证兼容下划线 vault_id 跨库校验
+        const snakeMismatch = await readPipeline.interceptGeneration(
+            [{ is_user: true, mes: '你好' }],
+            32000,
+            () => {},
+            'normal',
+            { chatMetadata: { wikicore: { vault_id: 'other-vault-snake' } }, chat: [{ is_user: true, mes: '你好' }] }
+        );
+        assert.equal(snakeMismatch.bypassed, true);
+        assert.equal(snakeMismatch.reason, 'vault-mismatch');
+
+        console.log('[v1.2.1] GC write-lock + independent hidden ledger + mid-floor delete anchor + binding bypass tests passed');
+    }
+
     vaultManager.dispose();
     console.log('[M2] ALL PIPELINE & ANTI-HALLUCINATION TESTS PASSED ✓');
 }

@@ -5,6 +5,7 @@ import {
     totalFloors,
     applyAutoHideInHost,
     applyUnhideRangesInHost,
+    computeFloorBoundaryAnchor,
     extractRangesFrom,
     formatAutoHideRanges
 } from '../engine/floors.js';
@@ -566,6 +567,7 @@ export class CompileJobQueue {
         }
 
         // 无高风险 & 0 ERROR & 仍在同一聊天：自动晋升 StagingVault -> MainVault，生成新 Commit 与二进制快照
+        const boundaryAnchor = computeFloorBoundaryAnchor(messages, compiledThrough);
         const commit = await this.vcs.createCommit({
             vaultId: head.vaultId,
             parentId: head.commitId,
@@ -576,6 +578,7 @@ export class CompileJobQueue {
             source,
             summary: `${batchId}：${(changeset.episode_summary || '增量编译入库').slice(0, 70)}`,
             changeset,
+            boundaryAnchor,
             stagingVault: staging,
             activate: true
         });
@@ -654,16 +657,20 @@ export class CompileJobQueue {
             this._pushLog(`[${rev.batchId}] 有 ${conflictPaths.length} 个文件与当前主库有分叉，已按小节并集合入：${conflictPaths.join('、')}`);
         }
 
+        const nextCompiled = Math.max(Number(head?.compiledThrough || 0), Number(rev.compiledThrough || 0));
+        const curMsgs = typeof this._messageProvider === 'function' ? this._messageProvider() : [];
+        const boundaryAnchor = computeFloorBoundaryAnchor(curMsgs, nextCompiled) || head?.boundaryAnchor || null;
         const commit = await this.vcs.createCommit({
             vaultId: rev.vaultId || head?.vaultId,
             parentId: head?.commitId || rev.parentCommitId,
             chatId: rev.chatId || this._getCurrentChatId(),
             filesMap: finalFiles,
             floorRange: rev.floorRange,
-            compiledThrough: Math.max(Number(head?.compiledThrough || 0), Number(rev.compiledThrough || 0)),
+            compiledThrough: nextCompiled,
             source: rev.source || 'auto',
             summary: `[已审] ${rev.batchId}：${(rev.changeset?.episode_summary || '人工审核入库').slice(0, 64)}`,
             changeset: rev.changeset,
+            boundaryAnchor,
             activate: true
         });
 
@@ -745,6 +752,8 @@ export class CompileJobQueue {
         if (!deltaRanges.length) return { ok: true, unhiddenCount: 0, ranges: [] };
         const res = await applyUnhideRangesInHost(stContext, deltaRanges);
         if (res.ok && res.unhiddenCount > 0) {
+            // 从插件独立隐藏账本中扣减已恢复的区间，避免用户日后手动 /hide 该区间时被插件误恢复
+            await this.vcs.removeVaultHiddenRanges(targetCommit.vaultId, res.ranges);
             this._pushLog(`回滚联动：已自动恢复 ${res.unhiddenCount} 楼原文显示（酒馆 ${formatAutoHideRanges(res.ranges)}）`);
         }
         return res;

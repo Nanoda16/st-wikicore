@@ -348,8 +348,15 @@ export class ReadPipeline {
                 return { bypassed: true };
             }
 
-            // 防切换聊天竞态串库：若当前聊天元数据明确指向另一记忆库，说明切聊尚未完成绑定，本轮安全跳过注入
-            const expectedVaultId = stContext?.chatMetadata?.wikicore?.vaultId;
+            // 防切换聊天竞态串库：
+            // 1) 若正在执行 bindChatContext 切聊绑定，直接安全跳过注入（覆盖新聊天无 chatMetadata.wikicore 的极窄窗口）；
+            // 2) 若当前聊天元数据明确指向另一记忆库（兼容 vault_id 与 vaultId 键），直接跳过注入。
+            if (typeof this.vcs?.isBinding === 'function' && this.vcs.isBinding()) {
+                this._emitStage(null, 'waiting', { bypassed: true });
+                return { bypassed: true, reason: 'chat-binding' };
+            }
+            const expectedVaultId = stContext?.chatMetadata?.wikicore?.vault_id
+                || stContext?.chatMetadata?.wikicore?.vaultId;
             if (expectedVaultId && this.vcs?.activeVaultId && expectedVaultId !== this.vcs.activeVaultId) {
                 this._emitStage(null, 'waiting', { bypassed: true });
                 return { bypassed: true, reason: 'vault-mismatch' };

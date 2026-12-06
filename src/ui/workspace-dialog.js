@@ -150,7 +150,7 @@ export class WorkspaceDialog {
             // 严禁在 [role="tabpanel"] 本身写 padding/border/bg，使用 .wc-panel-inner 子容器
             const panel = document.createElement('div');
             panel.id = `wc-panel-${def.id}`;
-            panel.className = 'wc-tabpanel';
+            panel.className = def.id === 'agent' ? 'wc-tabpanel wc-tabpanel-fill' : 'wc-tabpanel';
             panel.setAttribute('role', 'tabpanel');
             panel.setAttribute('aria-labelledby', tab.id);
             if (index !== 0) {

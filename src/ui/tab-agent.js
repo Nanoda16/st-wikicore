@@ -300,14 +300,17 @@ export function createAgentTab(app) {
                 ` : ''}
 
                 <div class="wc-agent-composer">
-                    <textarea class="wc-textarea wc-agent-input" rows="2" data-agent="input" placeholder="输入核查指令，例如：核对某角色页与对应楼层原文，找出并修正错误…" ${busy ? 'disabled' : ''}></textarea>
+                    <textarea class="wc-textarea wc-agent-input" rows="1" data-agent="input" placeholder="输入核查或修改指令，例如：核对某角色页与对应原文…" ${busy ? 'disabled' : ''}></textarea>
                     <button type="button" class="wc-btn wc-btn-primary wc-agent-send" data-agent="send" ${busy ? 'disabled' : ''}>${busy ? '工作中…' : '发送'}</button>
                 </div>
             </div>
         `;
 
         const chatEl = container.querySelector('[data-agent-chat]');
-        if (chatEl) chatEl.scrollTop = chatEl.scrollHeight;
+        if (chatEl) {
+            const hasContent = (session?.messages?.length || 0) > 0 || busy;
+            chatEl.scrollTop = hasContent ? chatEl.scrollHeight : 0;
+        }
 
         const rerender = () => paint(container);
         const q = (sel) => container.querySelector(sel);
@@ -405,9 +408,8 @@ export function createAgentTab(app) {
             });
         });
 
-        const send = async () => {
-            const input = q('[data-agent="input"]');
-            const text = String(input?.value || '').trim();
+        const sendText = async (rawText) => {
+            const text = String(rawText || '').trim();
             const s = currentSession();
             if (!text || !s || busy) return;
             busy = true;
@@ -430,7 +432,7 @@ export function createAgentTab(app) {
                         }
                     }
                 });
-                if (s.messages.filter((m) => m.role === 'user').length === 1) {
+                if (s.messages.filter((m) => m.role === 'user').length === 1 && s.title === '新核查会话') {
                     s.title = text.slice(0, 20);
                 }
                 await persistSession(s);
@@ -443,15 +445,52 @@ export function createAgentTab(app) {
                 rerender();
             }
         };
+        const send = () => {
+            const input = q('[data-agent="input"]');
+            return sendText(input?.value || '');
+        };
         q('[data-agent="send"]')?.addEventListener('click', send);
         q('[data-agent="input"]')?.addEventListener('keydown', (e) => {
             if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) send();
         });
+        return { sendText };
     }
 
-    return async function renderAgentTab(container) {
+    return async function renderAgentTab(container, payload = null) {
         if (!busy && !sessionsLoaded) {
             await loadSessions();
+        }
+        // 支持从「全库体检」等页签一键带入核查任务（自动新建会话并可直接开跑）
+        if (payload && typeof payload.prompt === 'string' && payload.prompt.trim()) {
+            const promptText = payload.prompt.trim();
+            if (busy) {
+                paint(container);
+                const input = container.querySelector('[data-agent="input"]');
+                if (input) input.value = promptText;
+                showToast('维护助手正在处理上一条任务，已把体检清单填入输入框');
+                return;
+            }
+            const cur = currentSession();
+            if (payload.newSession && cur && cur.messages.length > 0) {
+                const s = createAgentSession(payload.title || '体检问题核查');
+                sessions.unshift(s);
+                currentId = s.id;
+                await persistSession(s);
+            } else if (cur && cur.messages.length === 0 && payload.title) {
+                cur.title = payload.title;
+                await persistSession(cur);
+            }
+            const api = paint(container);
+            if (payload.autoSend) {
+                api.sendText(promptText);
+            } else {
+                const input = container.querySelector('[data-agent="input"]');
+                if (input) {
+                    input.value = promptText;
+                    input.focus();
+                }
+            }
+            return;
         }
         paint(container);
     };

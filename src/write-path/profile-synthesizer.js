@@ -62,7 +62,8 @@ export const PROFILE_SYNTH_SYSTEM_PROMPT = `你是长线角色扮演知识库的
 2. status 严格四选一，禁止写剧情长句。
 3. current_state 最多 5 条，每个 field 最多 1 条；已结束的行程、脱离的危机或一时情绪必须淘汰。
 4. relations 反映最新楼层的真实关系，参考对方页记录保持双向一致。
-5. open_promises 保留尚未兑现的古早与近期约定并标原始楼层，已兑现或取消的一律剔除。`;
+5. open_promises 保留尚未兑现的古早与近期约定并标原始楼层，已兑现或取消的一律剔除。
+6. 多人在场事件中的战绩、次数或约定计数须核对主语，严禁把他人进度写入当前角色。`;
 
 function extractFloorNumber(line) {
     const s = String(line || '');

@@ -177,6 +177,7 @@ export function createDefaultSettings() {
             batchSize: 10,
             bufferSize: 4,
             arcRemindEpisodes: 8,
+            autoHideCompiledFloors: true,
             wakeLock: false
         },
 

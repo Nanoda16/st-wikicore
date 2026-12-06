@@ -111,6 +111,31 @@ function canShareFile(blob, filename) {
     }
 }
 
+export function buildLintAgentPrompt(issues = [], { maxItems = 15 } = {}) {
+    const picked = (Array.isArray(issues) ? issues : []).filter(Boolean);
+    if (!picked.length) return '';
+    const slice = picked.slice(0, maxItems);
+    const lines = [
+        '请帮我逐条核查以下全库体检发现的问题，先用工具读取对应词条，必要时查对应楼层原文核实后再按当前权限修改：',
+        '- 孤立词条或零入链：核实是重复/一次性路人词条，还是缺少双链引用，给出或执行清理与补链。',
+        '- 长期未更新或关系/状态滞后：对照后续楼层原文核实是否脱节，脱节则补全更新，未再登场则说明无需改动。',
+        '- 断链、死人复活或设定冲突：先查原文确认事实，再修正词条。',
+        '',
+        '待核查清单：'
+    ];
+    slice.forEach((iss, i) => {
+        const sev = iss.severity || 'WARNING';
+        const code = iss.code || 'ISSUE';
+        const page = iss.page_id || '未知词条';
+        const detail = String(iss.detail || '').trim();
+        lines.push(`${i + 1}. [${sev}][${code}] 词条「${page}」：${detail}`);
+    });
+    if (picked.length > slice.length) {
+        lines.push(`（以上展示前 ${slice.length} 条，共选中 ${picked.length} 条；处理完这批后请汇总已修改与需保留的条目）`);
+    }
+    return lines.join('\n');
+}
+
 export function createReviewHistoryTab(app) {
     let lastLintReport = null;
     let lastExportArtifact = null; // { filename, blob, url, byteLength, fileCount, wikiCount, rawCount }
@@ -261,43 +286,61 @@ export function createReviewHistoryTab(app) {
         }
         container.appendChild(revSec);
 
-        // 3. 一键全库体检（wiki_lint + rp_lint + 小白X 核查单，点击直跳页签 2）
+        // 3. 一键全库体检（wiki_lint + rp_lint + 小白X 核查单，点击直跳页签 2 或一键移交维护助手核查修复）
         const lintSec = document.createElement('section');
         lintSec.className = 'wc-section';
+        const lintIssues = lastLintReport?.issues || [];
+        const defaultPickedCount = lintIssues.filter((iss) => iss.severity === 'ERROR' || iss.severity === 'WARNING').length;
         lintSec.innerHTML = `
             <div class="wc-section-head">
                 <h3 class="wc-section-title">全库健康体检（wiki_lint + rp_lint）</h3>
                 <button type="button" class="wc-btn wc-btn-primary wc-btn-sm" id="wc-run-lint-btn">一键全库体检</button>
             </div>
             ${lastLintReport ? `
-                <div class="wc-row">
-                    <span class="wc-tag ${lastLintReport.error_count ? 'wc-tag-danger' : 'wc-tag-ok'}">ERROR ${lastLintReport.error_count}</span>
-                    <span class="wc-tag ${lastLintReport.warning_count ? 'wc-tag-warn' : ''}">WARNING ${lastLintReport.warning_count}</span>
-                    <span class="wc-tag">INFO ${lastLintReport.info_count}</span>
+                <div class="wc-row" style="justify-content:space-between;">
+                    <div class="wc-row">
+                        <span class="wc-tag ${lastLintReport.error_count ? 'wc-tag-danger' : 'wc-tag-ok'}">ERROR ${lastLintReport.error_count}</span>
+                        <span class="wc-tag ${lastLintReport.warning_count ? 'wc-tag-warn' : ''}">WARNING ${lastLintReport.warning_count}</span>
+                        <span class="wc-tag">INFO ${lastLintReport.info_count}</span>
+                    </div>
+                    ${lintIssues.length ? `
+                        <div class="wc-row">
+                            <button type="button" class="wc-btn wc-btn-sm" id="wc-lint-toggle-all">全选/反选</button>
+                            <button type="button" class="wc-btn wc-btn-sm" id="wc-lint-prefill-agent">填入助手输入框</button>
+                            <button type="button" class="wc-btn wc-btn-primary wc-btn-sm" id="wc-lint-send-agent">交给维护助手核查（${defaultPickedCount || lintIssues.length}）</button>
+                        </div>
+                    ` : ''}
                 </div>
                 <div class="wc-table-wrap" tabindex="0" role="region" aria-label="体检问题表">
                     <table class="wc-table">
                         <thead>
                             <tr>
+                                <th>选</th>
                                 <th>级别</th>
                                 <th>代码</th>
                                 <th>词条</th>
                                 <th>详情</th>
+                                <th>操作</th>
                             </tr>
                         </thead>
                         <tbody>
-                            ${lastLintReport.issues.map((iss) => `
-                                <tr>
-                                    <td data-label="级别"><span class="wc-tag ${iss.severity === 'ERROR' ? 'wc-tag-danger' : (iss.severity === 'WARNING' ? 'wc-tag-warn' : '')}">${esc(iss.severity)}</span></td>
-                                    <td data-label="代码" class="wc-mono">${esc(iss.code)}</td>
-                                    <td data-label="词条"><button type="button" class="wc-wikilink" data-lint-jump="${esc(iss.page_id)}">${esc(iss.page_id)}</button></td>
-                                    <td data-label="详情">${esc(iss.detail)}</td>
-                                </tr>
-                            `).join('') || '<tr><td colspan="4" class="wc-muted">体检通过，无异常问题。</td></tr>'}
+                            ${lintIssues.map((iss, idx) => {
+                                const autoCheck = iss.severity === 'ERROR' || iss.severity === 'WARNING' || defaultPickedCount === 0;
+                                return `
+                                    <tr>
+                                        <td data-label="选中"><input type="checkbox" class="wc-lint-pick" data-lint-idx="${idx}" ${autoCheck ? 'checked' : ''} aria-label="选中第 ${idx + 1} 条体检问题" /></td>
+                                        <td data-label="级别"><span class="wc-tag ${iss.severity === 'ERROR' ? 'wc-tag-danger' : (iss.severity === 'WARNING' ? 'wc-tag-warn' : '')}">${esc(iss.severity)}</span></td>
+                                        <td data-label="代码" class="wc-mono">${esc(iss.code)}</td>
+                                        <td data-label="词条"><button type="button" class="wc-wikilink" data-lint-jump="${esc(iss.page_id)}">${esc(iss.page_id)}</button></td>
+                                        <td data-label="详情">${esc(iss.detail)}</td>
+                                        <td data-label="操作"><button type="button" class="wc-btn wc-btn-sm" data-lint-one-agent="${idx}">交给助手</button></td>
+                                    </tr>
+                                `;
+                            }).join('') || '<tr><td colspan="6" class="wc-muted">体检通过，无异常问题。</td></tr>'}
                         </tbody>
                     </table>
                 </div>
-            ` : '<div class="wc-muted">点击右侧按钮执行 C++ 图谱体检、RP 逻辑体检与小白X 对照核查。</div>'}
+            ` : '<div class="wc-muted">点击右侧按钮执行 C++ 图谱体检、RP 逻辑体检与小白X 对照核查，发现的问题可直接交给维护助手核实修改。</div>'}
         `;
         lintSec.querySelector('#wc-run-lint-btn').addEventListener('click', async () => {
             if (!app.vaultManager.mainVault) return;
@@ -318,6 +361,56 @@ export function createReviewHistoryTab(app) {
             lastLintReport = combined;
             showToast(`体检完成：${combined.error_count} 错误 / ${combined.warning_count} 警告`);
             renderReviewHistory(container);
+        });
+        const getPickedLintIssues = () => {
+            const checks = [...lintSec.querySelectorAll('.wc-lint-pick:checked')];
+            return checks.map((cb) => lintIssues[Number(cb.dataset.lintIdx)]).filter(Boolean);
+        };
+        const syncLintSendLabel = () => {
+            const sendBtn = lintSec.querySelector('#wc-lint-send-agent');
+            if (!sendBtn) return;
+            const n = lintSec.querySelectorAll('.wc-lint-pick:checked').length;
+            sendBtn.textContent = `交给维护助手核查（${n}）`;
+            sendBtn.disabled = n === 0;
+        };
+        lintSec.querySelectorAll('.wc-lint-pick').forEach((cb) => {
+            cb.addEventListener('change', syncLintSendLabel);
+        });
+        lintSec.querySelector('#wc-lint-toggle-all')?.addEventListener('click', () => {
+            const cbs = [...lintSec.querySelectorAll('.wc-lint-pick')];
+            const allChecked = cbs.length > 0 && cbs.every((c) => c.checked);
+            cbs.forEach((c) => { c.checked = !allChecked; });
+            syncLintSendLabel();
+        });
+        const dispatchLintToAgent = (items, { autoSend = true } = {}) => {
+            if (!items.length) {
+                showToast('请先勾选至少一条体检问题');
+                return;
+            }
+            const prompt = buildLintAgentPrompt(items);
+            const title = items.length === 1
+                ? `核查：${String(items[0].page_id || items[0].code || '体检项').slice(0, 14)}`
+                : `体检核查 (${items.length}项)`;
+            app.workspace.selectTab('agent', {
+                payload: {
+                    prompt,
+                    autoSend,
+                    newSession: true,
+                    title
+                }
+            });
+        };
+        lintSec.querySelector('#wc-lint-send-agent')?.addEventListener('click', () => {
+            dispatchLintToAgent(getPickedLintIssues(), { autoSend: true });
+        });
+        lintSec.querySelector('#wc-lint-prefill-agent')?.addEventListener('click', () => {
+            dispatchLintToAgent(getPickedLintIssues(), { autoSend: false });
+        });
+        lintSec.querySelectorAll('[data-lint-one-agent]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                const iss = lintIssues[Number(btn.dataset.lintOneAgent)];
+                if (iss) dispatchLintToAgent([iss], { autoSend: true });
+            });
         });
         lintSec.querySelectorAll('[data-lint-jump]').forEach((btn) => {
             btn.addEventListener('click', () => {
@@ -349,8 +442,8 @@ export function createReviewHistoryTab(app) {
                     const dt = new Date(c.timestamp || 0).toLocaleString('zh-CN', { hour12: false });
                     const range = Array.isArray(c.floorRange) ? `F${c.floorRange[0]}–F${c.floorRange[1]}` : '';
                     return `
-                        <div class="wc-list-row">
-                            <div class="wc-grow">
+                        <div class="wc-list-row wc-history-row">
+                            <div class="wc-grow wc-history-info">
                                 <div class="wc-row">
                                     <span class="wc-mono" style="font-size:13px;font-weight:600;">${esc(c.commitId.slice(0, 14))}</span>
                                     <span class="wc-tag">${esc(c.source)}</span>
@@ -358,10 +451,10 @@ export function createReviewHistoryTab(app) {
                                     ${isHead ? '<span class="wc-tag wc-tag-ok">当前 HEAD</span>' : ''}
                                     ${c.starTag ? `<span class="wc-tag wc-tag-warn">${esc(c.starTag)}</span>` : ''}
                                 </div>
-                                <div style="margin-top:4px;font-size:14px;">${esc(c.summary || '无摘要')}</div>
+                                <div style="margin-top:4px;font-size:14px;overflow-wrap:anywhere;">${esc(c.summary || '无摘要')}</div>
                                 <div class="wc-muted" style="font-size:12px;">${esc(dt)}</div>
                             </div>
-                            <div class="wc-row" style="flex-shrink:0;">
+                            <div class="wc-row wc-history-actions">
                                 <button type="button" class="wc-btn wc-btn-sm" data-star="${esc(c.commitId)}">${c.starTag ? '取消星标' : '星标'}</button>
                                 <button type="button" class="wc-btn wc-btn-sm ${isHead ? '' : 'wc-btn-primary'}" data-rollback="${esc(c.commitId)}" ${isHead ? 'disabled' : ''}>回滚至此</button>
                                 <button type="button" class="wc-btn wc-btn-sm wc-btn-danger" data-del-commit="${esc(c.commitId)}" ${isHead ? 'disabled' : ''}>删除备份</button>

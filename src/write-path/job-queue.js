@@ -1,7 +1,7 @@
 // 持久化断点异步编译队列与待审队列管理（防切后台丢任务、支持暂停/继续/取消与 WakeLock）
 
 import { DEFAULT_PROMPTS } from '../config/defaults.js';
-import { totalFloors } from '../engine/floors.js';
+import { totalFloors, applyAutoHideInHost, formatAutoHideRanges } from '../engine/floors.js';
 import { generateId, sha256HexSync } from '../storage/mini-vcs.js';
 import { chatCompletion } from './api-client.js';
 import {
@@ -530,6 +530,7 @@ export class CompileJobQueue {
         if (typeof this._onCommitPersisted === 'function') {
             await this._onCommitPersisted(commit);
         }
+        await this._autoHideAfterCompile(commit, batchId);
         this._pushLog(`[${batchId}] 编译完成并自动入库（${elapsedMs}ms，变更 ${merged.fileDiffs.length} 个文件）`);
         return {
             queuedForReview: false,
@@ -614,9 +615,52 @@ export class CompileJobQueue {
         if (typeof this._onCommitPersisted === 'function') {
             await this._onCommitPersisted(commit);
         }
+        await this._autoHideAfterCompile(commit, rev.batchId);
         this._pushLog(`已审批合入 ${rev.batchId}`);
         this._emit('review-resolved');
         return commit;
+    }
+
+    // 编译/审批落盘后，按开关自动隐藏已总结且超出 overlap 缓冲的旧楼层（对应酒馆 /hide）
+    async _autoHideAfterCompile(commit, label = '') {
+        const settings = this.settingsStore.get();
+        if (settings?.runner?.autoHideCompiledFloors === false) return null;
+        const compiledThrough = Number(commit?.compiledThrough ?? 0);
+        if (compiledThrough <= 0) return null;
+        const stContext = this.stContextProvider ? this.stContextProvider() : null;
+        if (!stContext || !Array.isArray(stContext.chat)) return null;
+        const overlap = Math.max(0, Number(settings?.injection?.overlap ?? 4));
+        try {
+            const res = await applyAutoHideInHost(stContext, { compiledThrough, overlap });
+            if (res.ok && res.hiddenCount > 0) {
+                const rangeText = formatAutoHideRanges(res.ranges);
+                const prefix = label ? `[${label}] ` : '';
+                this._pushLog(`${prefix}已自动隐藏 ${res.hiddenCount} 楼（酒馆 ${rangeText}，保留最近 ${overlap} 楼原文缓冲）`);
+            }
+            return res;
+        } catch (err) {
+            this._pushLog(`自动隐藏已编译楼层跳过：${err?.message || err}`);
+            return null;
+        }
+    }
+
+    // 手动一键按当前编译进度隐藏已总结楼层（保留最近 overlap 楼原文）
+    async hideCompiledFloorsNow() {
+        const head = await this.vcs.getHeadCommit();
+        const compiledThrough = Number(head?.compiledThrough ?? 0);
+        if (compiledThrough <= 0) {
+            return { ok: false, hiddenCount: 0, ranges: [], reason: '尚无已编译楼层' };
+        }
+        const stContext = this.stContextProvider ? this.stContextProvider() : null;
+        if (!stContext || !Array.isArray(stContext.chat)) {
+            return { ok: false, hiddenCount: 0, ranges: [], reason: '未检测到酒馆聊天上下文' };
+        }
+        const overlap = Math.max(0, Number(this.settingsStore.get()?.injection?.overlap ?? 4));
+        const res = await applyAutoHideInHost(stContext, { compiledThrough, overlap });
+        if (res.ok && res.hiddenCount > 0) {
+            this._pushLog(`手动隐藏已编译楼层：共 ${res.hiddenCount} 楼（酒馆 ${formatAutoHideRanges(res.ranges)}，保留最近 ${overlap} 楼缓冲）`);
+        }
+        return { ...res, overlap };
     }
 
     // 独立预算整理（与批次写入完全分离）：把超预算人物页的最旧事实无损搬到归档页，

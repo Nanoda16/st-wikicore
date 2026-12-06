@@ -81,27 +81,107 @@ export function resolveCharacterTierConfig(rawTier, characterTiers = null, fallb
     };
 }
 
+/** 剥离仅用于 Wiki 溯源的 cite:raw/... 后缀，减少主模型无效路径 Token 消耗。 */
+export function stripCiteSuffix(bullet) {
+    return String(bullet || '').replace(/\s+cite:\S+/g, '').trim();
+}
+
 /** 生成事实条目的跨页去重指纹（忽略 cite 后缀与空白差异），避免同时召回多位同行角色时把同一件事发两三遍。 */
 export function normalizeFactDedupKey(bullet) {
-    const clean = String(bullet || '')
-        .replace(/\s+cite:\S+/g, '')
-        .replace(/\s+/g, '')
-        .trim();
+    const clean = stripCiteSuffix(bullet).replace(/\s+/g, '').trim();
     if (!clean) return '';
     return clean.slice(0, 48);
 }
 
-// 事实级相关性挑选：支持「主页面已知事实 + 归档页历史事实」联合挑选 + 跨页去重。
-// - 平时优先保留近期且与本轮话题/同框人物相关的常规事实；
-// - 一旦本轮对话提及古早关键词，自动从 archiveBullets 精准捞出对应条目；
-// - 若传入 excludeFactKeys（前序角色卡片已注入的事实指纹），自动跳过重复事实，把名额留给当前角色独有的经历。
+const QUERY_STOP_GRAMS = new Set([
+    '我们', '你们', '他们', '她们', '自己', '这里', '那里', '这个', '那个', '什么', '怎么', '为什么',
+    '多少', '一些', '一下', '一起', '已经', '现在', '刚才', '今天', '昨天', '明天', '以前', '之后',
+    '时候', '因为', '所以', '但是', '不过', '如果', '虽然', '还是', '或者', '而且', '然后', '接着',
+    '就是', '不是', '没有', '可以', '应该', '需要', '想要', '知道', '觉得', '看到', '看见', '看着',
+    '听到', '听见', '问了', '询问', '告诉', '说道', '回答', '笑着', '轻轻', '微微', '慢慢', '突然',
+    '陷入', '沉思', '回到', '回来', '家里', '里面', '外面', '一边', '分别', '都是', '都有', '记得',
+    '还记', '得的', '的吗', '一下', '一场', '几次', '几场', '下过', '过的', '和我', '跟我', '一起'
+]);
+
+const RETROSPECTIVE_QUERY_RE = /几[次场回盘个项件段]|多少[次场回盘个项件]|分别|哪些|所有|全部|一共|历次|过往|曾经|以前.*都|记得.*吗|都[有是]什么|清单|盘点|汇总/;
+
+const FOLLOWUP_CONTINUATION_RE = /约定|承诺|要求|条件|赌约|封存|暂存|留着|兑现|答应|赔|交换|回礼|规矩|提醒|补充|追问|结果|后来/;
+
+export function isRetrospectiveQuery(queryText) {
+    return RETROSPECTIVE_QUERY_RE.test(String(queryText || ''));
+}
+
+function extractFloorNumFromBullet(bullet) {
+    const m = String(bullet || '').match(/^\[F(\d+)/);
+    return m ? Number(m[1]) : 0;
+}
+
+// 白话语法胶水字：含此类字的滑窗 n-gram（如“的是什么”“和我下过”“问小爱”）属于句法连接碎片，不应被当作实词短语给高权
+const FUNC_CHAR_RE = /[的了着过吗呢吧啊呀么是在有和跟把被让给这那我你他她它都还也就又才只很太几多什哪怎别]/;
+
+function extractWeightedTerms(text, { maxTerms = 240, excludeTerms = null } = {}) {
+    const raw = String(text || '').trim();
+    if (!raw) return [];
+    const seen = new Map();
+    // 按标点拆分子句；含疑问/回溯词的焦点子句权重更高，避免前面场景铺垫冲淡后面真正的问题
+    const clauses = raw.split(/[，,。！？!?；;\n]+/).map((s) => s.trim()).filter(Boolean);
+    const questionClauseRe = /[吗呢么？?]|几[次场回盘个项]|多少|分别|哪些|什么|记得|约定|曾经|以前|怎么/;
+
+    for (let ci = clauses.length - 1; ci >= 0; ci--) {
+        const clause = clauses[ci];
+        const isFocusClause = questionClauseRe.test(clause) || ci === clauses.length - 1;
+        const clauseWeight = isFocusClause ? 1.45 : 0.8;
+        // 先按白话功能字切分出纯实词片段，彻底消除“的是什么 / 分别都是 / 看着忙碌”等跨词垃圾短语
+        const contentRuns = clause
+            .replace(/[^\u4e00-\u9fa5a-zA-Z0-9]+/g, ' ')
+            .split(/\s+/)
+            .flatMap((seg) => seg.split(FUNC_CHAR_RE))
+            .map((s) => s.trim())
+            .filter((s) => s.length >= 2);
+
+        for (const seg of contentRuns) {
+            if (/^[a-zA-Z0-9]{2,}$/.test(seg)) {
+                const low = seg.toLowerCase();
+                if (!excludeTerms?.has(low) && !seen.has(low)) {
+                    seen.set(low, { term: low, len: low.length, isPhrase: low.length >= 4, clauseWeight });
+                }
+                continue;
+            }
+            for (let len = 4; len >= 2; len--) {
+                if (seg.length < len) continue;
+                for (let i = 0; i + len <= seg.length; i++) {
+                    const g = seg.slice(i, i + len);
+                    if (!/^[\u4e00-\u9fa5a-zA-Z0-9]+$/.test(g)) continue;
+                    if (len === 2 && QUERY_STOP_GRAMS.has(g)) continue;
+                    if (excludeTerms?.has(g)) continue;
+                    const prev = seen.get(g);
+                    if (!prev) {
+                        seen.set(g, { term: g, len, isPhrase: len >= 3, clauseWeight });
+                    } else if (clauseWeight > prev.clauseWeight) {
+                        prev.clauseWeight = clauseWeight;
+                    }
+                    if (seen.size >= maxTerms) break;
+                }
+                if (seen.size >= maxTerms) break;
+            }
+            if (seen.size >= maxTerms) break;
+        }
+        if (seen.size >= maxTerms) break;
+    }
+    // 严格按词长降序排列（4-gram -> 3-gram -> 2-gram），保证后续最长短语匹配优先去重
+    return Array.from(seen.values()).sort((a, b) => (b.len - a.len) || (b.clauseWeight - a.clauseWeight));
+}
+
+// 事实级相关性挑选：支持「主页面已知事实 + 归档页历史事实」联合挑选 + 跨页去重 + 语料内 IDF 打分 + 盘点扩容 + 相邻楼层配对补齐。
 export function selectFactsForInjection(bullets, {
     maxFacts = 8,
+    userQuery = '',
     factQuery = '',
     focusNames = [],
     selfNames = [],
     archiveBullets = [],
-    excludeFactKeys = null
+    excludeFactKeys = null,
+    allowRetrospectiveExpand = true
 } = {}) {
     const isExcluded = (b) => {
         if (!excludeFactKeys || excludeFactKeys.size === 0) return false;
@@ -118,47 +198,137 @@ export function selectFactsForInjection(bullets, {
     const selfSet = normSet(selfNames);
     const otherNames = Array.from(normSet(focusNames)).filter((n) => !selfSet.has(n));
 
-    const grams = new Set();
-    const q = String(factQuery || '');
-    for (let i = 0; i + 1 < q.length && grams.size < 80; i++) {
-        const g = q.slice(i, i + 2);
-        if (/^[\u4e00-\u9fa5a-zA-Z0-9]{2}$/.test(g)) grams.add(g);
+    // 将用户本轮直接输入与辅上下文分离，防止上一楼长文冲散当前提问关键词
+    // 排除自身正名/别名，避免当前角色页高频自指稀释真正的话题关键词
+    const primaryQuery = String(userQuery || factQuery || '').trim();
+    const contextOnlyQuery = userQuery && factQuery && factQuery !== userQuery
+        ? String(factQuery).slice(0, 400)
+        : '';
+    const primaryTerms = extractWeightedTerms(primaryQuery, { maxTerms: 240, excludeTerms: selfSet });
+    const contextTerms = contextOnlyQuery
+        ? extractWeightedTerms(contextOnlyQuery, { maxTerms: 80, excludeTerms: selfSet }).filter(
+            (ct) => !primaryTerms.some((pt) => pt.term === ct.term)
+        )
+        : [];
+    const retrospective = Boolean(allowRetrospectiveExpand && primaryTerms.length > 0 && isRetrospectiveQuery(primaryQuery));
+
+    // 在当前角色的全部事实池上实时计算 IDF，并过滤掉在事实池中 df=0 的伪滑窗组合
+    const allPool = [...arcList, ...mainList];
+    const totalDocs = Math.max(1, allPool.length);
+    const dfMap = new Map();
+    const activePrimaryTerms = [];
+    for (const t of primaryTerms) {
+        let df = 0;
+        for (let i = 0; i < allPool.length; i++) {
+            if (allPool[i].includes(t.term)) df++;
+        }
+        if (df > 0) {
+            dfMap.set(t.term, df);
+            activePrimaryTerms.push(t);
+        }
     }
+    const activeContextTerms = [];
+    for (const t of contextTerms) {
+        let df = 0;
+        for (let i = 0; i < allPool.length; i++) {
+            if (allPool[i].includes(t.term)) df++;
+        }
+        if (df > 0) {
+            dfMap.set(t.term, df);
+            activeContextTerms.push(t);
+        }
+    }
+
+    const computeIdf = (term) => {
+        const df = dfMap.get(term) || 0;
+        if (df === 0) return 0;
+        // 超过 55% 事实都出现的泛词降为近 0 权重；平滑 df 防止 df=1 偶发杂词虚高盖过 df=20 的核心主题词
+        if (totalDocs >= 10 && df / totalDocs > 0.55) return 0.12;
+        return Math.log((totalDocs + 12) / (df + 6)) + 0.85;
+    };
 
     const scoreBullet = (b, idx, total, isArchive) => {
         const s = String(b || '');
+        const clean = stripCiteSuffix(s);
         const recency = total > 0 ? (idx / total) : 0;
-        const selfHit = selfSet.size > 0 && Array.from(selfSet).some((n) => s.includes(n));
+        const selfHit = selfSet.size > 0 && Array.from(selfSet).some((n) => clean.includes(n));
         let otherHits = 0;
         for (const n of otherNames) {
-            if (s.includes(n)) otherHits++;
+            if (clean.includes(n)) otherHits++;
         }
-        let gramHits = 0;
-        for (const g of grams) {
-            if (s.includes(g)) gramHits++;
+
+        // 计算主查询与辅助上下文的 IDF 加权主题分（多字短语与疑问子句优先，不被粗暴封顶）
+        let primaryTopicScore = 0;
+        let primaryHitCount = 0;
+        let primaryPhraseHits = 0;
+        const matchedPrimary = [];
+        for (const t of activePrimaryTerms) {
+            if (!clean.includes(t.term)) continue;
+            // 若命中了更长短语，避免其内部子 2-gram 重复叠加虚高分
+            if (matchedPrimary.some((longer) => longer.includes(t.term))) continue;
+            const idf = computeIdf(t.term);
+            const lenMul = t.len >= 4 ? 2.8 : (t.len === 3 ? 1.8 : 1.0);
+            primaryTopicScore += idf * lenMul * (t.clauseWeight || 1);
+            primaryHitCount += 1;
+            if (t.isPhrase) primaryPhraseHits += 1;
+            matchedPrimary.push(t.term);
         }
-        // 真正的双人同框：同时命中自身与其他焦点人物，或命中 >= 2 位其他焦点人物
+
+        let contextTopicScore = 0;
+        for (const t of activeContextTerms) {
+            if (!clean.includes(t.term)) continue;
+            const idf = computeIdf(t.term);
+            contextTopicScore += idf * (t.isPhrase ? 0.45 : 0.25);
+        }
+        // 当用户本轮输入本身已经给出明确主题词时，强压上一楼残留上下文的权重，避免上一幕离场剧情抢占当前提问名额
+        contextTopicScore = Math.min(primaryTopicScore > 0 ? 0.5 : 2.5, contextTopicScore);
+
+        // 真正的双人同框作为适度辅助加分，不再碾压用户本轮明确提出的话题关键词
+        // 注意：中文摘要常以代词“她/他”或简称指代本页主角，因此不因未出现完整正名而倒扣分
         const coOccurrence = (selfHit && otherHits >= 1) || otherHits >= 2;
-        let score = isArchive ? 0 : recency;
-        if (otherHits > 0) score += otherHits * 4;
-        if (coOccurrence) score += 6;
-        score += Math.min(6, gramHits * 1.2);
-        // 若未传 selfNames（兼容旧调用），保持对 focusNames 的去重累加
-        if (selfSet.size === 0 && otherHits === 1) score += 0.5;
-        return { b: s, idx, isArchive, score, otherHits, gramHits };
+        const recencyWeight = primaryTopicScore > 0 ? (retrospective ? 0.15 : 0.45) : 1.0;
+        let score = isArchive ? 0 : recency * recencyWeight;
+        score += primaryTopicScore;
+        score += contextTopicScore;
+        if (otherHits > 0) score += Math.min(2.4, otherHits * 1.1);
+        if (coOccurrence) score += 1.2;
+        if (selfSet.size === 0 && otherHits === 1) score += 0.4;
+        if (primaryTopicScore > 0 && selfHit) score += 0.35;
+
+        return {
+            b: s,
+            idx,
+            floor: extractFloorNumFromBullet(clean),
+            isArchive,
+            score,
+            otherHits,
+            gramHits: primaryHitCount,
+            primaryTopicScore,
+            primaryPhraseHits
+        };
     };
 
+    const mainScored = mainList.map((b, idx) => scoreBullet(b, idx, mainList.length, false));
+    const arcScored = arcList.map((b, idx) => scoreBullet(b, idx, arcList.length, true));
+
+    // 盘点/历史回溯查询自适应扩容：高相关条目多于常规上限时动态释放更多名额
+    const strongHitThreshold = 2.6;
+    const strongHitsCount = mainScored.filter((x) => x.primaryTopicScore >= strongHitThreshold).length
+        + arcScored.filter((x) => x.primaryTopicScore >= strongHitThreshold).length;
+    const effectiveMaxFacts = retrospective && strongHitsCount > maxFacts
+        ? Math.min(24, Math.max(maxFacts * 2, Math.min(strongHitsCount + 2, 22)))
+        : maxFacts;
+
     // 1. 从归档页捞取高相关古早事实（必须明确命中本轮关键词，避免平时塞进无关旧账）
-    const maxArchiveRecall = Math.max(1, Math.min(3, Math.floor(maxFacts * 0.4)));
-    const arcPicked = arcList.length > 0 && grams.size > 0
-        ? arcList
-            .map((b, idx) => scoreBullet(b, idx, arcList.length, true))
-            .filter((x) => x.gramHits >= 2 || (x.otherHits >= 1 && x.gramHits >= 1))
+    const maxArchiveRecall = Math.max(1, Math.min(retrospective ? 6 : 3, Math.floor(effectiveMaxFacts * 0.4)));
+    const arcPicked = arcScored.length > 0 && primaryTerms.length > 0
+        ? arcScored
+            .filter((x) => x.primaryTopicScore >= 2.2 || x.gramHits >= 2 || (x.otherHits >= 1 && x.gramHits >= 1))
             .sort((a, b) => (b.score - a.score) || (b.idx - a.idx))
             .slice(0, maxArchiveRecall)
         : [];
 
-    if (mainList.length + arcPicked.length <= maxFacts) {
+    if (mainList.length + arcPicked.length <= effectiveMaxFacts) {
         const seen = new Set();
         const merged = [];
         for (const x of [...arcPicked.sort((a, b) => a.idx - b.idx).map((i) => i.b), ...mainList]) {
@@ -167,14 +337,27 @@ export function selectFactsForInjection(bullets, {
         return merged;
     }
 
-    const mainBudget = Math.max(1, maxFacts - arcPicked.length);
-    const mainScored = mainList.map((b, idx) => scoreBullet(b, idx, mainList.length, false));
-    // 保底留 2 条最新主页面事实（若预算允许），其余按相关性挑选
-    const recentReserve = Math.min(2, mainBudget, mainScored.length);
+    const mainBudget = Math.max(1, effectiveMaxFacts - arcPicked.length);
+    // 平时保底留 2 条最新事实；盘点/回溯查询时只保底 1 条最新状态，把名额集中留给历史命中
+    const recentReserve = Math.min(retrospective ? 1 : 2, mainBudget, mainScored.length);
     const reservedSet = new Set();
     for (let i = mainScored.length - recentReserve; i < mainScored.length; i++) {
         if (i >= 0) reservedSet.add(i);
     }
+
+    // 相邻楼层配对补齐：仅当上一条确实命中多字实词短语且下一条楼层紧邻（<=3）并包含约定/兑现/结果承接词时才补齐，避免拉入无关插曲
+    if (activePrimaryTerms.length > 0) {
+        for (let i = 0; i < mainScored.length - 1; i++) {
+            const cur = mainScored[i];
+            if (cur.primaryTopicScore < strongHitThreshold || cur.primaryPhraseHits <= 0) continue;
+            const next = mainScored[i + 1];
+            const floorGap = (cur.floor > 0 && next.floor > 0) ? (next.floor - cur.floor) : 1;
+            if (floorGap >= 0 && floorGap <= 3 && FOLLOWUP_CONTINUATION_RE.test(next.b) && next.primaryTopicScore > 0) {
+                next.score = Math.max(next.score, cur.score * 0.9);
+            }
+        }
+    }
+
     const mainPicked = [
         ...mainScored.filter((x) => reservedSet.has(x.idx)),
         ...mainScored
@@ -196,16 +379,21 @@ export function renderPageForInjection(markdown, {
     maxFactsPerCharacter = 8,
     characterTiers = null,
     isPresentInScene = true,
+    userQuery = '',
     factQuery = '',
     focusNames = [],
     archiveMarkdown = '',
-    excludeFactKeys = null
+    excludeFactKeys = null,
+    tokenBudgetOverride = 0
 } = {}) {
     const parsed = parsePageMarkdown(markdown);
     const fm = parsed.frontmatter;
     const isChar = fm.category === 'character';
     const tierCfg = isChar ? resolveCharacterTierConfig(fm.tier, characterTiers, maxFactsPerCharacter) : null;
     const effectiveMaxFacts = tierCfg ? tierCfg.maxFacts : maxFactsPerCharacter;
+    const effectiveTokenBudget = tierCfg
+        ? Math.max(tierCfg.tokenBudget, Number(tokenBudgetOverride) || 0)
+        : (Number(tokenBudgetOverride) || 0);
 
     let archiveBullets = [];
     if (isChar && archiveMarkdown) {
@@ -240,7 +428,7 @@ export function renderPageForInjection(markdown, {
             }
             outLines.push(`#### 秘密`);
             outLines.push('[叙事层机密：角色本人尚不知情，严禁在台词或心理中直接说破]');
-            outLines.push(body);
+            outLines.push(stripCiteSuffix(body));
             continue;
         }
 
@@ -253,15 +441,16 @@ export function renderPageForInjection(markdown, {
         if (sec.heading === '非事实记录') {
             outLines.push(`#### 非事实记录`);
             outLines.push('[非客观事实：梦境/臆想/谎言/传言，严禁当作真实发生过的事件引用]');
-            outLines.push(body);
+            outLines.push(stripCiteSuffix(body));
             continue;
         }
 
-        // 已知事实按该角色级别上限做「相关性优先 + 归档古早精准捞取 + 跨页去重 + 最近保底」挑选
+        // 已知事实按该角色级别上限做「IDF 相关性优先 + 盘点自适应扩容 + 邻楼配对补齐 + 归档古早精准捞取 + 跨页去重 + 最近保底」挑选
         if (isChar && sec.heading === '已知事实' && effectiveMaxFacts > 0) {
             const bullets = parseSectionBullets(body);
             const sliced = selectFactsForInjection(bullets, {
                 maxFacts: effectiveMaxFacts,
+                userQuery,
                 factQuery,
                 focusNames,
                 selfNames: [fm.title, ...(fm.aliases || [])],
@@ -275,7 +464,7 @@ export function renderPageForInjection(markdown, {
                     outLines.push(`（全历史共 ${totalPool} 条${archiveBullets.length ? `，含归档 ${archiveBullets.length} 条` : ''}，已按相关性精选 ${sliced.length} 条）`);
                 }
                 for (const b of sliced) {
-                    outLines.push(`- ${b}`);
+                    outLines.push(`- ${stripCiteSuffix(b)}`);
                     if (excludeFactKeys instanceof Set) {
                         const k = normalizeFactDedupKey(b);
                         if (k) excludeFactKeys.add(k);
@@ -292,13 +481,13 @@ export function renderPageForInjection(markdown, {
         }
 
         outLines.push(`#### ${sec.heading}`);
-        outLines.push(body);
+        outLines.push(stripCiteSuffix(body));
     }
 
     let rendered = outLines.join('\n').trim();
-    // 人物页严格套用对应重要度级别的专属单页 Token 预算（核心高预算、配角低预算）
-    if (tierCfg && tierCfg.tokenBudget > 0 && estimateTokens(rendered) > tierCfg.tokenBudget) {
-        rendered = truncateByTokens(rendered, tierCfg.tokenBudget);
+    // 人物页严格套用对应重要度级别的专属单页 Token 预算（点名回溯查询时按调用方弹性上调）
+    if (effectiveTokenBudget > 0 && estimateTokens(rendered) > effectiveTokenBudget) {
+        rendered = truncateByTokens(rendered, effectiveTokenBudget);
     }
     return rendered;
 }

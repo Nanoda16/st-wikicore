@@ -1281,6 +1281,135 @@ async function run() {
         console.log('[v1.1.5] send status bar + zip export meta tests passed');
     }
 
+    // 10. 读路径 IDF 实词短语打分、长句后置疑问词、回溯盘点扩容与 cite 剥离回归测试（v1.1.6）
+    {
+        const {
+            isRetrospectiveQuery,
+            selectFactsForInjection,
+            renderPageForInjection
+        } = await import('../src/read-path/view-renderer.js');
+
+        assert.equal(isRetrospectiveQuery('收拾完回到院子，问她还记得和我比试过几场剑术，每次切磋约定分别是什么吗'), true);
+        assert.equal(isRetrospectiveQuery('今天天气不错，我们去逛街吧'), false);
+
+        // 构造 30 条日常水条目 + 10 条横跨 F10~F500 的“切磋约定”历史条目
+        const bullets = [];
+        for (let i = 1; i <= 30; i++) {
+            const f = i * 20;
+            bullets.push(`[F${f}] 傍晚回到院子收拾桌椅做晚饭，两人闲聊今日见闻，气氛轻松温和。 cite:raw/chats/f0001-0600.md#F${f}`);
+        }
+        const promiseFloors = [15, 45, 75, 125, 185, 245, 315, 395, 465, 535];
+        for (const pf of promiseFloors) {
+            bullets.push(`[F${pf}] 青云剑宗后山比试结束，双方定下切磋约定第${pf}号：比试后兑现约定内容。 cite:raw/chats/f0001-0600.md#F${pf}`);
+        }
+        bullets.sort((a, b) => Number(a.match(/^\[F(\d+)/)[1]) - Number(b.match(/^\[F(\d+)/)[1]));
+
+        const longQuery = '收拾完东西回到院子里，看着忙碌做晚饭的苏晚晴陷入沉思，询问她还记得和我一共比试过几次剑术，每次定下的切磋约定分别都是什么吗';
+        const picked = selectFactsForInjection(bullets, {
+            maxFacts: 8,
+            userQuery: longQuery,
+            factQuery: longQuery,
+            selfNames: ['苏晚晴', '晚晴'],
+            focusNames: ['苏晚晴']
+        });
+
+        assert.ok(picked.length > 8, `盘点回溯查询应自动扩容超过默认 8 条，实际 ${picked.length} 条`);
+        const hitPromises = picked.filter((b) => b.includes('切磋约定')).length;
+        assert.equal(hitPromises, promiseFloors.length, `长句后半段专有词「切磋约定」应完整捞出全部 ${promiseFloors.length} 条，实际 ${hitPromises} 条`);
+
+        // 验证渲染给主模型时已剥离 cite:raw/... 路径后缀节省预算
+        const charMd = [
+            '---', 'title: 苏晚晴', 'category: character', 'status: alive', 'tier: major', '---', '',
+            '## 当前状态', '- 状态：在青云剑宗练剑', '',
+            '## 已知事实',
+            ...bullets.map((b) => `- ${b}`),
+            ''
+        ].join('\n');
+        const rendered = renderPageForInjection(charMd, {
+            maxFactsPerCharacter: 8,
+            userQuery: longQuery,
+            factQuery: longQuery,
+            focusNames: ['苏晚晴'],
+            tokenBudgetOverride: 3600
+        });
+        assert.ok(!rendered.includes('cite:raw/'), '注入给主模型的视图应剥离 cite:raw/ 机器路径后缀');
+        assert.ok(rendered.includes('[F15]') && rendered.includes('[F535]'), '弹性预算下早中近期约定均不得被截断');
+
+        console.log('[v1.1.6] IDF term scoring + retrospective expand + cite strip tests passed');
+    }
+
+    // 11. 编译后自动隐藏已总结楼层 + 防宿主预过滤二次误裁 + 体检联动助手指令回归测试（v1.1.7）
+    {
+        const {
+            computeAutoHideRanges,
+            formatAutoHideRanges,
+            applyAutoHideInHost
+        } = await import('../src/engine/floors.js');
+        const { buildLintAgentPrompt } = await import('../src/ui/tab-review-history.js');
+
+        // 24 楼对话编译到 F20、overlap=4 -> 应只隐藏 F1~F16（#0~#15），绝不碰最近 4 楼缓冲与未编译楼
+        const chat24 = Array.from({ length: 24 }, (_, i) => ({
+            name: i % 2 === 0 ? '主角' : '苏晚晴',
+            is_user: i % 2 === 0,
+            is_system: false,
+            mes: `第 ${i + 1} 楼对话`
+        }));
+        // 预先把 #2~#5 标为已隐藏，验证跳过并拆成两段连续区间 #0-#1 和 #6-#15
+        for (let i = 2; i <= 5; i++) chat24[i].is_system = true;
+        const plan = computeAutoHideRanges(chat24, { compiledThrough: 20, overlap: 4 });
+        assert.equal(plan.hideThroughFloor, 16);
+        assert.equal(plan.hiddenCount, 12);
+        assert.equal(formatAutoHideRanges(plan.ranges), '#0–#1、#6–#15');
+
+        // 测试优先调用宿主 hideChatMessageRange
+        const hostCalls = [];
+        const mockHostA = {
+            chat: chat24.map((m) => ({ ...m })),
+            async hideChatMessageRange(s, e, unhide) {
+                hostCalls.push([s, e, unhide]);
+                for (let i = s; i <= e; i++) this.chat[i].is_system = !unhide;
+            }
+        };
+        const resA = await applyAutoHideInHost(mockHostA, { compiledThrough: 20, overlap: 4 });
+        assert.equal(resA.ok, true);
+        assert.equal(resA.method, 'hideChatMessageRange');
+        assert.deepEqual(hostCalls, [[0, 1, false], [6, 15, false]]);
+        assert.equal(mockHostA.chat[15].is_system, true);
+        assert.equal(mockHostA.chat[16].is_system, false, 'overlap 缓冲内的 #16 不得被隐藏');
+
+        // 测试兜底直接改 is_system + saveChat
+        let saved = false;
+        const mockHostB = {
+            chat: Array.from({ length: 20 }, (_, i) => ({ name: '主角', is_user: true, is_system: false, mes: `F${i + 1}` })),
+            async saveChat() { saved = true; }
+        };
+        const resB = await applyAutoHideInHost(mockHostB, { compiledThrough: 20, overlap: 4 });
+        assert.equal(resB.ok, true);
+        assert.equal(resB.method, 'direct-is-system');
+        assert.equal(resB.hiddenCount, 16);
+        assert.equal(saved, true);
+        assert.equal(mockHostB.chat[15].is_system, true);
+        assert.equal(mockHostB.chat[16].is_system, false);
+
+        // 验证 ReadPipeline.interceptGeneration 在宿主已预过滤 is_system 隐藏楼时不会二次误切有效原文
+        const headBefore = await vcs.getHeadCommit();
+        const filteredChat = mockHostB.chat.filter((m) => !m.is_system).map((m) => ({ ...m }));
+        assert.equal(filteredChat.length, 4);
+        const interceptRes = await readPipeline.interceptGeneration(filteredChat, 32000, () => {}, 'normal', mockHostB);
+        assert.equal(interceptRes.bypassed, false);
+        assert.equal(filteredChat.length, 4, '宿主已预过滤隐藏楼时不得二次误切剩余近期原文');
+
+        // 验证体检问题转维护助手指令生成
+        const lintPrompt = buildLintAgentPrompt([
+            { severity: 'WARNING', code: 'ORPHAN_PAGE', page_id: '青云客栈', detail: '该词条入链数为 0' },
+            { severity: 'WARNING', code: 'STALE_RELATION', page_id: '苏晚晴', detail: '1 条人际关系落后超 120 楼' }
+        ]);
+        assert.ok(lintPrompt.includes('ORPHAN_PAGE') && lintPrompt.includes('青云客栈') && lintPrompt.includes('STALE_RELATION'));
+        assert.equal(headBefore.commitId, (await vcs.getHeadCommit()).commitId);
+
+        console.log('[v1.1.7] auto-hide compiled floors + lint-to-agent prompt tests passed');
+    }
+
     vaultManager.dispose();
     console.log('[M2] ALL PIPELINE & ANTI-HALLUCINATION TESTS PASSED ✓');
 }

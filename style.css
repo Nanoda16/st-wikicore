@@ -350,6 +350,8 @@ dialog.wc-workspace::backdrop {
 /* 主内容滚区（严禁在 [role="tabpanel"] 本身写 padding/border/background） */
 .wc-body {
     flex: 1 1 auto;
+    display: flex;
+    flex-direction: column;
     overflow-y: auto;
     overflow-x: hidden;
     overscroll-behavior: contain;
@@ -361,6 +363,20 @@ dialog.wc-workspace::backdrop {
 
 .wc-tabpanel {
     width: 100%;
+    flex: 0 0 auto;
+}
+
+.wc-tabpanel-fill:not([hidden]) {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+}
+
+.wc-tabpanel-fill > .wc-panel-inner {
+    flex: 1 1 auto;
+    min-height: 0;
+    padding-bottom: max(14px, env(safe-area-inset-bottom));
 }
 
 .wc-panel-inner {
@@ -756,6 +772,33 @@ dialog.wc-workspace input[type="range"].wc-range:focus-visible::-webkit-slider-t
     padding: 11px 4px;
     border-bottom: 1px solid var(--wc-border);
     min-width: 0;
+}
+
+.wc-history-info {
+    min-width: 0;
+    word-break: break-word;
+}
+
+.wc-history-actions {
+    flex-shrink: 0;
+}
+
+@media (max-width: 640px) {
+    .wc-history-row {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 10px;
+    }
+
+    .wc-history-info {
+        flex: none;
+        width: 100%;
+    }
+
+    .wc-history-actions {
+        width: 100%;
+        justify-content: flex-start;
+    }
 }
 
 .wc-list-row-clickable {
@@ -1313,8 +1356,10 @@ dialog.wc-item-modal .wc-title {
 .wc-agent-shell {
     display: flex;
     flex-direction: column;
-    gap: 12px;
-    min-height: min(64dvh, 620px);
+    gap: 10px;
+    flex: 1 1 auto;
+    min-height: 0;
+    height: 100%;
 }
 
 .wc-agent-topbar {
@@ -1356,9 +1401,8 @@ dialog.wc-workspace .wc-agent-perm-select {
 }
 
 .wc-agent-chat {
-    flex: 1 1 320px;
-    min-height: 280px;
-    max-height: 52dvh;
+    flex: 1 1 auto;
+    min-height: 180px;
     overflow-y: auto;
     overscroll-behavior: contain;
     -webkit-overflow-scrolling: touch;
@@ -1372,13 +1416,13 @@ dialog.wc-workspace .wc-agent-perm-select {
 }
 
 .wc-agent-empty {
-    margin: auto;
+    margin: auto 0;
     text-align: center;
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 10px;
-    padding: 18px 8px;
+    gap: 8px;
+    padding: 8px 4px;
 }
 
 .wc-agent-empty-title {
@@ -1520,19 +1564,23 @@ dialog.wc-workspace .wc-agent-perm-select {
 
 .wc-agent-composer {
     display: flex;
-    align-items: flex-end;
+    align-items: stretch;
     gap: 8px;
+    flex-shrink: 0;
 }
 
 .wc-agent-input {
     flex: 1 1 auto;
-    min-height: 44px;
+    min-height: 48px;
+    height: 48px;
     max-height: 120px;
-    resize: vertical;
+    padding: 10px 12px;
+    resize: none;
+    line-height: 1.4;
 }
 
 .wc-agent-send {
-    min-height: 44px;
+    min-height: 48px;
     flex-shrink: 0;
 }
 

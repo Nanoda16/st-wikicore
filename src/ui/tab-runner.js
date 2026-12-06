@@ -305,6 +305,10 @@ export function createRunnerTab(app) {
                 </label>
                 <button type="button" class="wc-btn wc-btn-primary wc-range-go" id="wc-run-range-btn" ${qState.isRunning || !hasApi ? 'disabled' : ''}>执行编译</button>
             </div>
+            <label class="wc-check-row" style="min-height:36px;">
+                <input type="checkbox" id="wc-auto-hide-compiled" ${settings.runner.autoHideCompiledFloors !== false ? 'checked' : ''} />
+                <span>总结入库后自动隐藏已编译楼层（保留最近 ${Number(settings.injection?.overlap ?? 4)} 楼原文缓冲）</span>
+            </label>
             <details class="wc-disclosure" id="wc-adv-details" ${showAdvanced ? 'open' : ''}>
                 <summary>高级调度参数与冷启动</summary>
                 <div class="wc-disclosure-body">
@@ -327,7 +331,10 @@ export function createRunnerTab(app) {
                             <input type="checkbox" id="wc-wakelock" ${settings.runner.wakeLock ? 'checked' : ''} />
                             <span>跑批时保持屏幕常亮</span>
                         </label>
-                        <button type="button" class="wc-btn wc-btn-sm" data-action="toggle-cold">打开冷启动向导</button>
+                        <div class="wc-row">
+                            <button type="button" class="wc-btn wc-btn-sm" id="wc-hide-compiled-now" ${compiledThrough <= 0 ? 'disabled' : ''}>立即隐藏已编译楼层</button>
+                            <button type="button" class="wc-btn wc-btn-sm" data-action="toggle-cold">打开冷启动向导</button>
+                        </div>
                     </div>
                 </div>
             </details>
@@ -409,6 +416,22 @@ export function createRunnerTab(app) {
         bindNum('#wc-batch-size', 'runner.batchSize');
         bindNum('#wc-buffer-size', 'runner.bufferSize');
         bindNum('#wc-arc-remind', 'runner.arcRemindEpisodes');
+        compileSection.querySelector('#wc-auto-hide-compiled').addEventListener('change', async (e) => {
+            await app.settingsStore.setPath('runner.autoHideCompiledFloors', e.target.checked);
+            showToast(e.target.checked ? '已开启：总结入库后自动隐藏已编译楼层' : '已关闭：编译后不再自动隐藏楼层');
+        });
+        compileSection.querySelector('#wc-hide-compiled-now').addEventListener('click', async () => {
+            const res = await app.jobQueue.hideCompiledFloorsNow();
+            if (!res.ok) {
+                showToast(res.reason || '隐藏失败');
+                return;
+            }
+            if (res.hiddenCount === 0) {
+                showToast('已编译且超出缓冲的楼层均已处于隐藏状态');
+            } else {
+                showToast(`已隐藏 ${res.hiddenCount} 楼（保留最近 ${res.overlap} 楼原文缓冲）`);
+            }
+        });
         compileSection.querySelector('#wc-wakelock').addEventListener('change', async (e) => {
             await app.settingsStore.setPath('runner.wakeLock', e.target.checked);
         });

@@ -5,6 +5,7 @@ import { parsePageMarkdown, parseSectionBullets } from '../engine/markdown-ast.j
 import {
     assembleInjectionBlocks,
     estimateTokens,
+    isRetrospectiveQuery,
     parseActiveCastFromState,
     renderPageForInjection,
     resolveCharacterTierConfig
@@ -131,11 +132,13 @@ export class ReadPipeline {
         const canonMd = files['wiki/_meta/canon.md'] || '';
         const stateMd = files['wiki/_meta/state.md'] || '';
 
-        // 组合输入与最近 2 楼文本作为检索上下文
+        // 区分用户本轮显式提问（userQuery）与最近 2 楼辅助上下文，避免上一楼长文冲散本轮话题与点名优先级
+        const userQuery = String(queryText || '').trim();
         const recentTail = (recentMessages.length ? recentMessages : allMessages.slice(-2))
             .map((m) => m?.mes || m?.content || '')
             .join('\n');
-        const combinedQuery = [queryText, recentTail].filter(Boolean).join('\n').trim();
+        const combinedQuery = [userQuery, recentTail].filter(Boolean).join('\n').trim();
+        const retrospectiveQuery = isRetrospectiveQuery(userQuery || combinedQuery);
 
         const candidateMap = new Map(); // pageId -> { pageId, priorityTier, reasons, score, relPath, title, category }
 
@@ -168,11 +171,21 @@ export class ReadPipeline {
             }
         };
 
-        // 路 1：别名词典确定性直中（最高优先级 Tier 1）
-        const aliasHits = this.aliasMatcher.matchText(combinedQuery);
-        for (const ah of aliasHits) {
-            addCandidate(ah.pageId, 1, `别名直中(${ah.matchedTerms.join('/')})`, 1.0);
+        // 路 1：别名词典确定性直中
+        // - 本轮用户直接点名（userQuery 命中）排 Tier 1 最高优先；
+        // - 仅在上一楼上下文中提及的排 Tier 2（不抢占本轮亲口点名角色的首位名额）。
+        const directAliasHits = userQuery ? this.aliasMatcher.matchText(userQuery) : [];
+        const directHitIds = new Set(directAliasHits.map((ah) => ah.pageId));
+        for (const ah of directAliasHits) {
+            addCandidate(ah.pageId, 1, `本轮点名(${ah.matchedTerms.join('/')})`, 1.0);
         }
+        const contextAliasHits = this.aliasMatcher.matchText(combinedQuery);
+        for (const ah of contextAliasHits) {
+            if (!directHitIds.has(ah.pageId)) {
+                addCandidate(ah.pageId, 2, `近楼别名(${ah.matchedTerms.join('/')})`, 0.9);
+            }
+        }
+        const aliasHits = directAliasHits.length ? directAliasHits : contextAliasHits;
 
         // 路 2：当前在场角色（Tier 2）
         const activeCast = parseActiveCastFromState(stateMd);
@@ -216,28 +229,39 @@ export class ReadPipeline {
             })
             .slice(0, topK);
 
-        const focusNames = [
-            ...aliasHits.map((h) => h.canonicalTitle || h.pageId),
-            ...activeCast.map((a) => a.name || a.pageId)
-        ].filter(Boolean);
+        // 焦点人物集合：若本轮用户已直接点名特定角色，则以本轮点名对象为主（避免上一楼离场角色把无关旧事顶上高分）
+        const focusNames = directAliasHits.length > 0
+            ? directAliasHits.map((h) => h.canonicalTitle || h.pageId).filter(Boolean)
+            : [
+                ...aliasHits.map((h) => h.canonicalTitle || h.pageId),
+                ...activeCast.map((a) => a.name || a.pageId)
+            ].filter(Boolean);
         // 跨角色卡片事实去重集合：同时召回多位同行角色时，同一条事实只在首位角色卡片注入一次，
         // 后续角色自动把 maxFacts 名额留给自己的独有事件，避免重复消耗 Token。
         const injectedFactKeys = new Set();
+        const recallBudgetTotal = Math.max(1000, Number(inj.recallBudget ?? 6000));
         const recalledEntries = ordered.map((cand) => {
             const rawMd = files[cand.relPath] || '';
             const archiveRel = cand.category === 'character' && cand.relPath.endsWith('.md')
                 ? cand.relPath.replace(/\.md$/, '-archive.md')
                 : '';
             const archiveMd = archiveRel ? (files[archiveRel] || '') : '';
+            // 本轮亲口点名角色在触发盘点/历史回溯提问时，弹性放宽单页预算（上限不超过总召回预算 70%），防止精心捞出的历史条目被腰斩
+            const isDirectFocus = directHitIds.has(cand.pageId);
+            const tokenBudgetOverride = (cand.category === 'character' && isDirectFocus && retrospectiveQuery)
+                ? Math.min(Math.round(recallBudgetTotal * 0.7), Math.max(cand.charTokenBudget || 1600, 4200))
+                : 0;
             const renderedText = renderPageForInjection(rawMd, {
                 secretMode: inj.secretMode || 'gm',
                 maxFactsPerCharacter: Number(inj.maxFactsPerCharacter ?? 8),
                 characterTiers: inj.characterTiers,
                 isPresentInScene: presentSet.has(cand.pageId),
+                userQuery,
                 factQuery: combinedQuery,
                 focusNames,
                 archiveMarkdown: archiveMd,
-                excludeFactKeys: injectedFactKeys
+                excludeFactKeys: injectedFactKeys,
+                tokenBudgetOverride
             });
             return {
                 ...cand,
@@ -327,10 +351,23 @@ export class ReadPipeline {
             const lastUserMsg = [...chat].reverse().find((m) => m?.is_user);
             const queryText = lastUserMsg?.mes || chat[chat.length - 1]?.mes || '';
 
+            // 兼容已 /hide 隐藏楼层：若宿主在传入 interceptor 前已经预过滤掉了 is_system 隐藏楼，
+            // 自动扣减已隐藏楼数，避免 computeSteppedWindow 对未隐藏的近期原文二次误切。
+            let effectiveCompiledThrough = null;
+            if (Array.isArray(stContext?.chat) && stContext.chat.length > chat.length) {
+                const hiddenInHost = stContext.chat.reduce((acc, m) => acc + (m?.is_system ? 1 : 0), 0);
+                if (hiddenInHost > 0 && stContext.chat.length - hiddenInHost <= chat.length + 1) {
+                    const head = await this.vcs.getHeadCommit();
+                    const rawCompiled = Number(head?.compiledThrough ?? 0);
+                    effectiveCompiledThrough = Math.max(0, rawCompiled - hiddenInHost);
+                }
+            }
+
             const res = await this.retrieveAndAssemble({
                 queryText,
                 recentMessages: chat.slice(-2),
-                allMessages: chat
+                allMessages: chat,
+                compiledThrough: effectiveCompiledThrough
             });
 
             this.lastInspection = res.inspection;

@@ -377,25 +377,31 @@ export function selectFactsForInjection(bullets, {
 
 function classifyPrunableOrder(heading = '') {
     const h = String(heading || '').trim();
-    // 核心保底小节：绝不优先裁剪，防止尾部「未兑现约定」或头部「当前状态」被硬切丢失
-    if (/^(?:核心设定|当前状态|状态|未兑现约定|秘密|非事实记录|认知边界|基础档案|基本信息)$/.test(h)) {
+    // 铁板核心保底小节：仅核心设定与当前状态永不瘦身（合计约 300~450 tok）
+    if (/^(?:核心设定|当前状态|状态|基础档案|基本信息)$/.test(h)) {
         return 0;
     }
-    // 1. 最优先瘦身：长篇历史/历程/事件记录
-    if (/过往|历程|历史|履历|年表|时间线|归档|往事|事件/.test(h)) return 1;
-    // 2. 次优先瘦身：已知事实（虽然已经挑过 maxFacts，但高预算下仍可能很胖）
-    if (h === '已知事实') return 2;
-    // 3. 再次瘦身：人际关系（840 楼大档常达数十条）
-    if (/人际|关系|关联|社交/.test(h)) return 3;
-    // 4. 其他一般小节
-    return 4;
+    // 1. 最优先瘦身：长篇历史/历程/归档 与 非事实记录（梦境/传言/谣言）
+    if (/过往|历程|历史|履历|年表|时间线|归档|往事|事件|非事实记录/.test(h)) return 1;
+    // 2. 次优先瘦身：角色页内冗余的旧约定列表（主通道已有 loops.json 精准筛选活跃待办）
+    if (h === '未兑现约定') return 2;
+    // 3. 再次瘦身：多条累积的认知边界与秘密（按与本轮相关性和最新楼层精选）
+    if (h === '认知边界' || h === '秘密') return 3;
+    // 4. 已知事实（已经过 selectFactsForInjection 精选，超预算时继续淘汰低分旧条）
+    if (h === '已知事实') return 4;
+    // 5. 人际关系（保留当前焦点人物与本轮相关角色）
+    if (/人际|关系|关联|社交/.test(h)) return 5;
+    // 6. 其他一般小节
+    return 6;
 }
 
 function minKeepForPrunableOrder(order) {
-    if (order === 1) return 2;
-    if (order === 2) return 3;
-    if (order === 3) return 4;
-    return 2;
+    if (order === 1) return 1; // 过往历程 / 非事实记录最少保底 1 条
+    if (order === 2) return 2; // 未兑现约定最少保底 2 条
+    if (order === 3) return 2; // 认知边界 / 秘密最少保底 2 条
+    if (order === 4) return 3; // 已知事实最少保底 3 条
+    if (order === 5) return 3; // 人际关系最少保底 3 条
+    return 1;
 }
 
 function scorePruneBullet(bullet, idx, total, { queryTerms = [], focusNames = [] } = {}) {
@@ -489,17 +495,19 @@ export function renderPageForInjection(markdown, {
         const body = (sec.content || '').trim();
         if (!body) continue;
 
-        // 秘密小节严格遵循 GM 伏笔模式 / 严格 POV 模式
+        // 秘密小节严格遵循 GM 伏笔模式 / 严格 POV 模式（长档多条秘密超预算时可按相关性+最新楼层智能瘦身）
         if (sec.heading === '秘密') {
             if (secretMode === 'pov') {
                 continue; // 严格 POV 模式物理剥离
             }
+            const secretBullets = parseSectionBullets(body).map((b) => stripCiteSuffix(b));
             sectionBlocks.push({
                 heading: sec.heading,
                 headerLines: ['#### 秘密', '[叙事层机密：角色本人尚不知情，严禁在台词或心理中直接说破]'],
-                bullets: null,
-                rawBody: stripCiteSuffix(body),
-                prunableOrder: 0
+                bullets: secretBullets.length >= 2 ? secretBullets : null,
+                origBulletCount: secretBullets.length,
+                rawBody: secretBullets.length >= 2 ? '' : stripCiteSuffix(body),
+                prunableOrder: classifyPrunableOrder('秘密')
             });
             continue;
         }
@@ -509,14 +517,16 @@ export function renderPageForInjection(markdown, {
             continue;
         }
 
-        // 非事实记录强标注
+        // 非事实记录强标注（多条旧梦境/传言超预算时优先瘦身，保留最相关或最新条目）
         if (sec.heading === '非事实记录') {
+            const nfBullets = parseSectionBullets(body).map((b) => stripCiteSuffix(b));
             sectionBlocks.push({
                 heading: sec.heading,
                 headerLines: ['#### 非事实记录', '[非客观事实：梦境/臆想/谎言/传言，严禁当作真实发生过的事件引用]'],
-                bullets: null,
-                rawBody: stripCiteSuffix(body),
-                prunableOrder: 0
+                bullets: nfBullets.length >= 2 ? nfBullets : null,
+                origBulletCount: nfBullets.length,
+                rawBody: nfBullets.length >= 2 ? '' : stripCiteSuffix(body),
+                prunableOrder: classifyPrunableOrder('非事实记录')
             });
             continue;
         }
@@ -553,26 +563,28 @@ export function renderPageForInjection(markdown, {
                     bullets: cleanList,
                     origBulletCount: cleanList.length,
                     rawBody: '',
-                    prunableOrder: 2
+                    prunableOrder: classifyPrunableOrder('已知事实')
                 });
             }
             continue;
         }
 
         if (isChar && sec.heading === '未兑现约定') {
+            const promiseBullets = parseSectionBullets(body).map((b) => stripCiteSuffix(b));
             sectionBlocks.push({
                 heading: sec.heading,
                 headerLines: ['#### 未兑现约定（尚未兑现的承诺与小约定）'],
-                bullets: null,
-                rawBody: body,
-                prunableOrder: 0
+                bullets: promiseBullets.length >= 3 ? promiseBullets : null,
+                origBulletCount: promiseBullets.length,
+                rawBody: promiseBullets.length >= 3 ? '' : body,
+                prunableOrder: classifyPrunableOrder('未兑现约定')
             });
             continue;
         }
 
         const prunableOrder = classifyPrunableOrder(sec.heading);
         const parsedBullets = prunableOrder > 0 ? parseSectionBullets(body) : [];
-        if (prunableOrder > 0 && parsedBullets.length >= 3) {
+        if (prunableOrder > 0 && parsedBullets.length >= 2) {
             const cleanBullets = parsedBullets.map((b) => stripCiteSuffix(b));
             sectionBlocks.push({
                 heading: sec.heading,
@@ -670,6 +682,55 @@ export function renderPageForInjection(markdown, {
         if (prunedSections.length > 0) {
             trimmedBy = 'smart_prune';
         }
+
+        // 二阶段紧凑瘦身：若第一轮常规保底后仍超预算（例如均衡 6k 预算同时召回 5 位超胖角色，每人仅分到 ~1100 tok），
+        // 按优先级先折叠整节低优先次要小节（非事实/过往历程/旧约定/认知边界/秘密），再进一步收紧人际关系与已知事实，
+        // 把有限空间留给核心设定、当前状态与最相关条目，彻底避免落入生硬的尾部硬截断。
+        if (estimateTokens(rendered) > effectiveTokenBudget) {
+            const tightBlocks = sectionBlocks
+                .filter((b) => b.prunableOrder > 0)
+                .sort((a, b) => a.prunableOrder - b.prunableOrder);
+
+            for (const blk of tightBlocks) {
+                if (estimateTokens(rendered) <= effectiveTokenBudget) break;
+                // 梯队 1~3（非事实/过往历程/冗余旧约定/认知边界/秘密）在极紧凑预算下允许整节让位
+                if (blk.prunableOrder <= 3) {
+                    const prevTotal = blk.origBulletCount || (Array.isArray(blk.bullets) ? blk.bullets.length : 1);
+                    blk.bullets = [];
+                    blk.rawBody = '';
+                    blk.headerLines = [];
+                    blk.pruneNote = '';
+                    const existRec = prunedSections.find((p) => p.heading === blk.heading);
+                    if (existRec) existRec.kept = 0;
+                    else prunedSections.push({ heading: blk.heading, kept: 0, total: prevTotal });
+                    rendered = assembleAll();
+                    trimmedBy = 'smart_prune';
+                } else if (Array.isArray(blk.bullets) && blk.bullets.length > 1) {
+                    // 梯队 4~5（已知事实 / 人际关系）在紧凑模式下压至最少 1~2 条最相关条目
+                    const hardMin = blk.heading === '已知事实' ? 2 : 1;
+                    const origCount = blk.origBulletCount || blk.bullets.length;
+                    const scored = blk.bullets.map((text, idx) => ({
+                        idx,
+                        text,
+                        score: scorePruneBullet(text, idx, blk.bullets.length, { queryTerms, focusNames: otherFocus })
+                    }));
+                    const dropOrder = scored.slice().sort((a, b) => a.score - b.score);
+                    const dropped = new Set();
+                    for (const item of dropOrder) {
+                        if (estimateTokens(rendered) <= effectiveTokenBudget || (blk.bullets.length - dropped.size) <= hardMin) break;
+                        dropped.add(item.idx);
+                        blk.bullets = scored.filter((it) => !dropped.has(it.idx)).map((it) => it.text);
+                        blk.pruneNote = `（单页预算智能精简：保留最相关与最新 ${blk.bullets.length}/${origCount} 条）`;
+                        rendered = assembleAll();
+                    }
+                    const existRec = prunedSections.find((p) => p.heading === blk.heading);
+                    if (existRec) existRec.kept = blk.bullets.length;
+                    else prunedSections.push({ heading: blk.heading, kept: blk.bullets.length, total: origCount });
+                    trimmedBy = 'smart_prune';
+                }
+            }
+        }
+
         if (estimateTokens(rendered) > effectiveTokenBudget) {
             rendered = truncateByTokens(rendered, effectiveTokenBudget);
             trimmedBy = 'hard_truncate';

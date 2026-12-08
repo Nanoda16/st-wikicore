@@ -508,28 +508,53 @@ export class ReadPipeline {
         let recalledEntries = ordered.map((cand) => renderOneCandidate(cand, { maxTokenBudget: 0, dedupSet: injectedFactKeys }));
         const initialSumTokens = recalledEntries.reduce((acc, e) => acc + estimateTokens(e.renderedText), 0);
 
-        // 第二遍：仅当全部入选页面合计确实会吃爆动态召回总预算（且多页并存）时，才对超份额胖页启动按比例防霸占瘦身，
-        // 避免单个超胖背景角色挤死后续向量/决策命中页与未了之事。
+        // 第二遍：仅当全部入选页面合计确实会吃爆动态召回总预算（且多页并存）时，才按权重为超份额胖页分配公平预算并走智能瘦身，
+        // 确保全部入选页面与「未了之事 / 原话引文」总和稳稳落在 recallBudget 内，避免末页落入尾部硬截断或被整体丢弃。
         if (ordered.length >= 2 && initialSumTokens + 450 > recallBudgetTotal) {
-            const fairShare = Math.floor((recallBudgetTotal - 450) / Math.max(2, ordered.length));
+            const reserveForMeta = Math.min(450, Math.floor(recallBudgetTotal * 0.12));
+            const availForPages = Math.max(600, recallBudgetTotal - reserveForMeta);
+            const weights = ordered.map((c) => {
+                const isDirect = directHitIds.has(c.pageId);
+                if (c.category === 'character' && isDirect && retrospectiveQuery) return 2.2;
+                return c.priorityTier === 1 ? 1.35 : 1.0;
+            });
+            const totalWeight = weights.reduce((a, b) => a + b, 0) || 1;
+            // 把本身就很短、用不满份额的页面余量让渡给真正需要空间的胖页
+            const rawNeeds = recalledEntries.map((e) => estimateTokens(e.renderedText));
+            const caps = ordered.map((c, idx) => {
+                const baseCharBudget = c.charTokenBudget || 1600;
+                const share = Math.max(500, Math.floor((availForPages * weights[idx]) / totalWeight));
+                return Math.min(baseCharBudget, share);
+            });
+            let surplus = 0;
+            const hungryIdx = [];
+            for (let i = 0; i < ordered.length; i++) {
+                if (rawNeeds[i] < caps[i]) {
+                    surplus += (caps[i] - rawNeeds[i]);
+                } else {
+                    hungryIdx.push(i);
+                }
+            }
+            if (surplus > 80 && hungryIdx.length > 0) {
+                const bonusEach = Math.floor(surplus / hungryIdx.length);
+                for (const i of hungryIdx) {
+                    const baseCharBudget = ordered[i].charTokenBudget || 1600;
+                    caps[i] = Math.min(baseCharBudget, caps[i] + bonusEach);
+                }
+            }
+
             const rerunDedup = new Set();
             recalledEntries = ordered.map((cand, idx) => {
-                const prev = recalledEntries[idx];
                 const isDirectFocus = directHitIds.has(cand.pageId);
-                const isTier1Focus = cand.priorityTier === 1;
-                const baseCharBudget = cand.charTokenBudget || 1600;
                 const isRetroFocus = cand.category === 'character' && isDirectFocus && retrospectiveQuery;
                 if (isRetroFocus) {
                     return renderOneCandidate(cand, { maxTokenBudget: 0, dedupSet: rerunDedup });
                 }
-                const maxTokenBudget = isTier1Focus
-                    ? Math.max(1200, Math.min(baseCharBudget, Math.round(recallBudgetTotal * 0.44)))
-                    : Math.max(800, Math.min(baseCharBudget, Math.max(fairShare, Math.round(recallBudgetTotal * 0.28))));
-                // 若本页本来就不超份额，仍按原样重渲染以保持去重一致
-                if (estimateTokens(prev.renderedText) <= maxTokenBudget) {
+                const cap = caps[idx];
+                if (rawNeeds[idx] <= cap) {
                     return renderOneCandidate(cand, { maxTokenBudget: 0, dedupSet: rerunDedup });
                 }
-                return renderOneCandidate(cand, { maxTokenBudget, dedupSet: rerunDedup });
+                return renderOneCandidate(cand, { maxTokenBudget: cap, dedupSet: rerunDedup });
             });
         }
 

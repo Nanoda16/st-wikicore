@@ -3259,6 +3259,82 @@ async function run() {
         console.log('[v1.3.0-RealBench] alias stopword + RRF gate + Gemini Decisions priority selection tests passed');
     }
 
+    // 24. 按小节优先级智能瘦身（保住尾部未兑现约定）、高预算不误压单页与缺失 _meta 自动自愈
+    {
+        const longHistory = [];
+        for (let i = 1; i <= 35; i++) {
+            longHistory.push(`- [F${i * 10}] 在青石镇市集日常采购灵草与练剑记录第${i}次，顺便巡查外门弟子课业进度。`);
+        }
+        longHistory.splice(10, 0, '- [F105] 在北麓冰窟用玄铁残剑斩断寒玉封印，救出被困同门并收下冰魄令牌。');
+        const fatCharMd = [
+            '---',
+            'title: 顾长歌',
+            'category: character',
+            'tier: core',
+            'summary: 外门首席剑修',
+            '---',
+            '## 核心设定',
+            '- 出身寒门，性格沉稳护短。',
+            '',
+            '## 当前状态',
+            '- 状态：正在宗门剑坪闭关修养。',
+            '',
+            '## 过往历程',
+            ...longHistory,
+            '',
+            '## 未兑现约定',
+            '- [lp-99][F400] 答应秋分之夜陪主角共赴望月台赏剑。'
+        ].join('\n');
+
+        const metaOut = {};
+        const smartRendered = renderPageForInjection(fatCharMd, {
+            userQuery: '北麓冰窟的冰魄令牌是怎么拿到的？',
+            characterTiers: { core: { label: '核心人物', tokenBudget: 500, maxFacts: 12, foldFacts: 36 } },
+            metaOut
+        });
+        assert.equal(metaOut.trimmedBy, 'smart_prune', '超单页预算时应优先走按小节智能瘦身而非尾部硬截断');
+        assert.ok(metaOut.prunedSections.some((s) => s.heading === '过往历程'), '应优先瘦身「过往历程」长列表');
+        assert.ok(smartRendered.includes('答应秋分之夜陪主角共赴望月台赏剑'), '智能瘦身必须完整保住尾部的「未兑现约定」不被硬切');
+        assert.ok(smartRendered.includes('冰魄令牌'), '智能瘦身应优先保留与本轮提问高度相关的历史条目');
+        assert.ok(smartRendered.includes('出身寒门，性格沉稳护短'), '智能瘦身必须保住「核心设定」');
+        assert.ok(estimateTokens(smartRendered) <= 500, '智能瘦身后总 token 不得超过单页预算');
+
+        // 缺失 _meta 元文件自动自愈补建测试
+        const noMetaFiles = {
+            'wiki/characters/甲角色.md': [
+                '---',
+                'title: 甲角色',
+                'category: character',
+                'summary: 测试老档角色',
+                '---',
+                '## 核心设定',
+                '- 测试设定'
+            ].join('\n')
+        };
+        const healed = await mergeChangeset({
+            currentFiles: noMetaFiles,
+            changeset: {
+                story_time: { start: '第1日', end: '第1日晚' },
+                locations: ['青石镇'],
+                active_cast: ['甲角色'],
+                episode_summary: '测试缺失 _meta 自动补建。',
+                events: [{ floor: 12, summary: '甲角色抵达青石镇', actors: ['甲角色'], witnesses: ['甲角色'], reality: 'fact' }],
+                foreshadowing_ops: []
+            },
+            rawRelPath: 'raw/chats/f0001-0020.md',
+            rawMarkdown: '原文',
+            floorRange: [1, 20],
+            settings: {}
+        });
+        const hFiles = healed.nextFiles || healed.files || {};
+        assert.ok(hFiles['wiki/_meta/canon.md'], '缺失时应自动补建 wiki/_meta/canon.md');
+        assert.ok(hFiles['wiki/_meta/state.md'] && hFiles['wiki/_meta/state.md'].includes('青石镇'), '缺失时应自动补建并写入 wiki/_meta/state.md');
+        assert.ok(hFiles['wiki/_meta/timeline.md'] && hFiles['wiki/_meta/timeline.md'].includes('抵达青石镇'), '缺失时应自动补建并写入 wiki/_meta/timeline.md');
+        assert.ok(hFiles['wiki/_meta/foreshadowing.md'], '缺失时应自动补建 wiki/_meta/foreshadowing.md');
+
+        console.log('[v1.3.0-SmartPrune] section-aware smart pruning + _meta auto-heal tests passed');
+    }
+
     vaultManager.dispose();
     console.log('[M2] ALL PIPELINE & ANTI-HALLUCINATION TESTS PASSED ✓');
 }

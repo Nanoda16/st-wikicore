@@ -460,27 +460,18 @@ export class ReadPipeline {
         // 后续角色自动把 maxFacts 名额留给自己的独有事件，避免重复消耗 Token。
         const injectedFactKeys = new Set();
         const recallBudgetTotal = Math.max(200, Number(inj.recallBudget ?? 6000));
-        const recalledEntries = ordered.map((cand) => {
+        const renderOneCandidate = (cand, { maxTokenBudget = 0, dedupSet = injectedFactKeys } = {}) => {
             const rawMd = selectedFiles[cand.relPath] || '';
             const archiveRel = cand.category === 'character' && cand.relPath.endsWith('.md')
                 ? cand.relPath.replace(/\.md$/, '-archive.md')
                 : '';
             const archiveMd = archiveRel ? (selectedFiles[archiveRel] || '') : '';
-            // 本轮亲口点名角色在触发盘点/历史回溯提问时，弹性放宽单页预算；
-            // 多页并存时给常规单页设防霸占上限，防止单个超胖核心角色页吃光总预算，饿死向量/决策命中页与未了之事。
             const isDirectFocus = directHitIds.has(cand.pageId);
-            const isTier1Focus = cand.priorityTier === 1;
             const baseCharBudget = cand.charTokenBudget || 1600;
             const tokenBudgetOverride = (cand.category === 'character' && isDirectFocus && retrospectiveQuery)
                 ? Math.max(baseCharBudget, Math.min(Math.round(recallBudgetTotal * 0.7), Math.max(baseCharBudget, 4200)))
                 : 0;
-            let maxTokenBudget = 0;
-            if (!tokenBudgetOverride && ordered.length >= 2) {
-                const fairShare = Math.floor((recallBudgetTotal - 450) / Math.max(2, ordered.length));
-                maxTokenBudget = isTier1Focus
-                    ? Math.max(1200, Math.min(baseCharBudget, Math.round(recallBudgetTotal * 0.44)))
-                    : Math.max(800, Math.min(baseCharBudget, Math.max(fairShare, Math.round(recallBudgetTotal * 0.28))));
-            }
+            const metaOut = {};
             const renderedText = renderPageForInjection(rawMd, {
                 secretMode: inj.secretMode || 'gm',
                 maxFactsPerCharacter: Number(inj.maxFactsPerCharacter ?? 8),
@@ -490,18 +481,57 @@ export class ReadPipeline {
                 factQuery: combinedQuery,
                 focusNames,
                 archiveMarkdown: archiveMd,
-                excludeFactKeys: injectedFactKeys,
+                excludeFactKeys: dedupSet,
                 tokenBudgetOverride,
-                maxTokenBudget
+                maxTokenBudget,
+                metaOut
             });
-            const charBudgetTruncated = renderedText.endsWith('…（已按预算截断）');
+            const charBudgetTruncated = metaOut.trimmedBy === 'hard_truncate' || renderedText.endsWith('…（已按预算截断）');
+            const effectiveBudget = metaOut.effectiveTokenBudget || tokenBudgetOverride || cand.charTokenBudget || 0;
+            const usedFairShare = Boolean(maxTokenBudget > 0 && effectiveBudget === maxTokenBudget && (!cand.charTokenBudget || maxTokenBudget < (tokenBudgetOverride || cand.charTokenBudget)));
             return {
                 ...cand,
-                charTokenBudget: tokenBudgetOverride || cand.charTokenBudget,
+                charTokenBudget: effectiveBudget || cand.charTokenBudget,
+                configuredCharBudget: tokenBudgetOverride || cand.charTokenBudget || 0,
+                rawTokens: metaOut.rawTokens || estimateTokens(renderedText),
+                trimmedBy: metaOut.trimmedBy || (charBudgetTruncated ? 'hard_truncate' : 'none'),
+                prunedSections: metaOut.prunedSections || [],
+                budgetCapReason: metaOut.trimmedBy && metaOut.trimmedBy !== 'none'
+                    ? (usedFairShare ? 'fair_share' : 'tier_budget')
+                    : '',
                 charBudgetTruncated,
                 renderedText
             };
-        });
+        };
+
+        // 第一遍：先按用户自己设置的单页预算完整渲染（总预算宽裕时绝不额外压低单页上限）
+        let recalledEntries = ordered.map((cand) => renderOneCandidate(cand, { maxTokenBudget: 0, dedupSet: injectedFactKeys }));
+        const initialSumTokens = recalledEntries.reduce((acc, e) => acc + estimateTokens(e.renderedText), 0);
+
+        // 第二遍：仅当全部入选页面合计确实会吃爆动态召回总预算（且多页并存）时，才对超份额胖页启动按比例防霸占瘦身，
+        // 避免单个超胖背景角色挤死后续向量/决策命中页与未了之事。
+        if (ordered.length >= 2 && initialSumTokens + 450 > recallBudgetTotal) {
+            const fairShare = Math.floor((recallBudgetTotal - 450) / Math.max(2, ordered.length));
+            const rerunDedup = new Set();
+            recalledEntries = ordered.map((cand, idx) => {
+                const prev = recalledEntries[idx];
+                const isDirectFocus = directHitIds.has(cand.pageId);
+                const isTier1Focus = cand.priorityTier === 1;
+                const baseCharBudget = cand.charTokenBudget || 1600;
+                const isRetroFocus = cand.category === 'character' && isDirectFocus && retrospectiveQuery;
+                if (isRetroFocus) {
+                    return renderOneCandidate(cand, { maxTokenBudget: 0, dedupSet: rerunDedup });
+                }
+                const maxTokenBudget = isTier1Focus
+                    ? Math.max(1200, Math.min(baseCharBudget, Math.round(recallBudgetTotal * 0.44)))
+                    : Math.max(800, Math.min(baseCharBudget, Math.max(fairShare, Math.round(recallBudgetTotal * 0.28))));
+                // 若本页本来就不超份额，仍按原样重渲染以保持去重一致
+                if (estimateTokens(prev.renderedText) <= maxTokenBudget) {
+                    return renderOneCandidate(cand, { maxTokenBudget: 0, dedupSet: rerunDedup });
+                }
+                return renderOneCandidate(cand, { maxTokenBudget, dedupSet: rerunDedup });
+            });
+        }
 
         // 路 4：未了之事通道（优先走统一状态账本 loops.json，含年龄标尺与近期已完结反向提醒；无账本时回退 foreshadowing.md）
         if (loopsJson) {

@@ -209,8 +209,60 @@ export function createInjectionTab(app) {
         inspectSec.className = 'wc-section';
         const effectiveRecallBudget = viewInspect?.recallBudget || inj.recallBudget;
         const droppedHits = Array.isArray(viewInspect?.droppedHits) ? viewInspect.droppedHits : [];
-        const hasRecallTrunc = Boolean(droppedHits.length > 0 || (viewInspect?.hits || []).some((h) => h.truncatedBy === 'recallBudget'));
-        const hasCharTrunc = Boolean((viewInspect?.hits || []).some((h) => h.truncatedBy === 'charTokenBudget' || h.charBudgetTruncated));
+        const allViewHits = Array.isArray(viewInspect?.hits) ? viewInspect.hits : [];
+        const recallTruncHits = allViewHits.filter((h) => h.truncatedBy === 'recallBudget');
+        const smartPrunedHits = allViewHits.filter((h) => h.trimmedBy === 'smart_prune' || h.truncatedBy === 'charSmartPrune');
+        const hardTruncHits = allViewHits.filter((h) => h.trimmedBy === 'hard_truncate' || h.truncatedBy === 'charTokenBudget' || h.charBudgetTruncated);
+        const hasRecallTrunc = Boolean(droppedHits.length > 0 || recallTruncHits.length > 0);
+        const hasCharTrim = Boolean(smartPrunedHits.length > 0 || hardTruncHits.length > 0);
+
+        const formatTrimDetail = (h) => {
+            const rawT = Number(h.rawTokens || 0);
+            const curT = Number(h.tokens || 0);
+            const capT = Number(h.charTokenBudget || 0);
+            const reasonText = h.budgetCapReason === 'fair_share'
+                ? `总预算吃紧触发防霸占分摊上限 ${capT} tok`
+                : `触及${h.charTierLabel || '人物'}单页上限 ${capT} tok`;
+            const secText = Array.isArray(h.prunedSections) && h.prunedSections.length > 0
+                ? `，精简了 ${h.prunedSections.map((s) => `${s.heading}(留${s.kept}/${s.total}条)`).join('、')}`
+                : '';
+            const rawPart = rawT > curT ? `原 ${rawT} → ${curT} tok` : `${curT} tok`;
+            return `${h.title}（${rawPart}，${reasonText}${secText}）`;
+        };
+
+        const trimNoticeLines = [];
+        if (hasRecallTrunc) {
+            const droppedNames = droppedHits.map((d) => `${d.title}(${d.tokens}t)`).join('、');
+            const clipNames = recallTruncHits.map((h) => `${h.title}(截为${h.tokens}t)`).join('、');
+            const detail = [
+                clipNames ? `末页被截断：${clipNames}` : '',
+                droppedNames ? `未装下被丢弃：${droppedNames}` : ''
+            ].filter(Boolean).join('；');
+            trimNoticeLines.push(`动态召回触及总预算上限 ${effectiveRecallBudget} tok${detail ? `（${detail}）` : ''}，可在下方高级预算调大「动态召回预算」。`);
+        }
+        if (smartPrunedHits.length > 0) {
+            trimNoticeLines.push(`已智能瘦身（完整保留核心设定、当前状态与未兑现约定）：${smartPrunedHits.map(formatTrimDetail).join('；')}。`);
+        }
+        if (hardTruncHits.length > 0) {
+            trimNoticeLines.push(`触及尾部硬截断：${hardTruncHits.map(formatTrimDetail).join('；')}。`);
+        }
+        const isAlreadyMaxPreset = effectiveRecallBudget >= 64000;
+        const trimAdvice = isAlreadyMaxPreset
+            ? '当前已开启高预算档位，如需放宽单页容量，请展开下方「高级：上下文预算、人物分级与待办休眠跨度」继续调大对应人物单页上限，或对超长角色做一次归档压缩。'
+            : '可点上方「高预算拉满」，或在下方高级预算中单独调大对应项。';
+
+        const renderHitBadge = (h) => {
+            if (h.truncatedBy === 'recallBudget') return ' <span class="wc-tag wc-tag-danger">总预算截断</span>';
+            if (h.trimmedBy === 'hard_truncate' || h.charBudgetTruncated) return ' <span class="wc-tag wc-tag-danger">尾部截断</span>';
+            if (h.trimmedBy === 'smart_prune' || h.truncatedBy === 'charSmartPrune') return ' <span class="wc-tag wc-tag-warn">智能瘦身</span>';
+            return '';
+        };
+
+        const renderHitTokenCell = (h) => {
+            const cap = h.charTokenBudget ? ` / ${h.charTokenBudget}` : '';
+            const rawExtra = h.rawTokens && h.rawTokens > h.tokens ? ` <span class="wc-muted">(原${h.rawTokens})</span>` : '';
+            return `${h.tokens}${cap}${rawExtra}`;
+        };
 
         inspectSec.innerHTML = `
             <div class="wc-section-head">
@@ -266,23 +318,25 @@ export function createInjectionTab(app) {
                             : ''}
                     </div>
                 ` : ''}
-                ${(hasRecallTrunc || hasCharTrunc) ? `
-                    <div class="wc-callout wc-callout-warn" style="margin:6px 0;">
-                        <strong>检测到预算截断：</strong>${hasRecallTrunc ? `动态召回触及上限（${effectiveRecallBudget} tok）` : ''}${hasCharTrunc ? ' 部分人物触及单页上限' : ''}，可点上方「高预算拉满」或在下方高级预算中调大。
+                ${(hasRecallTrunc || hasCharTrim) ? `
+                    <div class="wc-callout ${hardTruncHits.length > 0 || hasRecallTrunc ? 'wc-callout-warn' : ''}" style="margin:6px 0;font-size:12.5px;line-height:1.55;">
+                        <strong>${hardTruncHits.length > 0 || hasRecallTrunc ? '预算截断明细：' : '单页预算智能瘦身：'}</strong>
+                        ${trimNoticeLines.map((line) => `<div>${esc(line)}</div>`).join('')}
+                        <div class="wc-muted" style="margin-top:4px;">${esc(trimAdvice)}</div>
                     </div>
                 ` : ''}
                 <div class="wc-table-wrap" tabindex="0" role="region" aria-label="命中页面列表">
                     <table class="wc-table">
                         <thead>
-                            <tr><th>命中词条</th><th>分类</th><th>命中原因</th><th>Token / 预算</th></tr>
+                            <tr><th>命中词条</th><th>分类</th><th>命中原因</th><th>Token / 生效上限</th></tr>
                         </thead>
                         <tbody>
-                            ${viewInspect.hits.map((h) => `
+                            ${allViewHits.map((h) => `
                                 <tr>
-                                    <td data-label="命中词条" style="font-weight:600;">${esc(h.title)}${h.charTierLabel ? ` <span class="wc-tag">${esc(h.charTierLabel)}</span>` : ''}</td>
+                                    <td data-label="命中词条" style="font-weight:600;">${esc(h.title)}${h.charTierLabel ? ` <span class="wc-tag">${esc(h.charTierLabel)}</span>` : ''}${renderHitBadge(h)}</td>
                                     <td data-label="分类">${esc(h.category)}</td>
                                     <td data-label="命中原因">${esc((h.reasons || []).join(' + '))}</td>
-                                    <td data-label="Token" class="wc-mono">${h.tokens}${h.charTokenBudget ? ` / ${h.charTokenBudget}` : ''}</td>
+                                    <td data-label="Token" class="wc-mono">${renderHitTokenCell(h)}</td>
                                 </tr>
                             `).join('') || '<tr><td colspan="4" class="wc-muted">无动态召回词条</td></tr>'}
                         </tbody>

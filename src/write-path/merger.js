@@ -321,13 +321,93 @@ export async function mergeChangeset({
         return { name, pid, relPath, page: parsedCache.get(relPath) };
     };
 
-    const loadExistingMeta = (relPath, fallbackTitle) => {
-        if (!nextFiles[relPath]) return null;
+    const hasExistingWikiPages = Object.keys(nextFiles).some((p) => p.startsWith('wiki/'));
+    const buildMetaFallbackTemplate = (relPath, fallbackTitle) => {
+        if (relPath === 'wiki/_meta/state.md') {
+            return {
+                frontmatter: {
+                    title: fallbackTitle || '当前场景状态快照',
+                    category: '_meta',
+                    summary: '当前剧情时间、地点与在场人物',
+                    aliases: ['state', '当前状态'],
+                    tags: ['_meta', 'state'],
+                    updated_through: 0
+                },
+                intro: '',
+                sections: [
+                    { heading: '当前时间与地点', locked: false, content: '' },
+                    { heading: '当前在场角色', locked: false, content: '' },
+                    { heading: '进行中事件', locked: false, content: '' }
+                ]
+            };
+        }
+        if (relPath === 'wiki/_meta/timeline.md') {
+            return {
+                frontmatter: {
+                    title: fallbackTitle || '编年史时间线',
+                    category: '_meta',
+                    summary: '按楼层与剧情时间推进的关键事件索引',
+                    tags: ['_meta', 'timeline'],
+                    updated_through: 0
+                },
+                intro: '',
+                sections: [{ heading: '事件年表', locked: false, content: '' }]
+            };
+        }
+        if (relPath === 'wiki/_meta/foreshadowing.md') {
+            return {
+                frontmatter: {
+                    title: fallbackTitle || '伏笔与未解悬念追踪',
+                    category: '_meta',
+                    summary: '尚未回收的伏笔与已揭晓线索',
+                    tags: ['_meta', 'foreshadowing'],
+                    updated_through: 0
+                },
+                intro: '',
+                sections: [
+                    { heading: '未回收伏笔', locked: false, content: '' },
+                    { heading: '已回收伏笔', locked: false, content: '' }
+                ]
+            };
+        }
+        if (relPath === 'wiki/_meta/canon.md') {
+            return {
+                frontmatter: {
+                    title: fallbackTitle || '世界观核心铁律',
+                    category: '_meta',
+                    summary: '本局故事的不可违背世界观与视角纪律',
+                    aliases: ['canon', '世界观'],
+                    tags: ['_meta', 'canon'],
+                    updated_through: 0
+                },
+                intro: '',
+                sections: [
+                    { heading: '核心世界观', locked: false, content: '- 随剧情与人物档案自动维护。' },
+                    { heading: '不可违背铁律', locked: false, content: '- 严禁让未在场角色自动获知私密事件。\n- 梦境、臆想、传言与谎言绝不作为客观事实引用。' }
+                ]
+            };
+        }
+        return null;
+    };
+
+    const loadExistingMeta = (relPath, fallbackTitle, { autoHeal = true } = {}) => {
+        if (!nextFiles[relPath]) {
+            // 若存档已有其他词条却意外缺失核心 _meta 元文件（例如外部整理导入误删），自动按标准模板自愈补建
+            if (!autoHeal || !hasExistingWikiPages) return null;
+            const tpl = buildMetaFallbackTemplate(relPath, fallbackTitle);
+            if (!tpl) return null;
+            parsedCache.set(relPath, tpl);
+            return tpl;
+        }
         if (!parsedCache.has(relPath)) {
             parsedCache.set(relPath, parsePageMarkdown(nextFiles[relPath], { title: fallbackTitle, category: '_meta' }));
         }
         return parsedCache.get(relPath);
     };
+    // 老档缺失 canon.md 时静默自愈补建一份基础常驻铁律，避免 L0 常驻快照长期为 0 token
+    if (hasExistingWikiPages && !nextFiles['wiki/_meta/canon.md']) {
+        loadExistingMeta('wiki/_meta/canon.md', '世界观核心铁律', { autoHeal: true });
+    }
 
     // 1. 处理 new_entities（跳过黑名单，地点自动做一级主地点粒度收敛，已存在则合并别名）
     for (const ne of changeset.new_entities || []) {

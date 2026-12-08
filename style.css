@@ -494,7 +494,7 @@ dialog.wc-workspace [hidden]:not([hidden="until-found"]),
 
 .wc-metric-val {
     font-family: var(--wc-mono);
-    font-size: 18px;
+    font-size: clamp(13.5px, 3.6vw, 18px);
     font-weight: 600;
     letter-spacing: -0.02em;
     overflow: hidden;

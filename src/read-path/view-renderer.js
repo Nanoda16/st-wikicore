@@ -385,16 +385,23 @@ export function renderPageForInjection(markdown, {
     focusNames = [],
     archiveMarkdown = '',
     excludeFactKeys = null,
-    tokenBudgetOverride = 0
+    tokenBudgetOverride = 0,
+    maxTokenBudget = 0
 } = {}) {
     const parsed = parsePageMarkdown(markdown);
     const fm = parsed.frontmatter;
     const isChar = fm.category === 'character';
     const tierCfg = isChar ? resolveCharacterTierConfig(fm.tier, characterTiers, maxFactsPerCharacter) : null;
     const effectiveMaxFacts = tierCfg ? tierCfg.maxFacts : maxFactsPerCharacter;
-    const effectiveTokenBudget = tierCfg
+    let effectiveTokenBudget = tierCfg
         ? Math.max(tierCfg.tokenBudget, Number(tokenBudgetOverride) || 0)
         : (Number(tokenBudgetOverride) || 0);
+    const capBudget = Number(maxTokenBudget) || 0;
+    if (capBudget > 0) {
+        effectiveTokenBudget = effectiveTokenBudget > 0
+            ? Math.min(effectiveTokenBudget, capBudget)
+            : capBudget;
+    }
 
     let archiveBullets = [];
     if (isChar && archiveMarkdown) {

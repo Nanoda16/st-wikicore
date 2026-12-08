@@ -3157,6 +3157,108 @@ async function run() {
         console.log('[v1.3.0-Agent] context meter + auto/manual compact + custom maxRounds + abort tests passed');
     }
 
+    // 22. 仅导出 Wiki (.zip) 应按需跳过 raw/ Blob 读取且产出完整 ZIP
+    {
+        const { exportObsidianZipWithMeta } = await import('../src/storage/obsidian-zip.js');
+        const head = await vcs.getHeadCommit();
+        let readPathsCalled = false;
+        let readRawTouched = false;
+        const origReadTreePaths = vcs.readTreePaths.bind(vcs);
+        const origReadTreeFiles = vcs.readTreeFiles.bind(vcs);
+        vcs.readTreePaths = async (tree, paths) => {
+            readPathsCalled = true;
+            if ((paths || []).some((p) => String(p).startsWith('raw/'))) {
+                readRawTouched = true;
+            }
+            return origReadTreePaths(tree, paths);
+        };
+        vcs.readTreeFiles = async () => {
+            throw new Error('仅导出 Wiki 时不应触发全树 readTreeFiles');
+        };
+        try {
+            const wikiPack = await exportObsidianZipWithMeta(vcs, vaultManager, { includeRaw: false });
+            assert.equal(readPathsCalled, true, '仅导出 Wiki 应走 readTreePaths 按需读盘');
+            assert.equal(readRawTouched, false, '仅导出 Wiki 不应读取任何 raw/ Blob');
+            assert.ok(wikiPack.byteLength >= 22 && wikiPack.bytes[0] === 0x50 && wikiPack.bytes[1] === 0x4b, '仅导出 Wiki 必须生成合法 PK ZIP 字节');
+            assert.equal(wikiPack.rawCount, 0);
+            assert.ok(wikiPack.wikiCount >= 1);
+            assert.ok(Object.keys(head.tree || {}).some((p) => p.startsWith('raw/')) || wikiPack.wikiCount >= 1);
+        } finally {
+            vcs.readTreePaths = origReadTreePaths;
+            vcs.readTreeFiles = origReadTreeFiles;
+        }
+        console.log('[v1.3.0-Zip] wiki-only selective blob export test passed');
+    }
+
+    // 23. 长档实测回归：RRF 分数门控不误触发、泛化别名停用词拦截、Gemini Decisions 择优不截断核心实体
+    {
+        const { AliasMatcher } = await import('../src/read-path/alias-matcher.js');
+        const { evaluateDecisionGate, buildGeminiDecisionsPayload } = await import('../src/read-path/decision-router.js');
+
+        // 泛称停用词（如「少女」）不得作为别名误点名
+        const am = new AliasMatcher();
+        am.rebuild([
+            { page_id: 'alpha', title: '甲角色', category: 'character', aliases: ['少女', '月华剑客'] }
+        ]);
+        assert.equal(am.matchText('那位魔法少女去哪了').length, 0, '泛化 2 字称谓别名不得误触发点名');
+        assert.equal(am.matchText('月华剑客来了').length, 1, '正常专有别名应继续精准命中');
+
+        // 真实 wikicore.wasm 的 RRF fused_score (~0.03) 配高 bm25_score 不得被误判为「本地检索置信度低」
+        const noFalseLow = evaluateDecisionGate({
+            mode: 'auto',
+            userQuery: '今天天气不错，要不要去散步？',
+            directAliasHits: [{ pageId: 'a' }],
+            wasmHits: [{ page_id: 'a', bm25_score: 65.2, fused_score: 0.031 }, { page_id: 'b', bm25_score: 40.1, fused_score: 0.025 }]
+        });
+        assert.equal(noFalseLow.shouldTrigger, false, '高 BM25 低 RRF 标度下普通问句不得误触发决策模型');
+
+        // 「之前」+「那位」无直点名回忆追问应准确触发
+        const recallHit = evaluateDecisionGate({
+            mode: 'auto',
+            userQuery: '之前和那位高手对弈之后发生了什么？',
+            directAliasHits: [],
+            wasmHits: [{ page_id: 'a', bm25_score: 30, fused_score: 0.03 }]
+        });
+        assert.equal(recallHit.shouldTrigger, true, '中文「之前+那位」隐晦回忆问句应触发按需决策');
+
+        // buildGeminiDecisionsPayload 在超过 48 个实体时，priorityPageIds 与 core 角色不得被字母序截断
+        const manyPages = [];
+        for (let i = 0; i < 65; i++) {
+            manyPages.push({
+                id: `a_${String(i).padStart(2, '0')}`,
+                title: `A实体${i}`,
+                category: 'location',
+                summary: '普通地点',
+                frontmatter: { updated_through: 10 }
+            });
+        }
+        manyPages.push({
+            id: 'z_core_hero',
+            title: 'Z核心角色',
+            category: 'character',
+            summary: '核心角色',
+            frontmatter: { tier: 'core', updated_through: 800 }
+        });
+        manyPages.push({
+            id: 'z_prio_item',
+            title: 'Z关键道具',
+            category: 'item',
+            summary: '关键道具',
+            frontmatter: { updated_through: 20 }
+        });
+        const decPl = buildGeminiDecisionsPayload({
+            pagesList: manyPages,
+            priorityPageIds: ['z_prio_item'],
+            userQuery: '关键道具在哪',
+            maxEntities: 48
+        });
+        const covered = new Set(decPl.keyToPageId.values());
+        assert.equal(covered.has('z_prio_item'), true, '初筛优先实体必须纳入 Gemini Decisions 打分名单');
+        assert.equal(covered.has('z_core_hero'), true, '核心活跃角色不得因字母序靠后被截断');
+
+        console.log('[v1.3.0-RealBench] alias stopword + RRF gate + Gemini Decisions priority selection tests passed');
+    }
+
     vaultManager.dispose();
     console.log('[M2] ALL PIPELINE & ANTI-HALLUCINATION TESTS PASSED ✓');
 }

@@ -10,8 +10,8 @@ import { sha256HexSync } from '../storage/mini-vcs.js';
 import { callGeminiDecisions, chatCompletion } from '../write-path/api-client.js';
 import { computeMessageUid, sanitizeRpMessageForCompile } from '../write-path/extractor.js';
 
-const RECALL_CUE_RE = /还记得|记不记得|当初|当年|以前|上次|那次|答应过|承诺过|说过|留下的|怎么来的|真相|信物|暗号|原话|那件事|那个东西|那个人/;
-const DANGLING_PRONOUN_RE = /那个|那件|那把|那枚|那封|那块|那个人|她给的|他给的|她说的|他说的|那句话|这件事/;
+const RECALL_CUE_RE = /还记得|记不记得|当初|当年|以前|之前|上次|那次|答应过|承诺过|说过|留下的|怎么来的|真相|信物|暗号|原话|那件事|那个东西|那个人/;
+const DANGLING_PRONOUN_RE = /那个|那件|那把|那枚|那封|那块|那位|那个人|她给的|他给的|她说的|他说的|那句话|这件事/;
 const QUESTION_CUE_RE = /[？?]|吗$|呢$|什么|哪|谁|怎么|为何|为什么/;
 
 const MAX_CACHE_ENTRIES = 32;
@@ -58,15 +58,33 @@ export function evaluateDecisionGate({
     }
 
     // 信号 2：WASM 初筛置信度塌陷或分数极度平坦（且本身带有追问/回忆意图）
+    // 注意：wikicore.wasm 返回的 fused_score 是 RRF 倒数排名融合分（上限 ~0.033），必须优先以 bm25_score 判断真实词面置信度；
+    // 仅在外部桩测试未提供 bm25_score 时回退检查 fused_score。
     if (hasQuestion || hasRecallCue) {
-        const top1 = Number(wasmHits?.[0]?.fused_score || 0);
-        const top2 = Number(wasmHits?.[1]?.fused_score || 0);
-        if (wasmHits.length === 0 || top1 < 0.25) {
+        const hasBm25Field = wasmHits.length > 0 && wasmHits[0] != null && typeof wasmHits[0].bm25_score === 'number';
+        if (wasmHits.length === 0) {
             score += 2;
             reasons.push('本地检索置信度低');
-        } else if (top2 > 0 && (top1 - top2) / Math.max(0.001, top1) < 0.08) {
-            score += 1;
-            reasons.push('本地候选分歧接近');
+        } else if (hasBm25Field) {
+            const b1 = Number(wasmHits[0].bm25_score || 0);
+            const b2 = Number(wasmHits[1]?.bm25_score || 0);
+            if (b1 < 12) {
+                score += 2;
+                reasons.push('本地检索置信度低');
+            } else if (b2 > 0 && (b1 - b2) / Math.max(1, b1) < 0.08) {
+                score += 1;
+                reasons.push('本地候选分歧接近');
+            }
+        } else {
+            const top1 = Number(wasmHits?.[0]?.fused_score || 0);
+            const top2 = Number(wasmHits?.[1]?.fused_score || 0);
+            if (top1 < 0.25) {
+                score += 2;
+                reasons.push('本地检索置信度低');
+            } else if (top2 > 0 && (top1 - top2) / Math.max(0.001, top1) < 0.08) {
+                score += 1;
+                reasons.push('本地候选分歧接近');
+            }
         }
     }
 
@@ -100,31 +118,34 @@ export function buildStaticRoutePrefix(pagesList = [], { maxEntities = 150, secr
         .slice(0, maxEntities);
 
     const codeToPageId = new Map();
+    const titleToPageId = new Map();
     const lines = [];
     eligible.forEach((p, idx) => {
         const code = `E${String(idx + 1).padStart(2, '0')}`;
         const pageId = p.id || p.page_id || p.title;
+        const title = String(p.title || pageId).trim();
         codeToPageId.set(code, pageId);
+        if (title) titleToPageId.set(title.toLowerCase(), pageId);
+        if (pageId) titleToPageId.set(String(pageId).toLowerCase(), pageId);
         const aliases = Array.isArray(p.aliases) && p.aliases.length ? ` | 别名:${p.aliases.slice(0, 4).join(',')}` : '';
         const sum = p.summary ? ` | ${String(p.summary).replace(/\s+/g, ' ').trim().slice(0, 36)}` : '';
-        lines.push(`[${code}] ${p.title || pageId} (${p.category})${aliases}${sum}`);
+        lines.push(`[${code}] ${title} (${p.category})${aliases}${sum}`);
     });
 
     const systemPrompt = [
         '你是长篇角色扮演记忆库的极速检索路由器。',
+        '【实体目录】',
+        lines.join('\n') || '（空）',
+        '',
         '根据【实体目录】【近楼对白】【本地初筛候选】与【本轮发言】，完成指代消解与查询改写：',
-        '1. pick：从目录中挑选最多 4 个本轮隐晦指代或关联的实体编号（如 ["E04"]），无需要则留空 []。',
-        '2. expand：把本轮发言中的暗喻、代词翻译成最多 2 个简短具体的中文检索词（供本地引擎二次检索），无需要则留空 []。',
+        '1. pick：仔细比对目录中的简介和别名，选出 1~4 个与本轮暗指、职业、物品或事件直接相关的实体编号或目录正名（如 ["E04"] 或 ["词条名"]）；只有目录中完全无匹配时才留空 []。',
+        '2. expand：把本轮发言中的暗喻、代词翻译成 0~2 个简短具体的中文检索词（供本地引擎二次检索）。',
         '3. raw：仅当字面原话、口令、金额会改变回答时，从【允许核对的楼层锚点】中选出最多 2 个数字楼号（如 [312]），严禁编造不在列表中的楼号；普通回忆留空 []。',
         secretMode === 'pov' ? '4. 当前为严格角色视角模式，不得推测或引用角色未知的暗线机密。' : '',
-        '严格仅输出单行合法 JSON，禁止输出理由、解释或思考过程：',
-        '{"pick":[],"expand":[],"raw":[]}',
-        '',
-        '【实体目录】',
-        lines.join('\n') || '（空）'
+        '严格仅输出单行合法 JSON，禁止输出理由、解释或思考过程。示例：{"pick":["E04"],"expand":["关键词"],"raw":[]}'
     ].filter(Boolean).join('\n');
 
-    return { systemPrompt, codeToPageId, entityCount: eligible.length };
+    return { systemPrompt, codeToPageId, titleToPageId, entityCount: eligible.length };
 }
 
 /** 脱水近 2 楼上文：剥离思维链与状态栏，优先保留对白与收尾动作句，控制在 400 字内。 */
@@ -142,8 +163,8 @@ export function dehydrateRecentContext(recentMessages = [], { stripTags = DEFAUL
     return parts.join('\n').slice(0, maxChars);
 }
 
-/** 解析决策模型返回的极短 JSON，并用本地白名单过滤掉一切幻觉 ID 或非法楼层。 */
-export function parseDecisionOutput(rawText, { codeToPageId = new Map(), allowedRawFloors = new Set() } = {}) {
+/** 解析决策模型返回的极短 JSON，并用本地白名单过滤掉一切幻觉 ID 或非法楼层（同时支持实体编号与目录正名）。 */
+export function parseDecisionOutput(rawText, { codeToPageId = new Map(), titleToPageId = new Map(), allowedRawFloors = new Set() } = {}) {
     let s = String(rawText || '').trim();
     s = s.replace(/<(?:think|thinking|thought)>[\s\S]*?<\/(?:think|thinking|thought)>/gi, '').trim();
     const fence = s.match(/```(?:json)?\s*([\s\S]*?)```/i);
@@ -153,11 +174,17 @@ export function parseDecisionOutput(rawText, { codeToPageId = new Map(), allowed
     if (first < 0 || last <= first) {
         return { ok: false, pickPageIds: [], expandTerms: [], rawFloors: [] };
     }
+    let slice = s.slice(first, last + 1);
+    // 容错修复部分轻量模型在数组末尾偶发多输出一个引号的情况（例如 "raw":[]"}）
+    slice = slice.replace(/\]"\s*\}/g, ']}');
     try {
-        const obj = JSON.parse(s.slice(first, last + 1));
+        const obj = JSON.parse(slice);
         const pickPageIds = [];
-        for (const code of Array.isArray(obj.pick) ? obj.pick : []) {
-            const mapped = codeToPageId.get(String(code || '').trim().toUpperCase());
+        for (const item of Array.isArray(obj.pick) ? obj.pick : []) {
+            const rawItem = String(item || '').trim();
+            if (!rawItem) continue;
+            const mapped = codeToPageId.get(rawItem.toUpperCase())
+                || titleToPageId.get(rawItem.toLowerCase());
             if (mapped && !pickPageIds.includes(mapped)) pickPageIds.push(mapped);
             if (pickPageIds.length >= 4) break;
         }
@@ -193,16 +220,42 @@ export function resolveDecisionProtocol(profile = null) {
 /** 构造 Gemini Decisions API (/v1beta/decisions) 的共享上下文与并行 noul 评分题，0 输出 token，零 JSON 幻觉。 */
 export function buildGeminiDecisionsPayload({
     pagesList = [],
+    priorityPageIds = [],
     candidateSnippets = [],
     allowedRawFloors = new Set(),
     userQuery = '',
     recentText = '',
     secretMode = 'gm',
-    maxEntities = 40
+    maxEntities = 120
 } = {}) {
+    const prioRank = new Map();
+    (priorityPageIds || []).forEach((id, idx) => {
+        if (id && !prioRank.has(id)) prioRank.set(id, idx);
+    });
+    const tierWeight = (p) => {
+        const t = String(p?.frontmatter?.tier || p?.tier || '').toLowerCase();
+        if (t === 'core') return 3;
+        if (t === 'major') return 2;
+        if (p?.category === 'character') return 1;
+        return 0;
+    };
     const eligible = (pagesList || [])
         .filter((p) => p && p.category !== '_meta' && p.category !== 'episode' && p.category !== 'arc' && p.category !== 'archive')
-        .sort((a, b) => String(a.title || a.page_id || '').localeCompare(String(b.title || b.page_id || '')))
+        .sort((a, b) => {
+            const idA = a.id || a.page_id || a.title;
+            const idB = b.id || b.page_id || b.title;
+            const pA = prioRank.has(idA) ? prioRank.get(idA) : 1e9;
+            const pB = prioRank.has(idB) ? prioRank.get(idB) : 1e9;
+            if (pA !== pB) return pA - pB;
+            const twDiff = tierWeight(b) - tierWeight(a);
+            if (twDiff !== 0) return twDiff;
+            const upDiff = Number(b.frontmatter?.updated_through || b.updated_through || 0)
+                - Number(a.frontmatter?.updated_through || a.updated_through || 0);
+            if (upDiff !== 0) return upDiff;
+            const inDiff = Number(b.in_degree || b.inDegree || 0) - Number(a.in_degree || a.inDegree || 0);
+            if (inDiff !== 0) return inDiff;
+            return String(a.title || a.page_id || '').localeCompare(String(b.title || b.page_id || ''));
+        })
         .slice(0, maxEntities);
 
     const keyToPageId = new Map();
@@ -219,7 +272,7 @@ export function buildGeminiDecisionsPayload({
         entityLines.push(`[${qKey}] ${title} (${p.category})${aliases}${sum}`);
         questions[qKey] = {
             type: 'noul',
-            instructions: `根据【近楼对白】与【本轮发言】，记忆条目 [${qKey}]「${title}」是否与本轮暗喻、指代或隐性旧事直接相关并应当注入上下文？`
+            instructions: `[${qKey}]「${title}」是否与本轮发言或暗指直接相关？`
         };
     });
 
@@ -230,7 +283,7 @@ export function buildGeminiDecisionsPayload({
     for (const fl of rawFloorList) {
         questions[`raw_${fl}`] = {
             type: 'noul',
-            instructions: `【本轮发言】是否在追问第 F${fl} 楼的字面原话、精确口令、金额或数字细节（仅在原文措辞会改变回答时判是）？`
+            instructions: `本轮是否在追问 F${fl} 的字面原话、口令或数字？`
         };
     }
 
@@ -343,6 +396,7 @@ export class DecisionRouter {
     async route({
         commitId = '',
         pagesList = [],
+        priorityPageIds = [],
         candidateSnippets = [],
         allowedRawFloors = new Set(),
         userQuery = '',
@@ -382,16 +436,17 @@ export class DecisionRouter {
             const apiKey = await this.settingsStore.getApiKey(cfg.profile.id);
             const recentText = dehydrateRecentContext(recentMessages, { stripTags: cfg.stripTags, maxChars: 400 });
 
-            // 通道 A：Google Gemini Decisions API 专化精排（0 输出 token，并行 noul 概率打分）
+            // 通道 A：Google Gemini Decisions API 专化精排（0 输出 token，并行 noul 概率打分，单次最多 120 实体）
             if (cfg.protocol === 'gemini_decisions') {
                 const { input, questions, keyToPageId, rawFloorList } = buildGeminiDecisionsPayload({
                     pagesList,
+                    priorityPageIds,
                     candidateSnippets,
                     allowedRawFloors,
                     userQuery: userQuery || '',
                     recentText,
                     secretMode,
-                    maxEntities: 40
+                    maxEntities: 120
                 });
                 if (Object.keys(questions).length === 0) {
                     return {
@@ -451,11 +506,11 @@ export class DecisionRouter {
                 `【本轮发言】\n${String(userQuery || '').slice(0, 400)}`
             ].filter(Boolean).join('\n\n');
 
-            // 单次无重试、低温、限短输出（120 tokens）与真实硬超时（绕过后台 10s 最小超时下限）
+            // 单次无重试、低温、限短输出（320 tokens，兼顾偶发轻量推理开销）与真实硬超时
             const routeProfile = {
                 ...cfg.profile,
                 temperature: 0,
-                maxTokens: 160,
+                maxTokens: 320,
                 timeoutMs: cfg.timeoutMs,
                 retries: 0
             };
@@ -479,6 +534,7 @@ export class DecisionRouter {
 
             const parsed = parseDecisionOutput(rawText, {
                 codeToPageId: prefix.codeToPageId,
+                titleToPageId: prefix.titleToPageId,
                 allowedRawFloors
             });
             const elapsedMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;

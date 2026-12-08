@@ -40,41 +40,50 @@ function formatBytes(n) {
     return `${(b / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-// 持久保活最近一次导出的 Blob URL（绝不在 1s 后提前 revoke，避免手机 WebView / 系统保存框异步读到 0B 空文件）
-let activeDownloadUrl = '';
-let activeRevokeTimer = null;
+// 多槽位保活 Blob URL 池：绝不因连续点击不同导出按钮而提前 revoke 上一次的下载流，避免移动端异步落盘变 0B
+const MAX_KEPT_BLOB_URLS = 10;
+const BLOB_URL_TTL_MS = 15 * 60 * 1000;
+const activeBlobPool = [];
 
-function replaceActiveBlobUrl(blob) {
-    if (activeRevokeTimer) {
-        clearTimeout(activeRevokeTimer);
-        activeRevokeTimer = null;
-    }
-    if (activeDownloadUrl) {
-        try { URL.revokeObjectURL(activeDownloadUrl); } catch { /* ignore */ }
-        activeDownloadUrl = '';
-    }
-    activeDownloadUrl = URL.createObjectURL(blob);
-    // 10 分钟后兜底回收，期间随时可由系统下载器读取或手动点击重新下载
-    activeRevokeTimer = setTimeout(() => {
-        activeRevokeTimer = null;
-        if (activeDownloadUrl) {
-            try { URL.revokeObjectURL(activeDownloadUrl); } catch { /* ignore */ }
-            activeDownloadUrl = '';
+function createKeptBlobUrl(blob) {
+    const url = URL.createObjectURL(blob);
+    const entry = { url, timer: null };
+    entry.timer = setTimeout(() => {
+        const idx = activeBlobPool.indexOf(entry);
+        if (idx >= 0) activeBlobPool.splice(idx, 1);
+        try { URL.revokeObjectURL(entry.url); } catch { /* ignore */ }
+    }, BLOB_URL_TTL_MS);
+    activeBlobPool.push(entry);
+    while (activeBlobPool.length > MAX_KEPT_BLOB_URLS) {
+        const oldest = activeBlobPool.shift();
+        if (oldest?.timer) clearTimeout(oldest.timer);
+        if (oldest?.url) {
+            try { URL.revokeObjectURL(oldest.url); } catch { /* ignore */ }
         }
-    }, 10 * 60 * 1000);
-    return activeDownloadUrl;
+    }
+    return url;
 }
 
-function triggerDownload(blob, filename) {
-    const url = replaceActiveBlobUrl(blob);
+function isLikelyMobileWebView() {
+    if (typeof navigator === 'undefined') return false;
+    const ua = String(navigator.userAgent || '');
+    const hasTauri = typeof window !== 'undefined' && Boolean(window.__TAURI__ || window.__TAURI_INTERNALS__);
+    return hasTauri || /Android|iPhone|iPad|iPod|Mobile|; wv\)|WebView/i.test(ua);
+}
+
+function triggerAnchorDownload(href, filename) {
     const a = document.createElement('a');
-    a.href = url;
+    a.href = href;
     a.download = filename;
-    a.rel = 'noopener';
     a.style.display = 'none';
     document.body.appendChild(a);
     a.click();
-    setTimeout(() => a.remove(), 200);
+    setTimeout(() => a.remove(), 2500);
+}
+
+function triggerDownload(blob, filename) {
+    const url = createKeptBlobUrl(blob);
+    triggerAnchorDownload(url, filename);
     return url;
 }
 
@@ -89,14 +98,7 @@ function blobToDataUrl(blob) {
 
 async function triggerDataUrlDownload(blob, filename) {
     const dataUrl = await blobToDataUrl(blob);
-    const a = document.createElement('a');
-    a.href = dataUrl;
-    a.download = filename;
-    a.rel = 'noopener';
-    a.style.display = 'none';
-    document.body.appendChild(a);
-    a.click();
-    setTimeout(() => a.remove(), 200);
+    triggerAnchorDownload(dataUrl, filename);
 }
 
 function canShareFile(blob, filename) {
@@ -631,7 +633,7 @@ export function createReviewHistoryTab(app) {
                     </div>
                 </div>
                 <div class="wc-row" style="flex-shrink:0;">
-                    <a class="wc-btn wc-btn-sm" href="${esc(art.url)}" download="${esc(art.filename)}" rel="noopener" style="text-decoration:none;">重新下载</a>
+                    <a class="wc-btn wc-btn-sm" href="${esc(art.url)}" download="${esc(art.filename)}" style="text-decoration:none;">重新下载</a>
                     ${shareable ? '<button type="button" class="wc-btn wc-btn-sm wc-btn-primary" id="wc-export-share">系统分享</button>' : ''}
                     ${allowDataUrl ? '<button type="button" class="wc-btn wc-btn-sm" id="wc-export-dataurl">兼容下载(防0B)</button>' : ''}
                 </div>
@@ -677,7 +679,19 @@ export function createReviewHistoryTab(app) {
                 if (blob.size !== packed.byteLength || blob.size < 22) {
                     throw new Error(`生成的 Blob 大小异常（${blob.size} B）`);
                 }
-                const url = triggerDownload(blob, filename);
+                const url = createKeptBlobUrl(blob);
+                // 移动端 WebView 对 blob: 协议下载容易落盘为 0B；4MB 以内的包（含仅 Wiki 包）自动优先走 DataURL 兼容通道
+                let usedCompatDownload = false;
+                if (isLikelyMobileWebView() && packed.byteLength <= 4 * 1024 * 1024) {
+                    try {
+                        await triggerDataUrlDownload(blob, filename);
+                        usedCompatDownload = true;
+                    } catch {
+                        triggerAnchorDownload(url, filename);
+                    }
+                } else {
+                    triggerAnchorDownload(url, filename);
+                }
                 lastExportArtifact = {
                     filename,
                     blob,
@@ -688,7 +702,7 @@ export function createReviewHistoryTab(app) {
                     rawCount: packed.rawCount
                 };
                 renderExportReadyBox();
-                showToast(`已打包 ${formatBytes(packed.byteLength)}（${packed.fileCount} 个文件）`);
+                showToast(`已打包 ${formatBytes(packed.byteLength)}（${packed.fileCount} 个文件${usedCompatDownload ? '，已启用兼容防0B通道' : ''}）`);
             } catch (err) {
                 showToast(`导出失败：${err.message}`, 'danger');
             } finally {

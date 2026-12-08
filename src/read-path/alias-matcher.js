@@ -2,6 +2,15 @@
 
 import { normalizePageId } from '../engine/vault-manager.js';
 
+// 过于泛化的 2 字通用称呼停用词：防止 AI 自动塞进 aliases 的泛称（如「少女」「少年」「老板」）导致无关实体误触发本轮点名
+const GENERIC_ALIAS_STOPWORDS = new Set([
+    '少女', '少年', '女孩', '男孩', '女人', '男人', '女子', '男子',
+    '小孩', '孩子', '老人', '学生', '老师', '先生', '小姐', '老板',
+    '客人', '前辈', '后辈', '学姐', '学长', '同学', '朋友', '伙伴',
+    '对手', '主角', '反派', '师父', '师傅', '母亲', '父亲', '妈妈',
+    '爸爸', '哥哥', '姐姐', '弟弟', '妹妹', '大人', '骑士', '女仆'
+]);
+
 export class AliasMatcher {
     constructor() {
         this._entries = []; // [{ term, lowerTerm, pageId, canonicalTitle, priority }]
@@ -54,9 +63,11 @@ export class AliasMatcher {
 
             addTerm(title, 3);
             for (const a of p.aliases || []) {
-                addTerm(a, 2);
-                if (!this._canonicalMap.has(String(a).trim().toLowerCase())) {
-                    this._canonicalMap.set(String(a).trim().toLowerCase(), title);
+                const cleanAlias = String(a || '').trim();
+                if (!cleanAlias || GENERIC_ALIAS_STOPWORDS.has(cleanAlias)) continue;
+                addTerm(cleanAlias, 2);
+                if (!this._canonicalMap.has(cleanAlias.toLowerCase())) {
+                    this._canonicalMap.set(cleanAlias.toLowerCase(), title);
                 }
             }
         }

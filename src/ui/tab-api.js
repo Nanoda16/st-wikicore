@@ -786,8 +786,11 @@ export function createApiTab(app) {
             const a = document.createElement('a');
             a.href = url;
             a.download = `st-wikicore-config-${new Date().toISOString().slice(0, 10)}.json`;
+            a.style.display = 'none';
+            document.body.appendChild(a);
             a.click();
-            URL.revokeObjectURL(url);
+            setTimeout(() => a.remove(), 2500);
+            setTimeout(() => { try { URL.revokeObjectURL(url); } catch { /* ignore */ } }, 10 * 60 * 1000);
             showToast('已导出脱敏配置文件');
         });
         advSec.querySelector('#wc-import-cfg')?.addEventListener('change', async (e) => {

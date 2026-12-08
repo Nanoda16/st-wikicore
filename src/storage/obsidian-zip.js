@@ -37,7 +37,12 @@ export async function exportObsidianZipWithMeta(vcs, vaultManager, { includeRaw 
     if (!head) {
         throw new Error('当前没有可导出的记忆库提交');
     }
-    const files = await vcs.readTreeFiles(head.tree);
+    const treePaths = Object.keys(head.tree || {});
+    const targetPaths = treePaths.filter((relPath) => relPath.startsWith('wiki/') || (includeRaw && relPath.startsWith('raw/')));
+    // 仅导出 Wiki 时按需读取 wiki/ 对应 Blob，彻底跳过数十 MB 的 raw/ 聊天原文，避免移动端内存峰值和手势超时
+    const files = typeof vcs.readTreePaths === 'function'
+        ? await vcs.readTreePaths(head.tree, targetPaths)
+        : await vcs.readTreeFiles(head.tree);
     const history = await vcs.getHistory(head.commitId, 60);
 
     const zipEntries = {};

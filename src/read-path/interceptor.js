@@ -182,10 +182,10 @@ export class ReadPipeline {
         // 仅按需读取常驻 _meta 元数据，绝不读取全库 raw/chats/* 与未命中词条
         const { canonMd, stateMd, fsMd, loopsJson } = await this._loadMetaFiles(head);
 
-        // 区分用户本轮显式提问（userQuery）与最近 2 楼辅助上下文，避免上一楼长文冲散本轮话题与点名优先级
+        // 区分用户本轮显式提问（userQuery）与最近 2 楼辅助上下文，截短近楼尾巴避免上一楼数千字长文冲散本轮话题
         const userQuery = String(queryText || '').trim();
         const recentTail = (recentMessages.length ? recentMessages : allMessages.slice(-2))
-            .map((m) => m?.mes || m?.content || '')
+            .map((m) => String(m?.mes || m?.content || '').slice(-400))
             .join('\n');
         const combinedQuery = [userQuery, recentTail].filter(Boolean).join('\n').trim();
         const retrospectiveQuery = isRetrospectiveQuery(userQuery || combinedQuery);
@@ -262,12 +262,24 @@ export class ReadPipeline {
                 addCandidate(h.page_id, tier, reasonBuilder(h), h.fused_score);
             }
         };
-        if (combinedQuery) {
+        // 优先用本轮 userQuery 单独跑一次极快 WASM 检索（<0.5ms），避免上一楼长回复冲淡当前话题；再用 combinedQuery 补位
+        if (userQuery) {
+            const userSearchRes = main.search(userQuery, topK * 2, {
+                exclude_categories: ['_meta']
+            });
+            initialWasmHits = userSearchRes.hits || [];
+            mergeWasmHits(initialWasmHits, (h) => (
+                h.graph_boost > 0 && h.bm25_score === 0
+                    ? `图一跳扩展(${h.graph_boost.toFixed(3)})`
+                    : `本轮混合检索(BM25:${h.bm25_score.toFixed(2)} / 图:${h.graph_boost.toFixed(3)})`
+            ), 2);
+        }
+        if (combinedQuery && combinedQuery !== userQuery) {
             const searchRes = main.search(combinedQuery, topK * 2, {
                 exclude_categories: ['_meta']
             });
-            initialWasmHits = searchRes.hits || [];
-            mergeWasmHits(initialWasmHits, (h) => (
+            if (initialWasmHits.length === 0) initialWasmHits = searchRes.hits || [];
+            mergeWasmHits(searchRes.hits || [], (h) => (
                 h.graph_boost > 0 && h.bm25_score === 0
                     ? `图一跳扩展(${h.graph_boost.toFixed(3)})`
                     : `混合检索(BM25:${h.bm25_score.toFixed(2)} / 图:${h.graph_boost.toFixed(3)})`
@@ -328,9 +340,13 @@ export class ReadPipeline {
             const stablePrevMsg = allMessages.length >= 2
                 ? allMessages[allMessages.length - 2]
                 : (allMessages[0] || null);
+            const priorityPageIds = Array.from(candidateMap.values())
+                .sort((a, b) => (a.priorityTier - b.priorityTier) || (b.score - a.score))
+                .map((c) => c.pageId);
             const routeRes = await this.decisionRouter.route({
                 commitId: head?.commitId || '',
                 pagesList: allPagesList,
+                priorityPageIds,
                 candidateSnippets,
                 allowedRawFloors,
                 userQuery: userQuery || combinedQuery.slice(0, 200),
@@ -354,13 +370,13 @@ export class ReadPipeline {
                 rawFloors: routeRes.rawFloors || [],
                 error: routeRes.error || ''
             };
-            // 本地代码掌握最终排序与预算权：pick 进入 Tier 2，expand 立刻回喂本地 WASM 二次检索
+            // 本地代码掌握最终排序与预算权：决策明确点选（pick）晋升 Tier 1，避免被近楼无关 core 主角挤死；expand 回喂本地 WASM 二次检索进 Tier 2
             for (const pid of routeRes.pickPageIds || []) {
                 const prob = Number(routeRes.pickScores?.[pid] || 0);
                 const label = routeRes.protocol === 'gemini_decisions' && prob > 0
                     ? `Gemini Decisions(${(prob * 100).toFixed(0)}%)`
                     : '决策模型指名';
-                addCandidate(pid, 2, label, prob > 0 ? Math.max(0.85, prob) : 0.88);
+                addCandidate(pid, 1, label, prob > 0 ? Math.max(0.92, prob) : 0.94);
             }
             for (const term of routeRes.expandTerms || []) {
                 const expRes = main.search(term, Math.max(3, topK), { exclude_categories: ['_meta'] });
@@ -393,19 +409,27 @@ export class ReadPipeline {
                 dim: embRes.dim || 0,
                 error: embRes.error || ''
             };
+            let highVecPromoted = 0;
             for (const eh of embRes.hits || []) {
                 const hitMeta = main.getPage(eh.pageId);
                 if (!hitMeta?.found || hitMeta.category === '_meta') continue;
-                addCandidate(eh.pageId, 3, `外接向量(${eh.similarity.toFixed(2)})`, eh.similarity * vecWeight);
+                // 高置信实体页外接语义命中（>=0.55，最多前 2 条）晋升 Tier 1；长篇 episode/arc 幕摘要留在 Tier 2 补位，防止挤占核心实体槽位
+                const isNarrativeSummary = hitMeta.category === 'episode' || hitMeta.category === 'arc' || hitMeta.category === 'archive';
+                const isHighSemantic = !isNarrativeSummary && eh.similarity >= 0.55 && highVecPromoted < 2;
+                if (isHighSemantic) highVecPromoted += 1;
+                const tier = isHighSemantic ? 1 : 2;
+                const boostedScore = isHighSemantic ? (0.86 + eh.similarity * 0.1) : (eh.similarity * vecWeight);
+                addCandidate(eh.pageId, tier, `外接向量(${eh.similarity.toFixed(2)})`, boostedScore);
             }
         }
 
-        // 按优先级阶梯（点名 > 在场 > 混合检索/外接向量）+ 同层人物重要度（core > major > minor）排序并截取 topK
+        // 按优先级阶梯（Tier 1 本轮显式目标/决策指名/高分向量 > Tier 2 本轮语义扩展与近楼在场 > Tier 3 上下文补位）排序并截取 topK
+        // Tier 1 内不以 charTierRank 压制配角、地点或物品，确保本轮专门追问的目标优先于路过主角
         this._emitStage(onStage, 'assemble', { candidateCount: candidateMap.size });
         const ordered = Array.from(candidateMap.values())
             .sort((a, b) => {
                 if (a.priorityTier !== b.priorityTier) return a.priorityTier - b.priorityTier;
-                if (a.charTierRank !== b.charTierRank) return a.charTierRank - b.charTierRank;
+                if (a.priorityTier > 1 && a.charTierRank !== b.charTierRank) return a.charTierRank - b.charTierRank;
                 if (b.score !== a.score) return b.score - a.score;
                 return a.pageId.localeCompare(b.pageId);
             })
@@ -442,12 +466,21 @@ export class ReadPipeline {
                 ? cand.relPath.replace(/\.md$/, '-archive.md')
                 : '';
             const archiveMd = archiveRel ? (selectedFiles[archiveRel] || '') : '';
-            // 本轮亲口点名角色在触发盘点/历史回溯提问时，弹性放宽单页预算（绝不低于用户已设的单页预算），防止精心捞出的历史条目被腰斩
+            // 本轮亲口点名角色在触发盘点/历史回溯提问时，弹性放宽单页预算；
+            // 多页并存时给常规单页设防霸占上限，防止单个超胖核心角色页吃光总预算，饿死向量/决策命中页与未了之事。
             const isDirectFocus = directHitIds.has(cand.pageId);
+            const isTier1Focus = cand.priorityTier === 1;
             const baseCharBudget = cand.charTokenBudget || 1600;
             const tokenBudgetOverride = (cand.category === 'character' && isDirectFocus && retrospectiveQuery)
                 ? Math.max(baseCharBudget, Math.min(Math.round(recallBudgetTotal * 0.7), Math.max(baseCharBudget, 4200)))
                 : 0;
+            let maxTokenBudget = 0;
+            if (!tokenBudgetOverride && ordered.length >= 2) {
+                const fairShare = Math.floor((recallBudgetTotal - 450) / Math.max(2, ordered.length));
+                maxTokenBudget = isTier1Focus
+                    ? Math.max(1200, Math.min(baseCharBudget, Math.round(recallBudgetTotal * 0.44)))
+                    : Math.max(800, Math.min(baseCharBudget, Math.max(fairShare, Math.round(recallBudgetTotal * 0.28))));
+            }
             const renderedText = renderPageForInjection(rawMd, {
                 secretMode: inj.secretMode || 'gm',
                 maxFactsPerCharacter: Number(inj.maxFactsPerCharacter ?? 8),
@@ -458,7 +491,8 @@ export class ReadPipeline {
                 focusNames,
                 archiveMarkdown: archiveMd,
                 excludeFactKeys: injectedFactKeys,
-                tokenBudgetOverride
+                tokenBudgetOverride,
+                maxTokenBudget
             });
             const charBudgetTruncated = renderedText.endsWith('…（已按预算截断）');
             return {

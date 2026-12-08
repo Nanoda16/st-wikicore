@@ -326,7 +326,7 @@ export function createDefaultSettings() {
             // 可选条件式决策模型路由（全部控制收拢在工作台 UI，默认关闭）
             decision: {
                 mode: 'off', // 'off' | 'auto' | 'always'
-                timeoutMs: 2800,
+                timeoutMs: 4500,
                 skipEmbeddingWhenTriggered: true
             },
             // 人物重要度三级差异化预算（核心高预算 / 主要中预算 / 次要低预算，全部可自定义）

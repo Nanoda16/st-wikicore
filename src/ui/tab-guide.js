@@ -198,15 +198,17 @@ export function createGuideTab(app) {
                     <div class="wc-guide-cards">
                         <div class="wc-guide-card">
                             <strong>增强 1：外接向量模型，专治「换了说法、字面没重上」</strong>
-                            <p>比如词条写的是「玄冰窟寒风刺骨」，你聊天时说「当年那个冻死人的山洞」，本地关键词容易漏，外接向量能靠语义意思捞回来。</p>
-                            <p><strong>零成本上手推荐：</strong>去「接口连接」展开「外接向量模型」，点「新建向量接口」，默认就是硅基流动地址 <span class="wc-mono">https://api.siliconflow.cn/v1</span> 和免费模型 <span class="wc-mono">BAAI/bge-m3</span>。填入你的硅基流动 Key 保存，测通后点一次「同步向量索引」把已有词条算完即可。词条没改过永远不重算，以后每发一句只算你那一句提问。</p>
+                            <p>比如词条写的是「玄冰窟寒风刺骨」，你聊天时说「当年那个冻死人的山洞」，本地关键词容易漏，外接向量能靠语义意思捞回来。单轮只多约 0.1~0.2 秒等待，性价比最高。</p>
+                            <p><strong>零成本白嫖攻略（硅基流动免费层）：</strong>打开硅基流动官网 <span class="wc-mono">https://cloud.siliconflow.cn</span> 注册登录，在左侧「API 密钥」新建一个 Key，<strong>账号 0 余额也能免费用且不会欠费</strong>。回来进「接口连接」展开「外接向量模型」点「新建向量接口」，直接照抄：</p>
+                            <p>· 接口地址：<span class="wc-mono">https://api.siliconflow.cn/v1</span><br />· 免费首选模型：<span class="wc-mono">BAAI/bge-m3</span>，支持 8192 长上下文、1024 维，几百楼长档 3~4 秒全库建完，不挑词条长短。<br />· 避坑提示：别选 <span class="wc-mono">BAAI/bge-large-zh-v1.5</span>，它只有 512 token 窗口，长词条容易超长报错。</p>
+                            <p>填好 Key 保存并点「测试连接」，通过后点一次「同步向量索引」把已有词条算完即可。词条没改过永远不重算，以后每发一句只算你那一句提问。</p>
                         </div>
                         <div class="wc-guide-card">
                             <strong>增强 2：前台决策路由模型，专治「上次你答应我的那个东西」</strong>
                             <p>当你不点名、只用代词和暗喻翻旧账时，向量模型也猜不出「那个」是谁，这时就轮到决策模型结合最近两楼上下文来推理。现在支持两种玩法：</p>
-                            <p><strong>玩法 A · 普通轻量对话 LLM：</strong>在「接口连接」展开「前台决策路由模型」，选「普通对话 LLM」，直接绑定一个快模型，例如 <span class="wc-mono">gemini-2.5-flash-lite</span>、<span class="wc-mono">gemini-2.5-flash</span> 或 <span class="wc-mono">deepseek-chat</span>。它会把你的暗喻翻译成具体关键词回喂本地引擎再搜一遍。注意别选会想好几秒的重度思考模型。</p>
-                            <p><strong>玩法 B · Gemini Decisions 专化接口：</strong>如果你有 Google AI Studio 的 Gemini Key 或支持透传的中转，切到「Gemini Decisions 专化接口」，填好 Key 和 <span class="wc-mono">gemini-decision-1</span>。它 0 输出 token，约 0.2 秒直接给候选词条并行打相关性概率分，极快且绝不会报 JSON 格式错。</p>
-                            <p><strong>怎么开启最省心：</strong>绑好模型后去「注入透视」把决策路由切到「智能按需」。平时正常聊天零等待直接放行，只有说暗喻或本地拿不准时才请它出马；同一句话连刷重抽直接复用缓存，不重复等也不多花钱。</p>
+                            <p><strong>玩法 A · 普通轻量对话 LLM：</strong>在「接口连接」展开「前台决策路由模型」，选「普通对话 LLM」，推荐绑定速度快、理解稳的轻量模型，例如 <span class="wc-mono">gemini-3.5-flash-lite</span> 或 <span class="wc-mono">deepseek-chat</span>。它会直接锁定词条并把暗喻改写成关键词回喂本地引擎再搜一遍。避坑提示：别选 7B/9B 极小模型，也别选默认带长思考链的 <span class="wc-mono">gemini-3.5-flash</span>。</p>
+                            <p><strong>玩法 B · Gemini Decisions 专化接口：</strong>如果你有 Google AI Studio 的 Gemini Key 或支持透传的中转，切到「Gemini Decisions 专化接口」，填好 Key 和 <span class="wc-mono">gemini-decision-1</span>。它 0 输出 token、绝不报 JSON 格式错，约 1~1.5 秒就能给全库最多 120 个实体并行打相关性概率分。</p>
+                            <p><strong>怎么开启最省心：</strong>绑好模型后去「注入透视」把决策路由切到「智能按需」。日常绝大多数正常聊天都会零延迟跳过，只有出现隐晦回忆追问时才请它出马；同一句话连刷重抽直接复用缓存，不重复等也不多花钱。</p>
                         </div>
                     </div>
                     <div class="wc-row">
@@ -233,7 +235,7 @@ export function createGuideTab(app) {
                         <div><strong>1. 手机上测试接口老报跨域或连接失败怎么办？</strong><br /><span class="wc-muted">去「接口连接」展开底部「高级接口设置」，勾上「经酒馆后端 /proxy 转发请求」再试；如果用的是反代站，确认地址填到 /v1 即可。</span></div>
                         <div><strong>2. 自动隐藏旧楼层会不会把我的聊天记录删掉？</strong><br /><span class="wc-muted">完全不会。它只是调用酒馆自带的 /hide 折叠已整理的旧楼层，减少主模型上下文压力。去「概览调度」点一键恢复，或者在时光机回滚时，被本插件隐藏的楼层都会自动重新显示。</span></div>
                         <div><strong>3. 副模型老报错或者提示 JSON 截断怎么办？</strong><br /><span class="wc-muted">先把「概览调度」里的单批跨度调小到 5–10 楼，并确认接口高级设置里 Max Tokens 至少在 4096 以上。新版本遇拒答或截断也会自动回退纯净框架、并把一批对半拆成两小批重试，绝不跳楼漏编。</span></div>
-                        <div><strong>4. 同时开外接向量和决策模型，会不会卡发送或把中转站打 429？</strong><br /><span class="wc-muted">不会。外接向量 2.5 秒、决策模型 2.8 秒没回就会自动取消并放行本地结果；而且默认勾选了「本轮触发决策时跳过前台向量请求」，避免一秒内连打两次接口撞上限流。</span></div>
+                        <div><strong>4. 同时开外接向量和决策模型，会不会卡发送或把中转站打 429？</strong><br /><span class="wc-muted">不会。外接向量 2.5 秒、决策模型默认 4.5 秒没回就会自动取消并放行本地结果；而且默认勾选了「本轮触发决策时跳过前台向量请求」，避免一秒内连打两次接口撞上限流。</span></div>
                         <div><strong>5. 怎么防止清浏览器缓存把几百楼攒出来的记忆弄丢？</strong><br /><span class="wc-muted">在「概览调度」随时可以一键导出整个记忆库压缩包，连原文和词条一起打包带走，换手机或进 Obsidian 编辑后再导入即可。若工作台顶栏出现「临时内存」警告，请务必先导出备份。</span></div>
                     </div>
                 </div>

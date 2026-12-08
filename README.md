@@ -51,7 +51,7 @@
 ### 第一步：配置副模型 API
 1. 打开工作台，切换到 **API 连接** 页签。
 2. 默认使用自定义 OpenAI 兼容直连，也可切换为复用酒馆 Connection Profile 或主 API：
-   - 填写 `API Base URL`，程序会自动补全 `/v1`，兼容 DeepSeek、OpenAI、OpenRouter、SiliconFlow 及各类中转网关。
+   - 填写 `API Base URL`，程序会自动补全 `/v1`，兼容 DeepSeek、OpenAI、OpenRouter、SiliconFlow 及各类 OpenAI 兼容接口。
    - 填写 `API Key`，密钥独立存放在本地 `secrets` 表中，任何配置导出与 `.zip` 导出都会物理排除密钥。
    - 点击 **拉取模型列表**，选用性价比高的抽取模型，例如 `deepseek-chat`、`gpt-4o-mini` 或 `gemini-2.5-flash`。
    - 点击 **测试连接** 确认连通与 JSON 返回正常，随后保存配置。

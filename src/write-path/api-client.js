@@ -428,7 +428,7 @@ export async function callGeminiDecisions({
     const headers = { 'Content-Type': 'application/json' };
     if (apiKey) {
         headers['x-goog-api-key'] = apiKey;
-        // 自定义中转网关可能同时依赖 Bearer 头鉴权；官方 googleapis 仅需 x-goog-api-key
+        // 自定义兼容端点可能同时依赖 Bearer 头鉴权；官方 googleapis 仅需 x-goog-api-key
         if (!/googleapis\.com/i.test(endpoint)) {
             headers.Authorization = `Bearer ${apiKey}`;
         }

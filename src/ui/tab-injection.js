@@ -418,7 +418,7 @@ export function createInjectionTab(app) {
                     </div>
                     <label class="wc-check-row">
                         <input type="checkbox" id="wc-dec-skip-emb" ${decCfg.skipEmbeddingWhenTriggered ? 'checked' : ''} />
-                        <span>本轮触发决策时跳过前台向量请求（防反代中转并发 429 撞车）</span>
+                        <span>本轮触发决策时跳过前台向量请求（防并发请求触发 429 限流）</span>
                     </label>
                     <label class="wc-field">
                         <span class="wc-label">注入外层标签名</span>

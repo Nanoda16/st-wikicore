@@ -3,6 +3,7 @@
 import { DEFAULT_PROMPTS, DEFAULT_STRIP_TAGS, LOCKED_EXTRACTION_SCHEMA, resolveExtractDetailPreset } from '../config/defaults.js';
 import { hash8 } from '../storage/mini-vcs.js';
 import { isCompilableMessage } from '../engine/floors.js';
+import { loadOrBootstrapLedger, selectLoopsForAudit } from '../engine/loop-ledger.js';
 import { parsePageMarkdown, parseSectionBullets } from '../engine/markdown-ast.js';
 import { composeMessagesWithStPreset } from './st-preset-bridge.js';
 
@@ -102,7 +103,7 @@ export function formatRawBatchMarkdown(messages, startFloor, endFloor, { sanitiz
     return lines.join('\n');
 }
 
-export function buildEntityBriefTable(vaultManager, maxItems = 120, filesByRelPath = null) {
+export function buildEntityBriefTable(vaultManager, maxItems = 120, filesByRelPath = null, { rawBatchText = '' } = {}) {
     const pages = vaultManager?.mainVault ? vaultManager.mainVault.listPages() : [];
     const filtered = pages.filter((p) => p.category !== '_meta' && p.category !== 'episode' && p.category !== 'arc' && p.category !== 'archive');
     if (filtered.length === 0) return '（当前知识库尚无实体，请按剧情提取核心实体）';
@@ -133,14 +134,14 @@ export function buildEntityBriefTable(vaultManager, maxItems = 120, filesByRelPa
             }
             const promSec = parsed.sections.find((x) => x.heading === '未兑现约定');
             if (promSec) {
-                const items = parseSectionBullets(promSec.content).slice(0, 3).map((b) => clip(b, 56));
+                const items = parseSectionBullets(promSec.content).slice(0, 6).map((b) => clip(b, 72));
                 if (items.length) out.push(`未了约定：${items.join('；')}`);
             }
             return out.length ? `\n  ${out.join('\n  ')}` : '';
         } catch { return ''; }
     };
 
-    return filtered
+    const entityLines = filtered
         .slice(0, maxItems)
         .map((p) => {
             const aliases = p.aliases?.length ? ` | 别名: ${p.aliases.join('、')}` : '';
@@ -148,6 +149,33 @@ export function buildEntityBriefTable(vaultManager, maxItems = 120, filesByRelPa
             return `- [${p.category}] ${p.title}${aliases}${sum}${stateLines(p)}`;
         })
         .join('\n');
+
+    // 从统一待办账本筛选与本批强关联的 3–8 条待审计约定/伏笔（外加 1 条轮巡名额），要求副模型在 loop_audit 逐项表态
+    let openLoopsBlock = '';
+    if (filesByRelPath) {
+        try {
+            const ledger = loadOrBootstrapLedger(filesByRelPath);
+            const activeNames = filtered
+                .filter((p) => p.category === 'character')
+                .map((p) => p.title)
+                .filter((t) => !rawBatchText || rawBatchText.includes(t));
+            const auditItems = selectLoopsForAudit(ledger, {
+                activeNames,
+                rawText: rawBatchText,
+                maxItems: 8
+            });
+            if (auditItems.length > 0) {
+                const lines = auditItems.map((it) => {
+                    const who = it.owners.length ? `[${it.owners.join('/')}]` : '';
+                    const st = it.status === 'progressed' && it.progressNote ? `｜当前进展:${clip(it.progressNote, 32)}` : '';
+                    return `- [${it.id}][F${it.createdFloor || 0}]${who} ${clip(it.text, 76)}${st}`;
+                });
+                openLoopsBlock = `\n\n【当前未回收伏笔与本批待核查约定（请在 loop_audit 中按原 id 逐项表态 keep / progressed / resolved / expired）】\n${lines.join('\n')}`;
+            }
+        } catch { /* ignore */ }
+    }
+
+    return `${entityLines}${openLoopsBlock}`;
 }
 
 export function buildExtractionMessages({ rawBatch, batchId, entityIndex, settings, stContext = null }) {
@@ -164,8 +192,8 @@ export function buildExtractionMessages({ rawBatch, batchId, entityIndex, settin
         `\n\n仅输出单个合法 JSON 对象，不加解释与围栏。详略档位：${detailPreset.label}。${detailPreset.tailInstruction}`;
 
     const systemContent = [
-        '严格返回单个合法 JSON 对象，不输出解释文字、思考过程或多余围栏。',
-        '字段约束：\n1. set_status 只允许 alive / dead / missing / sealed，禁止写入剧情句子。\n2. set_state 的 field 固定选用 状态 / 身体状况 / 所在地 / 目标 / 进度，只记本批结束时仍持续成立的状态，不记一次性瞬时动作。\n3. set_relation 对照实体简表，关系明显深化或改变时更新为本批结束时的真实关系。\n4. foreshadowing_ops 同时记录角色间的长期约定，写明涉及对象，兑现后发 resolve。\n5. 不为无名群体或一次性路人建 new_entities。\n6. 所有 floor 填原文标题中的绝对楼层号，禁止填批内相对序号。',
+        '严格返回单个合法 JSON 对象，不输出解释文字或多余围栏；若前置指令触发思考过程，最终 JSON 必须完整放入 <wikicore_json>...</wikicore_json> 标签内。',
+        '字段约束：\n1. set_status 只允许 alive / dead / missing / sealed，禁止写入剧情句子。\n2. set_state 的 field 固定选用 状态 / 身体状况 / 所在地 / 目标 / 进度，只记本批结束时仍持续成立的状态，不记一次性瞬时动作。\n3. set_relation 对照实体简表，关系明显深化或改变时更新为本批结束时的真实关系。\n4. 角色定下新承诺发 add_promise，可标 scope 为 immediate（日常短期）/ arc（篇章目标）/ long_term（全书主线）；对照【本批待核查的活跃约定与未回收伏笔】在 loop_audit 中逐项按原 id 表态：仍有效填 keep，有推进填 progressed，已兑现填 resolved，因剧情转向作废失效填 expired；也可通过 resolve_promise 或 foreshadowing_ops 的 resolve / expire 及时核销。\n5. 当人物旧伤痊愈、阵营转变或长期状态被新事实彻底推翻时，可发 supersede_fact 标出被取代的旧事实关键词，避免新旧状态共存冲突。\n6. 不为无名群体或一次性路人建 new_entities。\n7. 所有 floor 填原文标题中的绝对楼层号，禁止填批内相对序号。',
         '底层 JSON Schema 契约：',
         LOCKED_EXTRACTION_SCHEMA
     ].join('\n\n');
@@ -181,8 +209,16 @@ export function buildExtractionMessages({ rawBatch, batchId, entityIndex, settin
 
 function extractJsonObjectText(rawText) {
     let s = String(rawText || '').trim();
+    // 优先提取最后一个 <wikicore_json>...</wikicore_json> 收口标签，兼容前置预设触发思维链
+    const tagMatches = Array.from(s.matchAll(/<wikicore_json>([\s\S]*?)<\/wikicore_json>/gi));
+    if (tagMatches.length > 0) {
+        s = tagMatches[tagMatches.length - 1][1].trim();
+    } else if (/<wikicore_json>/i.test(s)) {
+        const openIdx = s.toLowerCase().lastIndexOf('<wikicore_json>');
+        s = s.slice(openIdx + '<wikicore_json>'.length).trim();
+    }
     // 剥离模型可能夹带的 <think>...</think> 推理段
-    s = s.replace(/<(?:think|thinking)>[\s\S]*?<\/(?:think|thinking)>/gi, '').trim();
+    s = s.replace(/<(?:think|thinking|thought)>[\s\S]*?<\/(?:think|thinking|thought)>/gi, '').trim();
     const fence = s.match(/```(?:json)?\s*([\s\S]*?)```/i);
     if (fence) {
         s = fence[1].trim();
@@ -350,6 +386,7 @@ export function parseAndValidateChangeset(rawText, fallbackBatchId = '') {
                 field: String(op.field || '').trim(),
                 target: String(op.target || '').trim(),
                 from: String(op.from || '').trim(),
+                scope: String(op.scope || '').trim().toLowerCase(),
                 value: String(op.value || '').trim(),
                 floor: Number(op.floor) || 0
             }))
@@ -372,11 +409,29 @@ export function parseAndValidateChangeset(rawText, fallbackBatchId = '') {
     const foreshadowing_ops = Array.isArray(obj.foreshadowing_ops)
         ? obj.foreshadowing_ops
             .filter((f) => f && typeof f === 'object' && (f.text || f.id))
-            .map((f) => ({
-                op: String(f.op || 'open').toLowerCase() === 'resolve' ? 'resolve' : 'open',
-                id: String(f.id || `fs-${Date.now().toString(36).slice(-4)}`).trim(),
-                text: String(f.text || '').trim(),
-                floor: Number(f.floor) || 0
+            .map((f) => {
+                const rawOp = String(f.op || 'open').trim().toLowerCase();
+                const normOp = (rawOp === 'expire' || rawOp === 'abandoned' || rawOp === 'cancel' || rawOp === 'cancelled')
+                    ? 'expire'
+                    : (rawOp === 'resolve' || rawOp === 'fulfilled' ? 'resolve' : 'open');
+                return {
+                    op: normOp,
+                    id: String(f.id || `fs-${Date.now().toString(36).slice(-4)}`).trim(),
+                    scope: String(f.scope || '').trim().toLowerCase(),
+                    text: String(f.text || '').trim(),
+                    floor: Number(f.floor) || 0
+                };
+            })
+        : [];
+
+    const loop_audit = Array.isArray(obj.loop_audit)
+        ? obj.loop_audit
+            .filter((a) => a && typeof a === 'object' && a.id && a.status)
+            .map((a) => ({
+                id: String(a.id).trim(),
+                status: String(a.status).trim().toLowerCase(),
+                note: String(a.note || '').trim(),
+                floor: Number(a.floor) || 0
             }))
         : [];
 
@@ -403,6 +458,7 @@ export function parseAndValidateChangeset(rawText, fallbackBatchId = '') {
         entity_ops,
         new_entities,
         foreshadowing_ops,
+        loop_audit,
         conflicts
     };
 }

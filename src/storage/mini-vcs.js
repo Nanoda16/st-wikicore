@@ -1,7 +1,7 @@
 // 内容寻址版本库 Mini-VCS：SHA-256 Blob 去重、Commit 树、50ms 回滚、分支自动隔离与 0 楼自动建库
 
 import { createCharacterTemplate, serializePageMarkdown } from '../engine/markdown-ast.js';
-import { mergeIndexRanges, subtractIndexRanges } from '../engine/floors.js';
+import { computeFloorBoundaryAnchor, mergeIndexRanges, planFloorDriftAlignment, subtractIndexRanges } from '../engine/floors.js';
 
 const MAX_RETAINED_SNAPSHOTS = 12;
 
@@ -144,6 +144,25 @@ export class MiniVCS {
         return files;
     }
 
+    // 按需读取指定路径子集的 Blob：前台发消息只读常驻 _meta 与入选 topK 候选页，彻底跳过 raw/chats/* 与未命中词条
+    async readTreePaths(tree, relPaths = []) {
+        if (!tree || typeof tree !== 'object') return {};
+        const wanted = [];
+        const seen = new Set();
+        for (const rp of relPaths || []) {
+            if (!rp || seen.has(rp)) continue;
+            const sha = tree[rp];
+            if (!sha) continue;
+            seen.add(rp);
+            wanted.push([rp, sha]);
+        }
+        if (wanted.length === 0) return {};
+        const contents = await Promise.all(wanted.map(([, sha]) => this.getBlob(sha)));
+        const files = {};
+        wanted.forEach(([relPath], i) => { files[relPath] = contents[i]; });
+        return files;
+    }
+
     async getActiveFiles() {
         const head = await this.getHeadCommit();
         if (!head) return {};
@@ -283,6 +302,83 @@ export class MiniVCS {
         const elapsedMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
         this._emit({ type: 'checkout', commit, elapsedMs, loadedFromSnapshot: loadRes.loadedFromSnapshot });
         return { commit, elapsedMs, loadedFromSnapshot: loadRes.loadedFromSnapshot };
+    }
+
+    // 检测当前聊天是否因删楼或切平行分支与当前 HEAD 失步，并给出两级对齐计划（有备份回滚祖先 / 无备份按楼摘除）
+    async inspectFloorDrift(messages = []) {
+        const head = await this.getHeadCommit();
+        if (!head || Number(head.compiledThrough || 0) <= 0) {
+            return { needed: false, mode: 'none', ancestorCommit: null, safeFloor: 0, head };
+        }
+        const vaultCommits = await this.listVaultCommits(head.vaultId);
+        const plan = planFloorDriftAlignment(messages, head, vaultCommits);
+        return { ...plan, head };
+    }
+
+    // 执行两级删楼/分支对齐：优先回滚至匹配共同祖先 Commit；若旧备份已全被清空则按楼层精准摘除并退回游标
+    async alignToFloorDrift(messages = [], { purgeFn = null, chatId = '' } = {}) {
+        const plan = await this.inspectFloorDrift(messages);
+        if (!plan.needed || !plan.head) {
+            return { ok: true, mode: 'none', commit: plan.head, removed: 0, note: '' };
+        }
+        const head = plan.head;
+
+        if (plan.mode === 'rollback_ancestor' && plan.ancestorCommit) {
+            const res = await this.checkoutCommit(plan.ancestorCommit.commitId);
+            return {
+                ok: true,
+                mode: 'rollback_ancestor',
+                commit: res.commit,
+                previousCompiledThrough: Number(head.compiledThrough || 0),
+                safeFloor: Number(res.commit.compiledThrough || 0),
+                removed: 0,
+                note: `已原样退回至分叉前快照 F${res.commit.compiledThrough}`
+            };
+        }
+
+        // 无可用历史备份兜底：精准摘除 safeFloor 之后的全部记忆、幕摘要、待办台账与旧 raw/ 切片
+        const safeFloor = Math.max(0, Math.min(messages.length, Number(plan.safeFloor || 0)));
+        const oldThrough = Math.max(safeFloor, Number(head.compiledThrough || 0));
+        const currentFiles = await this.readTreeFiles(head.tree);
+        let nextFiles = { ...currentFiles };
+        let removed = 0;
+
+        if (typeof purgeFn === 'function' && oldThrough > safeFloor) {
+            const purged = purgeFn(nextFiles, safeFloor + 1, oldThrough);
+            nextFiles = purged.files || nextFiles;
+            removed += Number(purged.removed || 0);
+        }
+        // 清理起点或终点超出 safeFloor 的旧 raw/chats/ 切片，防失效原话残留
+        for (const relPath of Object.keys(nextFiles)) {
+            const m = relPath.match(/^raw\/chats\/f(\d+)-(\d+)\.md$/i);
+            if (m && Number(m[2]) > safeFloor) {
+                delete nextFiles[relPath];
+                removed++;
+            }
+        }
+
+        const anchor = computeFloorBoundaryAnchor(messages, safeFloor);
+        const commit = await this.createCommit({
+            vaultId: head.vaultId,
+            parentId: head.commitId,
+            chatId: chatId || head.chatId || '',
+            filesMap: nextFiles,
+            floorRange: [0, safeFloor],
+            compiledThrough: safeFloor,
+            source: 'drift-align',
+            summary: `无备份按楼摘除对齐至 F${safeFloor}（清理 ${removed} 项超界记录）`,
+            boundaryAnchor: anchor,
+            activate: true
+        });
+        return {
+            ok: true,
+            mode: 'purge_no_backup',
+            commit,
+            previousCompiledThrough: oldThrough,
+            safeFloor,
+            removed,
+            note: `因无历史备份，已精准摘除 F${safeFloor + 1}–F${oldThrough} 间 ${removed} 项记录并将进度退回 F${safeFloor}；人物当前状态与关系等覆写槽位建议顺手检查或重编最近一批。`
+        };
     }
 
     async toggleStar(commitId, starTag = '★') {

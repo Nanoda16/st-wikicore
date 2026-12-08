@@ -202,6 +202,36 @@ export function createInjectionTab(app) {
                     refs: [0, 1, 2, 4],
                     hint: '动态记忆插入到对话末尾往上数第几条，0 表示紧贴最新消息。'
                 })}
+                ${renderNumberWithRefs({
+                    id: 'wc-num-imm-decay',
+                    label: '日常约定自动休眠跨度',
+                    unit: '楼',
+                    value: inj.immediateLoopDecayFloors ?? 50,
+                    min: 0,
+                    step: 10,
+                    refs: [0, 30, 50, 80, 120],
+                    hint: '日常小约定超过该楼数无进展时退出每轮直通，不删记录，主动提起仍可召回；填 0 永不休眠。'
+                })}
+                ${renderNumberWithRefs({
+                    id: 'wc-num-arc-decay',
+                    label: '阶段目标自动休眠跨度',
+                    unit: '楼',
+                    value: inj.arcLoopDecayFloors ?? 180,
+                    min: 0,
+                    step: 20,
+                    refs: [0, 100, 180, 300],
+                    hint: '篇章目标超过该楼数无进展时退出每轮直通，主线伏笔与置顶项豁免；填 0 永不休眠。'
+                })}
+                ${renderNumberWithRefs({
+                    id: 'wc-num-closed-win',
+                    label: '近期已完结防重提窗口',
+                    unit: '楼',
+                    value: inj.recentClosedLoopWindow ?? 40,
+                    min: 0,
+                    step: 10,
+                    refs: [0, 20, 40, 60],
+                    hint: '约定兑现或作废后在此楼数内顺带提醒主模型勿再重提；填 0 关闭。'
+                })}
             </div>
         `;
 
@@ -244,7 +274,64 @@ export function createInjectionTab(app) {
         bindNumField(modeSec, 'wc-num-topk', 'injection.topK', { min: 1 });
         bindNumField(modeSec, 'wc-num-overlap', 'injection.overlap', { min: 0 });
         bindNumField(modeSec, 'wc-num-depth', 'injection.depth', { min: 0 });
+        bindNumField(modeSec, 'wc-num-imm-decay', 'injection.immediateLoopDecayFloors', { min: 0 });
+        bindNumField(modeSec, 'wc-num-arc-decay', 'injection.arcLoopDecayFloors', { min: 0 });
+        bindNumField(modeSec, 'wc-num-closed-win', 'injection.recentClosedLoopWindow', { min: 0 });
         container.appendChild(modeSec);
+
+        // 1.5 可选条件式决策模型路由（全部控制收拢在工作台 UI，不向主界面外加按钮）
+        const decCfg = {
+            mode: 'off',
+            timeoutMs: 2800,
+            skipEmbeddingWhenTriggered: true,
+            ...(inj.decision || {})
+        };
+        const decisionProfileId = settings?.api?.activeProfiles?.decision || '';
+        const decisionProfile = decisionProfileId ? app.settingsStore.getProfileById(decisionProfileId) : null;
+        const decSec = document.createElement('section');
+        decSec.className = 'wc-section';
+        decSec.innerHTML = `
+            <div class="wc-section-head">
+                <h3 class="wc-section-title">决策模型智能路由（可选）</h3>
+                <span class="wc-tag">${decisionProfile?.model ? esc(decisionProfile.model) : '未绑定模型（请去接口连接绑定）'}</span>
+            </div>
+            <div class="wc-segmented" role="group" aria-label="决策模型模式">
+                <button type="button" class="wc-seg-btn" data-decmode="off" aria-pressed="${decCfg.mode === 'off'}">关闭（默认纯本地）</button>
+                <button type="button" class="wc-seg-btn" data-decmode="auto" aria-pressed="${decCfg.mode === 'auto'}">智能按需（推荐常开）</button>
+                <button type="button" class="wc-seg-btn" data-decmode="always" aria-pressed="${decCfg.mode === 'always'}">始终开启（每轮把关）</button>
+            </div>
+            <div class="wc-muted" style="font-size:12px;line-height:1.6;">
+                智能按需模式下，平时正常推进直接走本地零等待；只有出现“上次你答应的那个”这类隐晦指代或本地拿不准时，才请轻量模型花 1–2 秒改写检索词回喂本地引擎二次捞取，重刷 Swipe 自动复用缓存。
+            </div>
+            <div class="wc-grid-2" style="margin-top:8px;">
+                ${renderNumberWithRefs({
+                    id: 'wc-num-dec-timeout',
+                    label: '前台决策硬超时上限',
+                    unit: 'ms',
+                    value: decCfg.timeoutMs,
+                    min: 800,
+                    step: 200,
+                    refs: [1800, 2800, 3500, 5000],
+                    hint: '超时立刻取消请求并无缝放行本地检索结果，绝不卡死发送。'
+                })}
+                <label class="wc-check-row" style="align-self:center;">
+                    <input type="checkbox" id="wc-dec-skip-emb" ${decCfg.skipEmbeddingWhenTriggered ? 'checked' : ''} />
+                    <span>本轮触发决策时跳过前台向量请求（防止反代中转并发 429 撞车）</span>
+                </label>
+            </div>
+        `;
+        decSec.querySelectorAll('[data-decmode]').forEach((b) => {
+            b.addEventListener('click', async () => {
+                await app.settingsStore.setPath('injection.decision.mode', b.dataset.decmode);
+                showToast(`已切换决策模型为：${b.dataset.decmode === 'off' ? '关闭' : (b.dataset.decmode === 'auto' ? '智能按需' : '始终开启')}`);
+                renderInjection(container);
+            });
+        });
+        bindNumField(decSec, 'wc-num-dec-timeout', 'injection.decision.timeoutMs', { min: 800 });
+        decSec.querySelector('#wc-dec-skip-emb')?.addEventListener('change', (e) => {
+            app.settingsStore.setPath('injection.decision.skipEmbeddingWhenTriggered', e.target.checked);
+        });
+        container.appendChild(decSec);
 
         // 2. 人物重要度三级差异化预算（取消硬上限，数字框 + 快捷参考档位并行）
         const tiers = inj.characterTiers || DEFAULT_TIER_BUDGETS;
@@ -394,6 +481,22 @@ export function createInjectionTab(app) {
                             : (viewInspect.embeddingInfo.needsWarmup
                                 ? `已绑定 ${esc(viewInspect.embeddingInfo.model)}，尚未构建向量索引（请前往「接口连接」点击构建）`
                                 : `${esc(viewInspect.embeddingInfo.model)} · ${viewInspect.embeddingInfo.dim} 维 · 语义命中 ${viewInspect.embeddingInfo.hitCount} 页`)}
+                    </div>
+                ` : ''}
+                ${viewInspect?.decisionInfo?.triggered ? `
+                    <div class="wc-muted" style="font-size:12px;margin:4px 0;">
+                        决策模型路由：${viewInspect.decisionInfo.degraded
+                            ? `已降级放行本地结果（${esc(viewInspect.decisionInfo.error || '超时')} · ${viewInspect.decisionInfo.elapsedMs.toFixed(0)}ms）`
+                            : `${esc(viewInspect.decisionInfo.model || '决策模型')}${viewInspect.decisionInfo.fromCache ? ' · 命中 Swipe 缓存' : ''} · ${viewInspect.decisionInfo.elapsedMs.toFixed(0)}ms · 触发(${esc((viewInspect.decisionInfo.gateReasons || []).join('/') || viewInspect.decisionInfo.mode)})${viewInspect.decisionInfo.expandTerms?.length ? ` · 改写词[${esc(viewInspect.decisionInfo.expandTerms.join(' / '))}]` : ''}${viewInspect.decisionInfo.pickPageIds?.length ? ` · 指名 ${viewInspect.decisionInfo.pickPageIds.length} 项` : ''}`}
+                    </div>
+                ` : ''}
+                ${(viewInspect?.evidenceInfo?.quotes?.length || viewInspect?.evidenceInfo?.blocked?.length) ? `
+                    <div class="wc-muted" style="font-size:12px;margin:4px 0;">
+                        原文引文证据：${viewInspect.evidenceInfo.quotes?.length
+                            ? `已注入 ${viewInspect.evidenceInfo.quotes.map((q) => `F${q.floor}（${esc(q.speaker)}，${q.tokens} tok）`).join('、')}`
+                            : '未注入原文引文'}${viewInspect.evidenceInfo.blocked?.length
+                            ? ` ｜ 已拦截 ${viewInspect.evidenceInfo.blocked.map((b) => `F${b.floor}：${esc(b.reason)}`).join('；')}`
+                            : ''}
                     </div>
                 ` : ''}
                 ${(hasRecallTrunc || hasCharTrunc) ? `

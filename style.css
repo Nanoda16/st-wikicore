@@ -2133,6 +2133,107 @@ dialog.wc-workspace .wc-ref-chip.is-active,
     color: var(--wc-ink);
 }
 
+/* 自适应高度多行文本框（用于词条摘要等可换行的长字段，免去手机端单行横滑） */
+.wc-textarea-auto {
+    min-height: 58px;
+    resize: vertical;
+    overflow-y: hidden;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    line-height: 1.5;
+}
+
+/* 接口配置卡片内部分隔绑定条 */
+.wc-api-bind-bar {
+    margin-top: 12px;
+    padding-top: 12px;
+    border-top: 1px solid var(--wc-border);
+}
+
+/* 酒馆主预设可视化预览与逐条勾选清单 */
+.wc-preset-preview-box {
+    margin-top: 10px;
+    padding: 10px;
+    border: 1px solid var(--wc-border);
+    border-radius: 10px;
+    background: var(--wc-surface);
+}
+
+.wc-preset-entry-list {
+    display: flex;
+    flex-direction: column;
+    max-height: 320px;
+    overflow-y: auto;
+    border-top: 1px solid var(--wc-border);
+}
+
+.wc-preset-entry {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 9px 6px;
+    border-bottom: 1px solid var(--wc-border);
+    cursor: pointer;
+    min-width: 0;
+}
+
+.wc-preset-entry:hover {
+    background: var(--wc-hover);
+}
+
+.wc-preset-entry.is-muted {
+    opacity: 0.48;
+}
+
+.wc-preset-entry input[type="checkbox"] {
+    width: 18px;
+    height: 18px;
+    margin-top: 2px;
+    flex-shrink: 0;
+    accent-color: var(--wc-accent);
+}
+
+.wc-preset-entry-body {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+    flex: 1 1 auto;
+}
+
+.wc-preset-entry-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+}
+
+.wc-preset-entry-name {
+    font-size: 13px;
+    color: var(--wc-ink);
+    word-break: break-word;
+}
+
+.wc-preset-entry-snippet {
+    font-size: 12px;
+    line-height: 1.45;
+    word-break: break-word;
+}
+
+.wc-preset-insert-marker {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 10px 12px;
+    margin: 6px 0;
+    border-radius: 9px;
+    border: 1px dashed var(--wc-ink);
+    background: var(--wc-surface-elevated);
+    font-size: 12.5px;
+    line-height: 1.5;
+}
+
 @media (max-width: 680px) {
     .wc-detail-grid {
         grid-template-columns: 1fr;

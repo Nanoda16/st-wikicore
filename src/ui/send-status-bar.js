@@ -2,7 +2,7 @@
 // 展示 WikiCore 记忆检索 -> 排序拼装 -> 等待回复中 / 输出中 的实时阶段链与精确等待秒数。
 // 默认紧贴酒馆 #send_form 正上方挂载，零侵入顶栏，兼容 SillyTavern 与手机端 TauriTavern。
 
-const ACTIVE_PHASES = new Set(['starting', 'retrieve', 'assemble', 'waiting', 'streaming']);
+const ACTIVE_PHASES = new Set(['starting', 'retrieve', 'decision', 'assemble', 'waiting', 'streaming']);
 
 export function formatElapsedSeconds(ms) {
     const safeMs = Math.max(0, Number(ms) || 0);
@@ -32,6 +32,13 @@ export function buildStatusSteps(state) {
 
     if (phase === 'retrieve') {
         return [{ label: '检索记忆中', status: 'active' }];
+    }
+
+    if (phase === 'decision') {
+        return [
+            { label: '检索记忆', status: 'done' },
+            { label: '决策梳理中', status: 'active' }
+        ];
     }
 
     if (phase === 'assemble') {

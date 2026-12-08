@@ -12,6 +12,18 @@ import {
     serializePageMarkdown
 } from '../engine/markdown-ast.js';
 import { normalizePageId } from '../engine/vault-manager.js';
+import {
+    LOOPS_LEDGER_PATH,
+    applyLoopAuditDecisions,
+    applyLoopDecay,
+    closeLoopItems,
+    loadOrBootstrapLedger,
+    purgeLedgerFloorRange,
+    renameOwnerInLedger,
+    serializeLedger,
+    syncLedgerToMarkdownFiles,
+    upsertLoopItem
+} from '../engine/loop-ledger.js';
 import { estimateTokens, resolveCharacterTierConfig } from '../read-path/view-renderer.js';
 import { makeBatchId, padFloor } from './extractor.js';
 
@@ -78,6 +90,53 @@ function appendUniqueBullet(sec, bulletText) {
     items.push(norm);
     sec.content = formatSectionBullets(items);
     return true;
+}
+
+const PROMISE_STOP_BIGRAMS = new Set([
+    '约定', '承诺', '答应', '一起', '以后', '下次', '主角', '完成', '兑现', '已经',
+    '要求', '希望', '打算', '计划', '需要', '可以', '以及', '关于', '这个', '那个'
+]);
+
+function normalizePromiseText(raw) {
+    return String(raw || '')
+        .replace(/\s*cite:[^\s#]+(?:#F\d+)?/gi, '')
+        .replace(/\[(?:F\d+|fs-[^\]]+|回收于F\d+)\]/gi, '')
+        .replace(/\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|([^\]]+))?\]\]/g, (_m, t, d) => d || t)
+        .replace(/[\s,，。！？!?:：;；、（）()【】\[\]「」『』“”"'·—\-~]+/g, '')
+        .toLowerCase();
+}
+
+function extractPromiseTokens(normStr) {
+    const tokens = new Set();
+    const ascii = normStr.match(/[a-z0-9]{2,}/g) || [];
+    for (const w of ascii) tokens.add(w);
+    const cjkRuns = normStr.match(/[\u4e00-\u9fff]{2,}/g) || [];
+    for (const run of cjkRuns) {
+        for (let i = 0; i < run.length - 1; i++) {
+            const bg = run.slice(i, i + 2);
+            if (!PROMISE_STOP_BIGRAMS.has(bg)) tokens.add(bg);
+        }
+    }
+    return tokens;
+}
+
+/** 判定一条「未兑现约定 / 未回收伏笔」是否与目标核销描述指向同一事项（兼顾精准子串与关键词重合，防误删）。 */
+export function matchPromiseLine(bulletLine, queryText) {
+    const lineNorm = normalizePromiseText(bulletLine);
+    const queryNorm = normalizePromiseText(queryText);
+    if (!lineNorm || queryNorm.length < 2) return false;
+    if (queryNorm.length >= 3 && (lineNorm.includes(queryNorm) || (lineNorm.length >= 3 && queryNorm.includes(lineNorm)))) {
+        return true;
+    }
+    const lTok = extractPromiseTokens(lineNorm);
+    const qTok = extractPromiseTokens(queryNorm);
+    if (lTok.size === 0 || qTok.size === 0) return false;
+    let hits = 0;
+    for (const t of qTok) {
+        if (lTok.has(t)) hits++;
+    }
+    const denom = Math.min(lTok.size, qTok.size);
+    return hits >= 2 && (hits / denom) >= 0.4;
 }
 
 // 生死/失踪/封印严格枚举白名单：防止副模型把长句剧情塞进 frontmatter.status 造成永久脏状态
@@ -215,6 +274,8 @@ export async function mergeChangeset({
     const protectedLogs = [];
     const changeLog = []; // 供待审 Diff 与风险分析使用
     const parsedCache = new Map(); // relPath -> parsedPage
+    const ledger = loadOrBootstrapLedger(nextFiles);
+    let ledgerTouched = Boolean(nextFiles[LOOPS_LEDGER_PATH]);
 
     const loadOrCreateEntity = (rawName, category = 'character', meta = {}) => {
         const name = resolveName(rawName);
@@ -360,8 +421,8 @@ export async function mergeChangeset({
             continue;
         }
 
-        // 区间重编加固：状态类指令写的是「那个时点」的值，绝不能覆盖最新进度里的当前状态
-        if (recompileRange && (op.op === 'set_status' || op.op === 'set_state' || op.op === 'set_relation')) {
+        // 区间重编加固：状态类与未兑现约定变更写的是「那个时点」的值，绝不能覆盖最新进度
+        if (recompileRange && (op.op === 'set_status' || op.op === 'set_state' || op.op === 'set_relation' || op.op === 'add_promise' || op.op === 'resolve_promise')) {
             protectedLogs.push(`区间重编跳过状态类指令 ${op.op}：${entry.name}（当前状态以最新进度为准，不被旧区间回滚）`);
             continue;
         }
@@ -445,6 +506,105 @@ export async function mergeChangeset({
                 entity: entry.name,
                 detail: `${entry.name} 新增或变更核心秘密：${op.value.slice(0, 60)}`
             });
+        } else if (op.op === 'add_promise') {
+            if (!op.value) continue;
+            if (isSectionLocked(entry.page, '未兑现约定')) {
+                protectedLogs.push(`小节已锁定，跳过写入 [${entry.name}##未兑现约定]`);
+                continue;
+            }
+            const sec = ensureSection(entry.page, '未兑现约定');
+            const existing = parseSectionBullets(sec.content);
+            if (!existing.some((line) => matchPromiseLine(line, op.value))) {
+                appendUniqueBullet(sec, `[F${fl}] ${op.value}${cite}`);
+                changeLog.push({ type: 'add_promise', entity: entry.name, detail: op.value, floor: fl });
+            }
+            upsertLoopItem(ledger, {
+                kind: 'promise',
+                scope: op.scope || '',
+                owners: [entry.name],
+                text: op.value,
+                floor: fl,
+                cite: cite.trim()
+            });
+            ledgerTouched = true;
+        } else if (op.op === 'resolve_promise') {
+            const query = op.value || op.target;
+            if (!query) continue;
+            if (isSectionLocked(entry.page, '未兑现约定')) {
+                protectedLogs.push(`小节已锁定，跳过核销 [${entry.name}##未兑现约定]`);
+                continue;
+            }
+            const sec = entry.page.sections.find((s) => s.heading === '未兑现约定');
+            if (sec) {
+                const prev = parseSectionBullets(sec.content);
+                const remain = prev.filter((line) => !matchPromiseLine(line, query));
+                const removedCount = prev.length - remain.length;
+                if (removedCount > 0) {
+                    sec.content = formatSectionBullets(remain);
+                    changeLog.push({ type: 'resolve_promise', entity: entry.name, removedCount, detail: query, floor: fl });
+                }
+            }
+            const closed = closeLoopItems(ledger, {
+                queryText: query,
+                owner: entry.name,
+                status: 'resolved',
+                floor: fl,
+                cite: cite.trim()
+            });
+            if (closed.length > 0) ledgerTouched = true;
+            // 同步联动清理全局 foreshadowing.md 中同主题未回收伏笔，避免一头已核销、另一头仍残留
+            const fsLinked = loadExistingMeta('wiki/_meta/foreshadowing.md', '伏笔与未解悬念追踪');
+            if (fsLinked && !isPageLocked(fsLinked) && !isSectionLocked(fsLinked, '未回收伏笔')) {
+                const openSec = ensureSection(fsLinked, '未回收伏笔');
+                const resolvedSec = ensureSection(fsLinked, '已回收伏笔');
+                const prevOpen = parseSectionBullets(openSec.content);
+                const matchedOpen = [];
+                const remainOpen = [];
+                for (const line of prevOpen) {
+                    if (matchPromiseLine(line, query)) matchedOpen.push(line);
+                    else remainOpen.push(line);
+                }
+                if (matchedOpen.length > 0) {
+                    openSec.content = formatSectionBullets(remainOpen);
+                    if (!isSectionLocked(fsLinked, '已回收伏笔')) {
+                        for (const item of matchedOpen) {
+                            const idMatch = item.match(/^\[(fs-[^\]]+|lp-[^\]]+)\]/i);
+                            const idTag = idMatch ? `[${idMatch[1]}]` : '[promise]';
+                            const cleanBody = item.replace(/^\[[^\]]+\](?:\[F\d+\])?\s*/i, '').replace(/\s*cite:[^\s#]+(?:#F\d+)?/gi, '').trim();
+                            appendUniqueBullet(resolvedSec, `${idTag}[回收于F${fl}] ${cleanBody}${cite}`);
+                        }
+                    }
+                    fsLinked.frontmatter.updated_through = Math.max(Number(fsLinked.frontmatter.updated_through || 0), fl);
+                }
+            }
+        } else if (op.op === 'supersede_fact') {
+            const query = op.value || op.target;
+            if (!query) continue;
+            if (isSectionLocked(entry.page, '已知事实')) {
+                protectedLogs.push(`小节已锁定，跳过过时事实归档 [${entry.name}##已知事实]`);
+                continue;
+            }
+            const factSec = entry.page.sections.find((s) => s.heading === '已知事实');
+            if (factSec) {
+                const prevFacts = parseSectionBullets(factSec.content);
+                const superseded = [];
+                const remainFacts = [];
+                for (const line of prevFacts) {
+                    if (matchPromiseLine(line, query)) superseded.push(line);
+                    else remainFacts.push(line);
+                }
+                if (superseded.length > 0) {
+                    factSec.content = formatSectionBullets(remainFacts);
+                    if (!isSectionLocked(entry.page, '过往历程')) {
+                        const histSec = ensureSection(entry.page, '过往历程');
+                        for (const oldLine of superseded) {
+                            const cleanOld = oldLine.replace(/^\[已被F\d+取代\]\s*/, '').trim();
+                            appendUniqueBullet(histSec, `[已被F${fl}取代] ${cleanOld}`);
+                        }
+                    }
+                    changeLog.push({ type: 'supersede_fact', entity: entry.name, count: superseded.length, detail: query, floor: fl });
+                }
+            }
         }
 
         entry.page.frontmatter.updated_through = Math.max(Number(entry.page.frontmatter.updated_through || 0), fl);
@@ -497,22 +657,85 @@ export async function mergeChangeset({
     if (fsPage && !recompileRange && !isPageLocked(fsPage) && (changeset.foreshadowing_ops || []).length > 0) {
         const openSec = ensureSection(fsPage, '未回收伏笔');
         const resolvedSec = ensureSection(fsPage, '已回收伏笔');
+        const resolvedQueriesForCharSync = [];
         for (const fop of changeset.foreshadowing_ops) {
             const fFloor = normalizeBatchFloor(fop.floor, floorRange);
             const cite = makeCiteTag(rawRelPath, fFloor);
             if (fop.op === 'open' && !isSectionLocked(fsPage, '未回收伏笔')) {
                 appendUniqueBullet(openSec, `[${fop.id}][F${fFloor}] ${fop.text}${cite}`);
-            } else if (fop.op === 'resolve') {
+                upsertLoopItem(ledger, {
+                    id: fop.id,
+                    kind: 'foreshadow',
+                    scope: fop.scope || '',
+                    owners: [],
+                    text: fop.text,
+                    floor: fFloor,
+                    cite: cite.trim()
+                });
+                ledgerTouched = true;
+            } else if (fop.op === 'resolve' || fop.op === 'expire') {
+                const isExpire = fop.op === 'expire';
+                const removedOpenLines = [];
                 if (!isSectionLocked(fsPage, '未回收伏笔')) {
-                    const remain = parseSectionBullets(openSec.content).filter((l) => !l.includes(`[${fop.id}]`));
+                    const currentOpen = parseSectionBullets(openSec.content);
+                    const idToken = `[${fop.id}]`;
+                    const hasExactId = Boolean(fop.id) && currentOpen.some((l) => l.includes(idToken));
+                    const remain = [];
+                    for (const line of currentOpen) {
+                        const hit = hasExactId
+                            ? line.includes(idToken)
+                            : (Boolean(fop.text) && matchPromiseLine(line, fop.text));
+                        if (hit) removedOpenLines.push(line);
+                        else remain.push(line);
+                    }
                     openSec.content = formatSectionBullets(remain);
                 }
                 if (!isSectionLocked(fsPage, '已回收伏笔')) {
-                    appendUniqueBullet(resolvedSec, `[${fop.id}][回收于F${fFloor}] ${fop.text}${cite}`);
+                    const statusBadge = isExpire ? `[作废于F${fFloor}][已作废]` : `[回收于F${fFloor}]`;
+                    appendUniqueBullet(resolvedSec, `[${fop.id}]${statusBadge} ${fop.text || removedOpenLines[0] || fop.id}${cite}`);
+                }
+                closeLoopItems(ledger, {
+                    id: fop.id,
+                    queryText: fop.text || removedOpenLines[0] || '',
+                    status: isExpire ? 'expired' : 'resolved',
+                    floor: fFloor,
+                    cite: cite.trim()
+                });
+                ledgerTouched = true;
+                if (fop.text) resolvedQueriesForCharSync.push({ query: fop.text, floor: fFloor });
+                for (const rm of removedOpenLines) {
+                    resolvedQueriesForCharSync.push({ query: rm, floor: fFloor });
                 }
             }
         }
         fsPage.frontmatter.updated_through = floorRange[1];
+
+        // 伏笔回收反向联动：核销各未锁定人物页「未兑现约定」中与已回收伏笔同主题的条目
+        if (resolvedQueriesForCharSync.length > 0) {
+            for (const relPath of Object.keys(nextFiles)) {
+                if (!relPath.startsWith('wiki/characters/') || !relPath.endsWith('.md') || relPath.endsWith('-archive.md')) continue;
+                if (!parsedCache.has(relPath)) {
+                    parsedCache.set(relPath, parsePageMarkdown(nextFiles[relPath], { title: normalizePageId(relPath), category: 'character' }));
+                }
+                const charPage = parsedCache.get(relPath);
+                if (!charPage || isPageLocked(charPage) || isSectionLocked(charPage, '未兑现约定')) continue;
+                const promSec = charPage.sections.find((s) => s.heading === '未兑现约定');
+                if (!promSec) continue;
+                const prevProms = parseSectionBullets(promSec.content);
+                if (prevProms.length === 0) continue;
+                const remainProms = prevProms.filter((line) => !resolvedQueriesForCharSync.some((rq) => matchPromiseLine(line, rq.query)));
+                const removedCount = prevProms.length - remainProms.length;
+                if (removedCount > 0) {
+                    promSec.content = formatSectionBullets(remainProms);
+                    changeLog.push({
+                        type: 'resolve_promise_from_foreshadowing',
+                        entity: charPage.frontmatter.title || relPath,
+                        removedCount,
+                        floor: resolvedQueriesForCharSync[0].floor
+                    });
+                }
+            }
+        }
     }
 
     // 新建本幕摘要页 wiki/episodes/ep-XXXX-YYYY.md
@@ -596,6 +819,35 @@ export async function mergeChangeset({
         sortSectionByFloor(page, '已知事实');
         sortSectionByFloor(page, '事件年表');
         nextFiles[relPath] = serializePageMarkdown(page);
+    }
+
+    // 6.2 统一待办状态账本：应用 loop_audit 强制逐项表态、纯代码热度衰减，并同源重渲未锁定 Markdown 视图
+    if (!recompileRange) {
+        const auditRes = applyLoopAuditDecisions(ledger, changeset.loop_audit || [], { floorRange, rawRelPath });
+        if (auditRes.length > 0) {
+            ledgerTouched = true;
+            for (const ar of auditRes) {
+                if (ar.action !== 'keep') {
+                    changeLog.push({ type: `loop_${ar.action}`, entity: ar.id, detail: ar.note || ar.action, floor: ar.floor || floorRange[1] });
+                }
+            }
+        }
+        const immDecay = settings?.injection?.immediateLoopDecayFloors ?? 50;
+        const arcDecay = settings?.injection?.arcLoopDecayFloors ?? 180;
+        const decayed = applyLoopDecay(ledger, {
+            currentFloor: floorRange[1],
+            immediateDecayFloors: immDecay,
+            arcDecayFloors: arcDecay
+        });
+        if (decayed.length > 0) {
+            ledgerTouched = true;
+            changeLog.push({ type: 'loop_decay', count: decayed.length, floor: floorRange[1] });
+        }
+        if (ledgerTouched || ledger.items.length > 0) {
+            ledger.updatedThrough = Math.max(ledger.updatedThrough || 0, Number(floorRange[1] || 0));
+            nextFiles[LOOPS_LEDGER_PATH] = serializeLedger(ledger);
+            syncLedgerToMarkdownFiles(ledger, nextFiles, { protectedLogs });
+        }
     }
 
     // 6.5 正文内联双链别名归一：[[别名]] -> [[正名]]。
@@ -697,5 +949,124 @@ export function purgeFloorRangeFromFiles(files, startFloor, endFloor) {
         }
         if (touched) out[relPath] = serializePageMarkdown(page);
     }
+    // 同步清理统一待办账本 loops.json 中创建于重编/删除区间的条目（并恢复被误关的旧条目）
+    if (out[LOOPS_LEDGER_PATH]) {
+        const ledger = loadOrBootstrapLedger(out);
+        const ledgerChanged = purgeLedgerFloorRange(ledger, startFloor, endFloor);
+        if (ledgerChanged > 0) {
+            out[LOOPS_LEDGER_PATH] = serializeLedger(ledger);
+            syncLedgerToMarkdownFiles(ledger, out);
+            removed += ledgerChanged;
+        }
+    }
     return { files: out, removed };
+}
+
+/** 一键将源化名/分裂实体页无损合并至目标正名页，重写全库 [[双链]] 与账本归属，删除源页。 */
+export function mergeEntityPages(filesMap = {}, { sourceRelPath = '', targetRelPath = '' } = {}) {
+    if (!sourceRelPath || !targetRelPath || sourceRelPath === targetRelPath) {
+        throw new Error('请选择两个不同的词条进行合并');
+    }
+    if (!filesMap[sourceRelPath] || !filesMap[targetRelPath]) {
+        throw new Error('源词条或目标词条不存在');
+    }
+    const nextFiles = { ...filesMap };
+    const srcPage = parsePageMarkdown(nextFiles[sourceRelPath]);
+    const dstPage = parsePageMarkdown(nextFiles[targetRelPath]);
+    if (isPageLocked(dstPage)) {
+        throw new Error('目标词条已整页锁定，请先解锁后再合并');
+    }
+    const srcTitle = String(srcPage.frontmatter?.title || normalizePageId(sourceRelPath)).trim();
+    const dstTitle = String(dstPage.frontmatter?.title || normalizePageId(targetRelPath)).trim();
+
+    // 1. 合并 frontmatter.aliases 与 sources
+    const aliasSet = new Set(Array.isArray(dstPage.frontmatter.aliases) ? dstPage.frontmatter.aliases : []);
+    if (srcTitle && srcTitle !== dstTitle) aliasSet.add(srcTitle);
+    for (const a of srcPage.frontmatter.aliases || []) {
+        if (a && a !== dstTitle) aliasSet.add(String(a).trim());
+    }
+    dstPage.frontmatter.aliases = Array.from(aliasSet);
+
+    const srcSet = new Set(Array.isArray(dstPage.frontmatter.sources) ? dstPage.frontmatter.sources : []);
+    for (const s of srcPage.frontmatter.sources || []) {
+        if (s) srcSet.add(String(s).trim());
+    }
+    dstPage.frontmatter.sources = Array.from(srcSet);
+    dstPage.frontmatter.first_floor = Math.min(
+        Number(dstPage.frontmatter.first_floor || 999999),
+        Number(srcPage.frontmatter.first_floor || 999999)
+    );
+    if (dstPage.frontmatter.first_floor === 999999) dstPage.frontmatter.first_floor = 0;
+    dstPage.frontmatter.updated_through = Math.max(
+        Number(dstPage.frontmatter.updated_through || 0),
+        Number(srcPage.frontmatter.updated_through || 0)
+    );
+
+    // 2. 按小节无损并集合并正文列表行（尊重目标页小节锁）
+    let mergedBullets = 0;
+    for (const sSec of srcPage.sections || []) {
+        const sLines = parseSectionBullets(sSec.content || '');
+        if (sLines.length === 0) continue;
+        if (isSectionLocked(dstPage, sSec.heading)) continue;
+        const dSec = ensureSection(dstPage, sSec.heading);
+        for (const line of sLines) {
+            if (appendUniqueBullet(dSec, line)) mergedBullets++;
+        }
+    }
+
+    nextFiles[targetRelPath] = serializePageMarkdown(dstPage);
+    delete nextFiles[sourceRelPath];
+
+    // 3. 若存在源人物归档页，一并合并入目标人物归档页
+    const srcArchiveRel = sourceRelPath.endsWith('.md') ? sourceRelPath.replace(/\.md$/, '-archive.md') : '';
+    const dstArchiveRel = targetRelPath.endsWith('.md') ? targetRelPath.replace(/\.md$/, '-archive.md') : '';
+    if (srcArchiveRel && nextFiles[srcArchiveRel]) {
+        if (nextFiles[dstArchiveRel]) {
+            const sa = parsePageMarkdown(nextFiles[srcArchiveRel]);
+            const da = parsePageMarkdown(nextFiles[dstArchiveRel]);
+            const dSec = ensureSection(da, '归档事实');
+            for (const s of sa.sections || []) {
+                for (const line of parseSectionBullets(s.content || '')) {
+                    appendUniqueBullet(dSec, line);
+                }
+            }
+            nextFiles[dstArchiveRel] = serializePageMarkdown(da);
+        } else {
+            nextFiles[dstArchiveRel] = nextFiles[srcArchiveRel];
+        }
+        delete nextFiles[srcArchiveRel];
+    }
+
+    // 4. 全库重写 [[源名]] -> [[目标名]]
+    let rewrittenLinks = 0;
+    if (srcTitle && dstTitle && srcTitle !== dstTitle) {
+        const esc = srcTitle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const linkRe = new RegExp(`\\[\\[${esc}(\\|[^\\]]*)?\\]\\]`, 'g');
+        for (const rp of Object.keys(nextFiles)) {
+            if (!rp.startsWith('wiki/') || !rp.endsWith('.md')) continue;
+            const before = nextFiles[rp];
+            const after = before.replace(linkRe, (_m, pipe) => {
+                rewrittenLinks++;
+                return `[[${dstTitle}${pipe || ''}]]`;
+            });
+            if (after !== before) nextFiles[rp] = after;
+        }
+    }
+
+    // 5. 同步迁移待办账本归属名
+    if (nextFiles[LOOPS_LEDGER_PATH] && srcTitle && dstTitle && srcTitle !== dstTitle) {
+        const ledger = loadOrBootstrapLedger(nextFiles);
+        if (renameOwnerInLedger(ledger, srcTitle, dstTitle) > 0) {
+            nextFiles[LOOPS_LEDGER_PATH] = serializeLedger(ledger);
+            syncLedgerToMarkdownFiles(ledger, nextFiles);
+        }
+    }
+
+    return {
+        nextFiles,
+        srcTitle,
+        dstTitle,
+        mergedBullets,
+        rewrittenLinks
+    };
 }

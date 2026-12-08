@@ -157,11 +157,24 @@ export function computeFloorBoundaryAnchor(messages, compiledThrough = 0) {
     if (!Array.isArray(messages) || floor <= 0 || floor > messages.length) return null;
     const msg = messages[floor - 1];
     if (!msg || typeof msg !== 'object') return null;
-    const name = String(msg.name || '').trim();
-    const sendDate = String(msg.send_date ?? '').trim();
-    const headText = String(msg.mes ?? msg.content ?? '').replace(/\s+/g, ' ').trim().slice(0, 80);
-    const sig = fnv1aHex(`${name}|${sendDate}|${headText}`);
-    return { floor, sig };
+    const sigOf = (f) => {
+        const m = messages[f - 1];
+        if (!m || typeof m !== 'object') return '';
+        const name = String(m.name || '').trim();
+        const sendDate = String(m.send_date ?? '').trim();
+        const headText = String(m.mes ?? m.content ?? '').replace(/\s+/g, ' ').trim().slice(0, 80);
+        return fnv1aHex(`${name}|${sendDate}|${headText}`);
+    };
+    const sig = sigOf(floor);
+    // 额外采样稀疏检查点指纹（每 20 楼采样一次，上限 24 个），用于精准判断删楼/分支的真实分叉楼层
+    const step = Math.max(20, Math.ceil(floor / 24));
+    const checkpoints = [];
+    for (let f = step; f < floor; f += step) {
+        const cs = sigOf(f);
+        if (cs) checkpoints.push({ floor: f, sig: cs });
+    }
+    checkpoints.push({ floor, sig });
+    return { floor, sig, checkpoints };
 }
 
 export function detectFloorShift(messages, boundaryAnchor, compiledThrough = 0) {
@@ -171,28 +184,91 @@ export function detectFloorShift(messages, boundaryAnchor, compiledThrough = 0) 
         Math.floor(Number(compiledThrough) || 0)
     );
     if (expectedFloor <= 0) {
-        return { shifted: false, expectedFloor: 0, currentTotal: msgs.length, reason: '' };
+        return { shifted: false, expectedFloor: 0, currentTotal: msgs.length, safeFloor: 0, reason: '' };
     }
+    const sigOf = (f) => {
+        const m = msgs[f - 1];
+        if (!m || typeof m !== 'object') return '';
+        const name = String(m.name || '').trim();
+        const sendDate = String(m.send_date ?? '').trim();
+        const headText = String(m.mes ?? m.content ?? '').replace(/\s+/g, ' ').trim().slice(0, 80);
+        return fnv1aHex(`${name}|${sendDate}|${headText}`);
+    };
+    const checkpoints = Array.isArray(boundaryAnchor?.checkpoints) && boundaryAnchor.checkpoints.length
+        ? boundaryAnchor.checkpoints
+        : (boundaryAnchor?.floor > 0 && boundaryAnchor?.sig ? [{ floor: boundaryAnchor.floor, sig: boundaryAnchor.sig }] : []);
+
+    // 计算当前聊天仍完全吻合的最高检查点安全水位线
+    let lastMatchedCheckpoint = 0;
+    let firstMismatchFloor = 0;
+    for (const cp of checkpoints) {
+        if (cp.floor > msgs.length) {
+            if (!firstMismatchFloor) firstMismatchFloor = msgs.length + 1;
+            break;
+        }
+        if (sigOf(cp.floor) === cp.sig) {
+            lastMatchedCheckpoint = cp.floor;
+        } else {
+            if (!firstMismatchFloor) firstMismatchFloor = cp.floor;
+            break;
+        }
+    }
+
     if (msgs.length < expectedFloor) {
+        const safeFloor = firstMismatchFloor > 0 ? Math.min(msgs.length, lastMatchedCheckpoint || msgs.length) : msgs.length;
         return {
             shifted: true,
             expectedFloor,
             currentTotal: msgs.length,
+            safeFloor,
             reason: `当前仅剩 ${msgs.length} 楼，小于已编译进度 F${expectedFloor}`
         };
     }
-    if (boundaryAnchor?.floor > 0 && boundaryAnchor?.sig) {
-        const currentAnchor = computeFloorBoundaryAnchor(msgs, boundaryAnchor.floor);
-        if (!currentAnchor || currentAnchor.sig !== boundaryAnchor.sig) {
-            return {
-                shifted: true,
-                expectedFloor: boundaryAnchor.floor,
-                currentTotal: msgs.length,
-                reason: `第 F${boundaryAnchor.floor} 楼内容指纹已变化（可能删除了中间旧楼导致楼层编号整体偏移）`
-            };
+    if (firstMismatchFloor > 0) {
+        return {
+            shifted: true,
+            expectedFloor,
+            currentTotal: msgs.length,
+            safeFloor: lastMatchedCheckpoint,
+            reason: `第 F${firstMismatchFloor} 楼内容指纹已变化（可能删除了中间旧楼或切换至平行分支）`
+        };
+    }
+    return { shifted: false, expectedFloor, currentTotal: msgs.length, safeFloor: expectedFloor, reason: '' };
+}
+
+/** 根据当前聊天消息与当前 Vault 全部历史 Commit，给出两级对齐计划：有匹配祖先快照走回滚，无备份走按楼精准摘除。 */
+export function planFloorDriftAlignment(messages, headCommit, vaultCommits = []) {
+    const msgs = Array.isArray(messages) ? messages : [];
+    const compiledThrough = Number(headCommit?.compiledThrough ?? 0);
+    const shift = detectFloorShift(msgs, headCommit?.boundaryAnchor, compiledThrough);
+    if (!shift.shifted) {
+        return { needed: false, shift, mode: 'none', ancestorCommit: null, safeFloor: compiledThrough };
+    }
+
+    // 优先在同 Vault 历史 Commit 中寻找与当前聊天完全吻合的最高进度祖先快照
+    const candidates = (vaultCommits || [])
+        .filter((c) => c && c.commitId !== headCommit?.commitId && Number(c.compiledThrough ?? 0) <= msgs.length)
+        .sort((a, b) => (Number(b.compiledThrough || 0) - Number(a.compiledThrough || 0)) || ((b.timestamp || 0) - (a.timestamp || 0)));
+
+    for (const cand of candidates) {
+        const cFloor = Number(cand.compiledThrough ?? 0);
+        if (cFloor === 0) {
+            return { needed: true, shift, mode: 'rollback_ancestor', ancestorCommit: cand, safeFloor: 0 };
+        }
+        const check = detectFloorShift(msgs, cand.boundaryAnchor, cFloor);
+        if (!check.shifted) {
+            return { needed: true, shift, mode: 'rollback_ancestor', ancestorCommit: cand, safeFloor: cFloor };
         }
     }
-    return { shifted: false, expectedFloor, currentTotal: msgs.length, reason: '' };
+
+    // 所有旧备份均已清空或不匹配：切到按楼层精准摘除兜底方案
+    return {
+        needed: true,
+        shift,
+        mode: 'purge_no_backup',
+        ancestorCommit: null,
+        safeFloor: Math.max(0, Math.min(msgs.length, shift.safeFloor))
+    };
 }
 
 // 在酒馆宿主中取消隐藏指定区间（只针对当前仍处于 is_system === true 的楼层，绝不误伤未隐藏楼）

@@ -194,14 +194,66 @@ const rawText = await callModel({ messages});
 const summary = cleanArcText(rawText);
 if (!summary) throw new Error(`整卷归档 F${group.startFloor}–F${group.endFloor} 模型返回为空`);
 const relPath = makeArcRelPath(group.startFloor, group.endFloor);
-return {
-relPath,
-markdown: buildArcPageMarkdown({
-startFloor: group.startFloor,
-endFloor: group.endFloor,
-summary,
-episodes: group.episodes
-}),
-summary
-};
+    return {
+        relPath,
+        markdown: buildArcPageMarkdown({
+            startFloor: group.startFloor,
+            endFloor: group.endFloor,
+            summary,
+            episodes: group.episodes
+        }),
+        summary
+    };
+}
+
+/** 搭车整卷归档做低频宏观待办审计：将本卷摘要与长期悬而未决的 open/dormant 条目对照批量核销或作废。 */
+export function buildArcLoopAuditMessages({ arcSummary = '', arcRange = [1, 100], openLoops = [], settings = null, stContext = null } = {}) {
+    const listText = (openLoops || [])
+        .slice(0, 40)
+        .map((it) => `- [${it.id}][F${it.createdFloor || 0}][${it.status}]${it.owners?.length ? `[${it.owners.join('/')}]` : ''} ${it.text}`)
+        .join('\n');
+    const userContent = [
+        `请根据下方【整卷剧情摘要 F${arcRange[0]}–F${arcRange[1]}】，批量核查【当前未完结待办与伏笔列表】，找出已在本卷中履行揭晓、或因剧情大幅转向而彻底过期作废的旧条目。`,
+        '仅对确定发生变化（resolved / expired / progressed）的条目输出记录，仍有效或无关的无需输出。',
+        '严格输出单个 JSON 对象：{"loop_audit":[{"id":"原id","status":"resolved | expired | progressed","note":"简短依据","floor":100}]}',
+        '',
+        '【整卷剧情摘要】',
+        String(arcSummary || '').slice(0, 2400),
+        '',
+        '【当前未完结待办与伏笔列表】',
+        listText || '（无）'
+    ].join('\n');
+    return composeMessagesWithStPreset({
+        baseSystemContent: '你是长篇档案宏观审计器，只输出合法 JSON 对象，不加解释。',
+        userTaskContent: userContent,
+        settings,
+        stContext,
+        stage: 'arc'
+    });
+}
+
+export function parseArcLoopAuditResult(rawText) {
+    let s = String(rawText || '').trim();
+    const tagMatches = Array.from(s.matchAll(/<wikicore_json>([\s\S]*?)<\/wikicore_json>/gi));
+    if (tagMatches.length > 0) s = tagMatches[tagMatches.length - 1][1].trim();
+    s = s.replace(/<(?:think|thinking|thought)>[\s\S]*?<\/(?:think|thinking|thought)>/gi, '').trim();
+    const fence = s.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    if (fence) s = fence[1].trim();
+    const first = s.indexOf('{');
+    const last = s.lastIndexOf('}');
+    if (first < 0 || last <= first) return [];
+    try {
+        const parsed = JSON.parse(s.slice(first, last + 1));
+        const arr = Array.isArray(parsed?.loop_audit) ? parsed.loop_audit : [];
+        return arr
+            .filter((x) => x && typeof x === 'object' && x.id && x.status)
+            .map((x) => ({
+                id: String(x.id).trim(),
+                status: String(x.status).trim().toLowerCase(),
+                note: String(x.note || '').trim(),
+                floor: Number(x.floor) || 0
+            }));
+    } catch {
+        return [];
+    }
 }

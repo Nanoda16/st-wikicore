@@ -8,7 +8,7 @@ import {
     LOCKED_EXTRACTION_SCHEMA,
     resolveExtractDetailPreset
 } from '../config/defaults.js';
-import { extractStPresetMessages, listAvailableStPresets } from '../write-path/st-preset-bridge.js';
+import { extractStPresetMessages, listAvailableStPresets, resolveInsertPosition } from '../write-path/st-preset-bridge.js';
 import { showToast } from './workspace-dialog.js';
 
 function esc(s) {
@@ -35,9 +35,23 @@ export function createPromptsTab(app) {
         const stPreset = {
             enabled: false,
             presetName: '',
+            insertPosition: 'chat_history',
+            autoFilter: true,
+            injectModeSwitch: true,
+            excludedByPreset: {},
+            overridesByPreset: {},
             applyTo: { extract: true, synthesis: true, arc: true },
             ...(p.stPreset || {})
         };
+        stPreset.insertPosition = resolveInsertPosition(stPreset);
+        stPreset.autoFilter = p.stPreset?.autoFilter !== false;
+        stPreset.injectModeSwitch = p.stPreset?.injectModeSwitch !== false;
+        stPreset.excludedByPreset = (p.stPreset?.excludedByPreset && typeof p.stPreset.excludedByPreset === 'object')
+            ? p.stPreset.excludedByPreset
+            : {};
+        stPreset.overridesByPreset = (p.stPreset?.overridesByPreset && typeof p.stPreset.overridesByPreset === 'object')
+            ? p.stPreset.overridesByPreset
+            : {};
         stPreset.applyTo = {
             extract: true,
             synthesis: true,
@@ -47,26 +61,107 @@ export function createPromptsTab(app) {
 
         container.innerHTML = '';
 
-        // 0. 接入酒馆主预设适配模式（前置挂载酒馆预设提示词，将编译任务与 JSON 格式放入 User 消息栏）
+        // 0. 接入酒馆主预设适配模式（自动特征预筛 + 1-Shot 断流 + Chat History 插入与内容指纹覆写）
         const stContext = typeof app.getStContext === 'function' ? app.getStContext() : null;
         const presetInfo = listAvailableStPresets(stContext);
         const extractedPreview = showPresetPreview
-            ? extractStPresetMessages(stContext, { presetName: stPreset.presetName || '' })
+            ? extractStPresetMessages(stContext, {
+                presetName: stPreset.presetName || '',
+                excludedByPreset: stPreset.excludedByPreset,
+                overridesByPreset: stPreset.overridesByPreset,
+                autoFilter: stPreset.autoFilter
+            })
             : null;
+
+        const renderPresetPreviewList = (preview) => {
+            if (!preview?.ok) {
+                return `<div class="wc-log-box" style="margin-top:8px;">${esc(`未能读取到有效预设条目：${preview?.reason || '未知原因'}。实际运行时仍会将任务与 JSON 格式放入 User 消息兜底发送。`)}</div>`;
+            }
+            const pos = stPreset.insertPosition;
+            const beforeAll = preview.allMessages.filter((m) => m.section === 'before_history');
+            const afterAll = preview.allMessages.filter((m) => m.section === 'after_history');
+            const activeAfterCount = pos === 'before_history' ? 0 : preview.afterHistory.length;
+            const activeTotalCount = preview.beforeHistory.length + activeAfterCount;
+
+            const renderItemRow = (m, idx, skippedByMode = false) => `
+                <label class="wc-preset-entry ${m.excluded || skippedByMode ? 'is-muted' : ''}">
+                    <input type="checkbox" data-preset-entry-key="${esc(m.key)}" data-preset-entry-hash="${esc(m.contentHash || '')}" ${!m.excluded ? 'checked' : ''} ${skippedByMode ? 'disabled' : ''} />
+                    <div class="wc-preset-entry-body">
+                        <div class="wc-preset-entry-head">
+                            <span class="wc-tag wc-mono">${idx}. ${esc(m.role)}</span>
+                            <strong class="wc-preset-entry-name">${esc(m.name)}</strong>
+                            ${skippedByMode
+                                ? '<span class="wc-tag">当前模式已跳过后段</span>'
+                                : (m.autoExcluded
+                                    ? `<span class="wc-tag">自动屏蔽 · ${esc(m.reason)}</span>`
+                                    : (m.excluded
+                                        ? '<span class="wc-tag">已手动排除</span>'
+                                        : (m.verdict === 'keep' ? `<span class="wc-tag wc-tag-ok">${esc(m.reason)}</span>` : '')))}
+                        </div>
+                        <div class="wc-muted wc-preset-entry-snippet">${esc(m.content.slice(0, 120))}${m.content.length > 120 ? '…' : ''}</div>
+                    </div>
+                </label>
+            `;
+
+            const taskBanner = `
+                <div class="wc-preset-insert-marker">
+                    <span class="wc-tag wc-tag-ok wc-mono">user · 任务插入点</span>
+                    <strong>ST-WikiCore 任务指令 + 锁定 JSON Schema + 待编译原文</strong>
+                    <span class="wc-muted">${
+                        pos === 'chat_history'
+                            ? (preview.hasChatHistoryMarker ? '精准位于原预设 Chat History 位置' : '未探测到 Chat History 占位符，已自动置底')
+                            : (pos === 'before_history' ? '仅保留 Chat History 之前，任务置底' : '全部已选预设前置，任务置底')
+                    }</span>
+                </div>
+            `;
+
+            const rows = [];
+            let seq = 0;
+            for (const m of beforeAll) {
+                seq++;
+                rows.push(renderItemRow(m, seq, false));
+            }
+            if (pos === 'chat_history' && preview.hasChatHistoryMarker) {
+                rows.push(taskBanner);
+            }
+            for (const m of afterAll) {
+                seq++;
+                rows.push(renderItemRow(m, seq, pos === 'before_history'));
+            }
+            if (pos !== 'chat_history' || !preview.hasChatHistoryMarker) {
+                rows.push(taskBanner);
+            }
+
+            return `
+                <div class="wc-preset-preview-box">
+                    <div class="wc-row" style="justify-content:space-between;align-items:center;margin-bottom:8px;">
+                        <span class="wc-muted" style="font-size:12px;">
+                            预设「<strong>${esc(preview.presetName)}</strong>」：实际发送 <strong>${activeTotalCount}</strong> / ${preview.allMessages.length} 条${preview.hasChatHistoryMarker ? `（Chat History 前 ${beforeAll.length} 条 · 后 ${afterAll.length} 条）` : '（未含 Chat History 占位符）'}，已自动跳过 ${preview.skippedCount} 条占位符/空条目。
+                        </span>
+                        <div class="wc-row" style="gap:6px;">
+                            <button type="button" class="wc-btn wc-btn-sm" id="wc-preset-reset-auto">恢复智能预筛</button>
+                            ${preview.hasChatHistoryMarker ? '<button type="button" class="wc-btn wc-btn-sm" id="wc-preset-only-before">仅勾选前段</button>' : ''}
+                            <button type="button" class="wc-btn wc-btn-sm" id="wc-preset-enable-all">全部勾选</button>
+                        </div>
+                    </div>
+                    <div class="wc-preset-entry-list">${rows.join('')}</div>
+                </div>
+            `;
+        };
 
         const stPresetSec = document.createElement('section');
         stPresetSec.className = 'wc-section';
         stPresetSec.innerHTML = `
             <div class="wc-section-head">
-                <h3 class="wc-section-title">酒馆主预设适配（将任务与 JSON 格式放入用户输入栏）</h3>
-                <button type="button" class="wc-btn wc-btn-sm" id="wc-preview-st-preset">${showPresetPreview ? '收起预设预览' : '预览读到的预设'}</button>
+                <h3 class="wc-section-title">酒馆主预设适配</h3>
+                <button type="button" class="wc-btn wc-btn-sm" id="wc-preview-st-preset">${showPresetPreview ? '收起预设预览' : '预览与筛选条目'}</button>
             </div>
             <label class="wc-check-row" style="min-height:36px;">
                 <input type="checkbox" id="wc-st-preset-toggle" ${stPreset.enabled ? 'checked' : ''} />
-                <span>开启酒馆预设适配：发送副模型时前置挂载酒馆主预设提示词，并把编译任务与 JSON 输出格式全部放入最后一条 User 消息</span>
+                <span>开启酒馆预设适配：发送副模型时带入酒馆预设提示词，并将编译任务与 JSON 格式按选定位置接入</span>
             </label>
             <div class="wc-muted" style="line-height:1.6;">
-                适合使用各类酒馆破限预设、防截断预设或自定义系统预设的玩家。开启后会自动跳过主聊天历史、世界书与角色卡占位符，只带入预设中的有效系统/破限条目；关闭时则使用纯内置的 System + User 精简结构。
+                默认将 ST-WikiCore 任务精准插入酒馆预设的 <span class="wc-mono">Chat History</span> 位置，贴合多数预设的上下文包裹与后置破限结构；若主预设后段带有 1500 字文风、小总结等 RP 正文规则，建议切到「仅保留 Chat History 之前」或展开上方预览逐条取消勾选干扰条目。
             </div>
             <div class="wc-grid-2" style="margin-top:8px;">
                 <label class="wc-field">
@@ -76,34 +171,44 @@ export function createPromptsTab(app) {
                         ${presetInfo.presetNames.map((name) => `<option value="${esc(name)}" ${stPreset.presetName === name ? 'selected' : ''}>${esc(name)}</option>`).join('')}
                     </select>
                 </label>
-                <div class="wc-field">
-                    <span class="wc-label">生效阶段</span>
-                    <div class="wc-row" style="gap:12px;min-height:38px;">
-                        <label class="wc-check-row" style="min-height:32px;">
-                            <input type="checkbox" data-preset-stage="extract" ${stPreset.applyTo.extract ? 'checked' : ''} ${!stPreset.enabled ? 'disabled' : ''} />
-                            <span>批次抽取</span>
-                        </label>
-                        <label class="wc-check-row" style="min-height:32px;">
-                            <input type="checkbox" data-preset-stage="synthesis" ${stPreset.applyTo.synthesis ? 'checked' : ''} ${!stPreset.enabled ? 'disabled' : ''} />
-                            <span>画像刷新</span>
-                        </label>
-                        <label class="wc-check-row" style="min-height:32px;">
-                            <input type="checkbox" data-preset-stage="arc" ${stPreset.applyTo.arc ? 'checked' : ''} ${!stPreset.enabled ? 'disabled' : ''} />
-                            <span>整卷归档</span>
-                        </label>
-                    </div>
+                <label class="wc-field">
+                    <span class="wc-label">任务插入位置</span>
+                    <select class="wc-select" id="wc-st-preset-position" ${!stPreset.enabled ? 'disabled' : ''}>
+                        <option value="chat_history" ${stPreset.insertPosition === 'chat_history' ? 'selected' : ''}>插入到 Chat History 位置（推荐，贴合原预设结构）</option>
+                        <option value="before_history" ${stPreset.insertPosition === 'before_history' ? 'selected' : ''}>仅保留 Chat History 之前，任务置底（屏蔽后段文风规则）</option>
+                        <option value="append_end" ${stPreset.insertPosition === 'append_end' ? 'selected' : ''}>全部预设前置，任务置底</option>
+                    </select>
+                </label>
+            </div>
+            <div class="wc-row" style="gap:14px;margin-top:6px;">
+                <label class="wc-check-row" style="min-height:32px;">
+                    <input type="checkbox" id="wc-st-preset-autofilter" ${stPreset.autoFilter ? 'checked' : ''} ${!stPreset.enabled ? 'disabled' : ''} />
+                    <span>智能预筛排除字数、状态栏与文风干扰项</span>
+                </label>
+                <label class="wc-check-row" style="min-height:32px;">
+                    <input type="checkbox" id="wc-st-preset-modeswitch" ${stPreset.injectModeSwitch ? 'checked' : ''} ${!stPreset.enabled ? 'disabled' : ''} />
+                    <span>插入 1-Shot 编译器切换问答防续写</span>
+                </label>
+            </div>
+            <div class="wc-field" style="margin-top:8px;">
+                <span class="wc-label">生效阶段</span>
+                <div class="wc-row" style="gap:12px;min-height:36px;">
+                    <label class="wc-check-row" style="min-height:32px;">
+                        <input type="checkbox" data-preset-stage="extract" ${stPreset.applyTo.extract ? 'checked' : ''} ${!stPreset.enabled ? 'disabled' : ''} />
+                        <span>批次抽取</span>
+                    </label>
+                    <label class="wc-check-row" style="min-height:32px;">
+                        <input type="checkbox" data-preset-stage="synthesis" ${stPreset.applyTo.synthesis ? 'checked' : ''} ${!stPreset.enabled ? 'disabled' : ''} />
+                        <span>画像刷新</span>
+                    </label>
+                    <label class="wc-check-row" style="min-height:32px;">
+                        <input type="checkbox" data-preset-stage="arc" ${stPreset.applyTo.arc ? 'checked' : ''} ${!stPreset.enabled ? 'disabled' : ''} />
+                        <span>整卷归档</span>
+                    </label>
                 </div>
             </div>
             ${!presetInfo.available ? '<div class="wc-muted" style="font-size:12px;">当前环境未探测到酒馆 Chat Completion 预设列表（在酒馆对话页中打开本插件时将自动读取）。</div>' : ''}
-            ${showPresetPreview ? `
-                <div class="wc-log-box" style="max-height:200px;margin-top:8px;">${
-                    extractedPreview?.ok
-                        ? esc(`已从「${extractedPreview.presetName}」读取 ${extractedPreview.messages.length} 条有效预设消息（已自动跳过 ${extractedPreview.skippedCount} 条占位符/空条目）：\n\n` +
-                            extractedPreview.messages.map((m, idx) => `${idx + 1}. [${m.role}] ${m.name}\n${m.content.slice(0, 140)}${m.content.length > 140 ? '…' : ''}`).join('\n\n') +
-                            '\n\n最后附加：[user] ST-WikiCore 任务指令 + 锁定 JSON Schema + 待编译原文')
-                        : esc(`未能读取到有效预设条目：${extractedPreview?.reason || '未知原因'}。实际运行时仍会将任务与 JSON 格式放入 User 消息兜底发送。`)
-                }</div>
-            ` : ''}
+            ${showPresetPreview ? renderPresetPreviewList(extractedPreview) : ''}
         `;
 
         stPresetSec.querySelector('#wc-st-preset-toggle').addEventListener('change', async (e) => {
@@ -116,6 +221,18 @@ export function createPromptsTab(app) {
             showToast(e.target.value ? `已指定预设：${e.target.value}` : '已设为自动跟随当前激活主预设');
             if (showPresetPreview) renderPrompts(container);
         });
+        stPresetSec.querySelector('#wc-st-preset-position').addEventListener('change', async (e) => {
+            await app.settingsStore.setPath('prompts.stPreset.insertPosition', e.target.value);
+            showToast('已更新任务插入位置');
+            if (showPresetPreview) renderPrompts(container);
+        });
+        stPresetSec.querySelector('#wc-st-preset-autofilter')?.addEventListener('change', async (e) => {
+            await app.settingsStore.setPath('prompts.stPreset.autoFilter', e.target.checked);
+            if (showPresetPreview) renderPrompts(container);
+        });
+        stPresetSec.querySelector('#wc-st-preset-modeswitch')?.addEventListener('change', async (e) => {
+            await app.settingsStore.setPath('prompts.stPreset.injectModeSwitch', e.target.checked);
+        });
         stPresetSec.querySelectorAll('[data-preset-stage]').forEach((cb) => {
             cb.addEventListener('change', async () => {
                 await app.settingsStore.setPath(`prompts.stPreset.applyTo.${cb.dataset.presetStage}`, cb.checked);
@@ -125,6 +242,70 @@ export function createPromptsTab(app) {
             showPresetPreview = !showPresetPreview;
             renderPrompts(container);
         });
+        if (showPresetPreview && extractedPreview?.ok) {
+            const targetPresetKey = extractedPreview.presetName;
+            stPresetSec.querySelectorAll('[data-preset-entry-key]').forEach((cb) => {
+                cb.addEventListener('change', async () => {
+                    const entryKey = cb.dataset.presetEntryKey;
+                    const entryHash = cb.dataset.presetEntryHash || '';
+                    await app.settingsStore.update((draft) => {
+                        if (!draft.prompts.stPreset.overridesByPreset || typeof draft.prompts.stPreset.overridesByPreset !== 'object') {
+                            draft.prompts.stPreset.overridesByPreset = {};
+                        }
+                        if (!draft.prompts.stPreset.overridesByPreset[targetPresetKey]) {
+                            draft.prompts.stPreset.overridesByPreset[targetPresetKey] = {};
+                        }
+                        draft.prompts.stPreset.overridesByPreset[targetPresetKey][entryKey] = {
+                            excluded: !cb.checked,
+                            contentHash: entryHash
+                        };
+                        return draft;
+                    });
+                    renderPrompts(container);
+                });
+            });
+            stPresetSec.querySelector('#wc-preset-reset-auto')?.addEventListener('click', async () => {
+                await app.settingsStore.update((draft) => {
+                    draft.prompts.stPreset.autoFilter = true;
+                    if (draft.prompts.stPreset.excludedByPreset) delete draft.prompts.stPreset.excludedByPreset[targetPresetKey];
+                    if (draft.prompts.stPreset.overridesByPreset) delete draft.prompts.stPreset.overridesByPreset[targetPresetKey];
+                    return draft;
+                });
+                showToast('已按内容特征恢复智能预筛');
+                renderPrompts(container);
+            });
+            stPresetSec.querySelector('#wc-preset-only-before')?.addEventListener('click', async () => {
+                await app.settingsStore.update((draft) => {
+                    if (!draft.prompts.stPreset.overridesByPreset || typeof draft.prompts.stPreset.overridesByPreset !== 'object') {
+                        draft.prompts.stPreset.overridesByPreset = {};
+                    }
+                    const map = {};
+                    for (const m of extractedPreview.allMessages) {
+                        map[m.key] = { excluded: m.section === 'after_history', contentHash: m.contentHash || '' };
+                    }
+                    draft.prompts.stPreset.overridesByPreset[targetPresetKey] = map;
+                    return draft;
+                });
+                showToast('已取消勾选 Chat History 之后的条目');
+                renderPrompts(container);
+            });
+            stPresetSec.querySelector('#wc-preset-enable-all')?.addEventListener('click', async () => {
+                await app.settingsStore.update((draft) => {
+                    if (draft.prompts.stPreset.excludedByPreset) delete draft.prompts.stPreset.excludedByPreset[targetPresetKey];
+                    if (!draft.prompts.stPreset.overridesByPreset || typeof draft.prompts.stPreset.overridesByPreset !== 'object') {
+                        draft.prompts.stPreset.overridesByPreset = {};
+                    }
+                    const map = {};
+                    for (const m of extractedPreview.allMessages) {
+                        map[m.key] = { excluded: false, contentHash: m.contentHash || '' };
+                    }
+                    draft.prompts.stPreset.overridesByPreset[targetPresetKey] = map;
+                    return draft;
+                });
+                showToast('已恢复勾选全部预设条目');
+                renderPrompts(container);
+            });
+        }
         container.appendChild(stPresetSec);
 
         // 1. 抽取详略档位（卡片化展示篇幅指标与同事件对照示例 + 支持自定义手写要求）

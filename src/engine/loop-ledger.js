@@ -1,0 +1,730 @@
+// 统一待办与伏笔状态账本（wiki/_meta/loops.json）：
+// 人物页「未兑现约定」与全局「未回收伏笔」共用同一稳定 ID 与生命周期状态机，
+// 支持老存档无损自动迁入、新增去重、局部 3-8 条强制审计、纯代码热度衰减与「近期已完结」反向记忆注入。
+
+import {
+    ensureSection,
+    formatSectionBullets,
+    isPageLocked,
+    isSectionLocked,
+    parsePageMarkdown,
+    parseSectionBullets,
+    serializePageMarkdown
+} from './markdown-ast.js';
+
+export const LOOPS_LEDGER_PATH = 'wiki/_meta/loops.json';
+
+export const VALID_LOOP_KINDS = new Set(['promise', 'foreshadow']);
+export const VALID_LOOP_SCOPES = new Set(['immediate', 'arc', 'long_term']);
+export const VALID_LOOP_STATUSES = new Set(['open', 'progressed', 'resolved', 'expired', 'dormant']);
+
+const STOP_BIGRAMS = new Set([
+    '约定', '承诺', '答应', '一起', '以后', '下次', '主角', '完成', '兑现', '已经',
+    '要求', '希望', '打算', '计划', '需要', '可以', '以及', '关于', '这个', '那个',
+    '回收', '伏笔', '未完', '继续', '进行', '准备', '决定'
+]);
+
+export function normalizeLoopText(raw) {
+    return String(raw || '')
+        .replace(/\s*cite:[^\s#]+(?:#F\d+)?/gi, '')
+        .replace(/\[(?:F\d+|fs-[^\]]+|lp-[^\]]+|回收于F\d+|作废于F\d+|已作废|休眠|置顶|立于F\d+[^\]]*)\]/gi, '')
+        .replace(/📌/g, '')
+        .replace(/\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|([^\]]+))?\]\]/g, (_m, t, d) => d || t)
+        .replace(/[\s,，。！？!?:：;；、（）()【】\[\]「」『』“”"'·—\-~]+/g, '')
+        .toLowerCase();
+}
+
+function extractLoopTokens(normStr) {
+    const tokens = new Set();
+    const ascii = normStr.match(/[a-z0-9]{2,}/g) || [];
+    for (const w of ascii) tokens.add(w);
+    const cjkRuns = normStr.match(/[\u4e00-\u9fff]{2,}/g) || [];
+    for (const run of cjkRuns) {
+        for (let i = 0; i < run.length - 1; i++) {
+            const bg = run.slice(i, i + 2);
+            if (!STOP_BIGRAMS.has(bg)) tokens.add(bg);
+        }
+    }
+    return tokens;
+}
+
+export function isSameLoopTopic(textA, textB) {
+    const a = normalizeLoopText(textA);
+    const b = normalizeLoopText(textB);
+    if (!a || !b || a.length < 2 || b.length < 2) return false;
+    if (a.length >= 3 && b.length >= 3 && (a.includes(b) || b.includes(a))) return true;
+    const tA = extractLoopTokens(a);
+    const tB = extractLoopTokens(b);
+    if (tA.size === 0 || tB.size === 0) return false;
+    let hits = 0;
+    for (const t of tB) {
+        if (tA.has(t)) hits++;
+    }
+    const denom = Math.min(tA.size, tB.size);
+    return hits >= 2 && (hits / denom) >= 0.4;
+}
+
+function cleanDisplayText(raw) {
+    return String(raw || '')
+        .replace(/\s*cite:[^\s#]+(?:#F\d+)?/gi, '')
+        .replace(/^\[(?:fs-[^\]]+|lp-[^\]]+|promise)\]\s*/i, '')
+        .replace(/^\[(?:F\d+|回收于F\d+|作废于F\d+)\]\s*/i, '')
+        .replace(/\[(?:置顶|休眠|已作废)\]\s*/g, '')
+        .replace(/📌\s*/g, '')
+        .trim();
+}
+
+function extractFloorFromLine(raw) {
+    const m = String(raw || '').match(/\[(?:回收于|作废于)?F(\d+)\]/i) || String(raw || '').match(/#F(\d+)/i);
+    return m ? Number(m[1]) : 0;
+}
+
+function extractCiteFromLine(raw) {
+    const m = String(raw || '').match(/(cite:[^\s#]+(?:#F\d+)?)/i);
+    return m ? m[1] : '';
+}
+
+function inferScopeFromText(text, kind = 'promise') {
+    const s = String(text || '');
+    if (kind === 'foreshadow') {
+        if (/今晚|明天|明日|稍后|一会儿|当晚|三日内|次日|这几天/.test(s)) return 'immediate';
+        if (/身世|真相|幕后|主线|血海深仇|失踪|预言|终局|秘密/.test(s)) return 'long_term';
+        return 'arc';
+    }
+    if (/以后|将来|终有一天|有朝一日|发誓|一生|永远|报仇|查明真相/.test(s)) return 'long_term';
+    if (/今晚|明天|明日|次日|稍后|晚上|下午|早上|一会|今天|三日内|本周|月末|买|吃饭|赴约|见面|切磋/.test(s)) return 'immediate';
+    return 'arc';
+}
+
+export function createEmptyLedger() {
+    return {
+        version: 1,
+        updatedThrough: 0,
+        items: []
+    };
+}
+
+function nextLoopId(ledger, prefix = 'lp') {
+    const used = new Set((ledger.items || []).map((x) => String(x.id || '').toLowerCase()));
+    let n = (ledger.items || []).length + 1;
+    while (used.has(`${prefix}-${String(n).padStart(3, '0')}`)) {
+        n++;
+    }
+    return `${prefix}-${String(n).padStart(3, '0')}`;
+}
+
+function normalizeItem(raw, fallbackId = 'lp-001') {
+    const kind = VALID_LOOP_KINDS.has(raw?.kind) ? raw.kind : 'promise';
+    const text = cleanDisplayText(raw?.text || '');
+    const scope = VALID_LOOP_SCOPES.has(raw?.scope) ? raw.scope : inferScopeFromText(text, kind);
+    const status = VALID_LOOP_STATUSES.has(raw?.status) ? raw.status : 'open';
+    const createdFloor = Math.max(0, Math.floor(Number(raw?.createdFloor) || 0));
+    const lastProgressedFloor = Math.max(createdFloor, Math.floor(Number(raw?.lastProgressedFloor) || createdFloor));
+    const lastAuditedFloor = Math.max(lastProgressedFloor, Math.floor(Number(raw?.lastAuditedFloor) || lastProgressedFloor));
+    const closedFloor = (status === 'resolved' || status === 'expired')
+        ? Math.max(0, Math.floor(Number(raw?.closedFloor || raw?.evidenceFloor) || lastProgressedFloor))
+        : 0;
+    const owners = Array.from(new Set(
+        (Array.isArray(raw?.owners) ? raw.owners : [])
+            .map((x) => String(x || '').trim())
+            .filter(Boolean)
+    ));
+    return {
+        id: String(raw?.id || fallbackId).trim() || fallbackId,
+        kind,
+        scope,
+        owners,
+        text,
+        status,
+        pinned: Boolean(raw?.pinned),
+        createdFloor,
+        lastProgressedFloor,
+        lastAuditedFloor,
+        closedFloor,
+        progressNote: String(raw?.progressNote || '').trim(),
+        evidenceFloor: Math.max(0, Math.floor(Number(raw?.evidenceFloor) || createdFloor)),
+        cite: String(raw?.cite || '').trim()
+    };
+}
+
+/** 从 filesMap 读取统一账本；若老存档尚无 loops.json，则从 foreshadowing.md 与各角色页「未兑现约定」自动无损迁入。 */
+export function loadOrBootstrapLedger(filesMap = {}) {
+    const rawJson = filesMap?.[LOOPS_LEDGER_PATH];
+    if (rawJson && typeof rawJson === 'string') {
+        try {
+            const parsed = JSON.parse(rawJson);
+            if (parsed && Array.isArray(parsed.items)) {
+                const ledger = {
+                    version: 1,
+                    updatedThrough: Math.max(0, Math.floor(Number(parsed.updatedThrough) || 0)),
+                    items: parsed.items
+                        .map((item, idx) => normalizeItem(item, `lp-${String(idx + 1).padStart(3, '0')}`))
+                        .filter((item) => item.text.length > 0)
+                };
+                return ledger;
+            }
+        } catch {
+            // 损坏时退回到从 Markdown 重建，绝不阻断流程
+        }
+    }
+
+    const ledger = createEmptyLedger();
+    const fsMd = filesMap?.['wiki/_meta/foreshadowing.md'] || '';
+    if (fsMd) {
+        try {
+            const fsPage = parsePageMarkdown(fsMd);
+            ledger.updatedThrough = Math.max(ledger.updatedThrough, Number(fsPage.frontmatter?.updated_through || 0));
+            const openSec = fsPage.sections.find((s) => s.heading === '未回收伏笔');
+            if (openSec) {
+                for (const line of parseSectionBullets(openSec.content || '')) {
+                    const idMatch = line.match(/^\[(fs-[^\]]+|lp-[^\]]+)\]/i);
+                    const id = idMatch ? idMatch[1] : nextLoopId(ledger, 'fs');
+                    const pinned = /\[置顶\]|📌/.test(line);
+                    const dormant = /\[休眠\]/.test(line);
+                    const floor = extractFloorFromLine(line);
+                    const cite = extractCiteFromLine(line);
+                    const text = cleanDisplayText(line);
+                    if (!text) continue;
+                    upsertLoopItem(ledger, {
+                        id,
+                        kind: 'foreshadow',
+                        scope: inferScopeFromText(text, 'foreshadow'),
+                        owners: [],
+                        text,
+                        status: dormant ? 'dormant' : 'open',
+                        pinned,
+                        floor,
+                        cite
+                    });
+                }
+            }
+            const resolvedSec = fsPage.sections.find((s) => s.heading === '已回收伏笔');
+            if (resolvedSec) {
+                for (const line of parseSectionBullets(resolvedSec.content || '')) {
+                    const idMatch = line.match(/^\[(fs-[^\]]+|lp-[^\]]+)\]/i);
+                    const id = idMatch ? idMatch[1] : nextLoopId(ledger, 'fs');
+                    const isExpired = /\[已作废\]|\[作废于F\d+\]/i.test(line);
+                    const floor = extractFloorFromLine(line);
+                    const cite = extractCiteFromLine(line);
+                    const text = cleanDisplayText(line);
+                    if (!text) continue;
+                    ledger.items.push(normalizeItem({
+                        id,
+                        kind: 'foreshadow',
+                        scope: 'arc',
+                        owners: [],
+                        text,
+                        status: isExpired ? 'expired' : 'resolved',
+                        pinned: false,
+                        createdFloor: floor,
+                        lastProgressedFloor: floor,
+                        lastAuditedFloor: floor,
+                        closedFloor: floor,
+                        evidenceFloor: floor,
+                        cite
+                    }, id));
+                }
+            }
+        } catch { /* ignore */ }
+    }
+
+    for (const [relPath, md] of Object.entries(filesMap || {})) {
+        if (!relPath.startsWith('wiki/characters/') || !relPath.endsWith('.md') || relPath.endsWith('-archive.md')) continue;
+        try {
+            const page = parsePageMarkdown(md);
+            const owner = String(page.frontmatter?.title || '').trim();
+            ledger.updatedThrough = Math.max(ledger.updatedThrough, Number(page.frontmatter?.updated_through || 0));
+            const promSec = page.sections.find((s) => s.heading === '未兑现约定');
+            if (!promSec) continue;
+            for (const line of parseSectionBullets(promSec.content || '')) {
+                const idMatch = line.match(/^\[(fs-[^\]]+|lp-[^\]]+)\]/i);
+                const pinned = /\[置顶\]|📌/.test(line);
+                const dormant = /\[休眠\]/.test(line);
+                const floor = extractFloorFromLine(line);
+                const cite = extractCiteFromLine(line);
+                const text = cleanDisplayText(line);
+                if (!text) continue;
+                upsertLoopItem(ledger, {
+                    id: idMatch ? idMatch[1] : '',
+                    kind: 'promise',
+                    scope: inferScopeFromText(text, 'promise'),
+                    owners: owner ? [owner] : [],
+                    text,
+                    status: dormant ? 'dormant' : 'open',
+                    pinned,
+                    floor,
+                    cite
+                });
+            }
+        } catch { /* ignore */ }
+    }
+
+    return ledger;
+}
+
+export function serializeLedger(ledger) {
+    const clean = {
+        version: 1,
+        updatedThrough: Math.max(0, Math.floor(Number(ledger?.updatedThrough) || 0)),
+        items: (ledger?.items || [])
+            .map((x, idx) => normalizeItem(x, `lp-${String(idx + 1).padStart(3, '0')}`))
+            .filter((x) => x.text.length > 0)
+            .sort((a, b) => (a.createdFloor - b.createdFloor) || a.id.localeCompare(b.id))
+    };
+    return JSON.stringify(clean, null, 2);
+}
+
+/** 新增或去重合并一条待办/伏笔：命中已有活跃/休眠同主题项时合并归属并刷新进度，避免幽灵重复登记。 */
+export function upsertLoopItem(ledger, {
+    id = '',
+    kind = 'promise',
+    scope = '',
+    owners = [],
+    text = '',
+    status = 'open',
+    pinned = false,
+    floor = 0,
+    cite = ''
+} = {}) {
+    const cleanText = cleanDisplayText(text);
+    if (!cleanText) return null;
+    const fl = Math.max(0, Math.floor(Number(floor) || 0));
+    const normOwners = Array.from(new Set((owners || []).map((x) => String(x || '').trim()).filter(Boolean)));
+    const reqId = String(id || '').trim();
+
+    let hit = reqId
+        ? ledger.items.find((x) => x.id.toLowerCase() === reqId.toLowerCase())
+        : null;
+    if (!hit) {
+        hit = ledger.items.find((x) =>
+            (x.status === 'open' || x.status === 'progressed' || x.status === 'dormant')
+            && isSameLoopTopic(x.text, cleanText)
+        );
+    }
+
+    if (hit) {
+        for (const o of normOwners) {
+            if (!hit.owners.includes(o)) hit.owners.push(o);
+        }
+        if (hit.status === 'dormant' && (status === 'open' || status === 'progressed')) {
+            hit.status = status;
+        }
+        if (pinned) hit.pinned = true;
+        if (VALID_LOOP_SCOPES.has(scope) && scope === 'long_term') hit.scope = 'long_term';
+        if (fl > hit.lastProgressedFloor) {
+            hit.lastProgressedFloor = fl;
+            hit.evidenceFloor = fl;
+        }
+        if (fl > hit.lastAuditedFloor) hit.lastAuditedFloor = fl;
+        if (cite && !hit.cite) hit.cite = cite;
+        if (kind === 'foreshadow') hit.kind = 'foreshadow';
+        return hit;
+    }
+
+    const finalId = reqId || nextLoopId(ledger, kind === 'foreshadow' ? 'fs' : 'lp');
+    const created = normalizeItem({
+        id: finalId,
+        kind,
+        scope: VALID_LOOP_SCOPES.has(scope) ? scope : inferScopeFromText(cleanText, kind),
+        owners: normOwners,
+        text: cleanText,
+        status,
+        pinned,
+        createdFloor: fl,
+        lastProgressedFloor: fl,
+        lastAuditedFloor: fl,
+        closedFloor: (status === 'resolved' || status === 'expired') ? fl : 0,
+        evidenceFloor: fl,
+        cite
+    }, finalId);
+    ledger.items.push(created);
+    return created;
+}
+
+/** 按精确 ID 或文本主题关闭（resolved / expired）账本中匹配的活跃/休眠项。 */
+export function closeLoopItems(ledger, {
+    id = '',
+    queryText = '',
+    owner = '',
+    status = 'resolved',
+    note = '',
+    floor = 0,
+    cite = ''
+} = {}) {
+    const finalStatus = status === 'expired' ? 'expired' : 'resolved';
+    const fl = Math.max(0, Math.floor(Number(floor) || 0));
+    const targetId = String(id || '').trim().toLowerCase();
+    const query = String(queryText || '').trim();
+    const ownerClean = String(owner || '').trim();
+
+    const activePool = (ledger.items || []).filter((x) =>
+        x.status === 'open' || x.status === 'progressed' || x.status === 'dormant'
+    );
+    const matched = [];
+    if (targetId) {
+        const exact = activePool.find((x) => x.id.toLowerCase() === targetId);
+        if (exact) matched.push(exact);
+    }
+    if (matched.length === 0 && query) {
+        for (const item of activePool) {
+            const ownerOk = !ownerClean || item.owners.length === 0 || item.owners.includes(ownerClean);
+            if (ownerOk && isSameLoopTopic(item.text, query)) {
+                matched.push(item);
+            }
+        }
+        // 若指定 owner 未命中，回退跨全部未闭环项按主题匹配（用于伏笔与人物约定跨端联动）
+        if (matched.length === 0 && ownerClean) {
+            for (const item of activePool) {
+                if (isSameLoopTopic(item.text, query)) matched.push(item);
+            }
+        }
+    }
+
+    for (const item of matched) {
+        item.status = finalStatus;
+        item.closedFloor = fl || item.lastProgressedFloor;
+        item.evidenceFloor = fl || item.evidenceFloor;
+        item.lastAuditedFloor = Math.max(item.lastAuditedFloor, fl);
+        if (note) item.progressNote = String(note).trim();
+        if (cite) item.cite = cite;
+    }
+    return matched;
+}
+
+/** 局部关联挑选本批需要副模型强制表态的 3–8 条待办（关联候选 + 1 条长期未复核轮巡名额）。 */
+export function selectLoopsForAudit(ledger, {
+    activeNames = [],
+    rawText = '',
+    maxItems = 8
+} = {}) {
+    const pool = (ledger?.items || []).filter((x) =>
+        x.status === 'open' || x.status === 'progressed'
+    );
+    if (pool.length === 0) return [];
+
+    const nameSet = new Set((activeNames || []).map((n) => String(n || '').trim()).filter(Boolean));
+    const rawNorm = normalizeLoopText(rawText);
+    const rawTokens = extractLoopTokens(rawNorm);
+
+    const scored = pool.map((item) => {
+        let score = 0;
+        if (item.owners.some((o) => nameSet.has(o))) score += 3;
+        if (Array.from(nameSet).some((n) => n && item.text.includes(n))) score += 2;
+        if (rawNorm) {
+            const itemTokens = extractLoopTokens(normalizeLoopText(item.text));
+            let overlap = 0;
+            for (const t of itemTokens) {
+                if (rawTokens.has(t)) overlap++;
+            }
+            if (overlap >= 2) score += 3 + Math.min(3, overlap);
+            else if (overlap === 1) score += 1;
+        }
+        if (item.pinned) score += 0.5;
+        return { item, score };
+    });
+
+    const related = scored
+        .filter((x) => x.score > 0)
+        .sort((a, b) => (b.score - a.score) || (a.item.lastAuditedFloor - b.item.lastAuditedFloor))
+        .slice(0, Math.max(1, maxItems - 1))
+        .map((x) => x.item);
+
+    const pickedIds = new Set(related.map((x) => x.id));
+    // 给最久未被复核的条目留 1 个轮巡名额，避免长期挂起漏网
+    const patrolCandidates = pool
+        .filter((x) => !pickedIds.has(x.id))
+        .sort((a, b) => (a.lastAuditedFloor - b.lastAuditedFloor) || (a.createdFloor - b.createdFloor));
+
+    const out = [...related];
+    if (patrolCandidates.length > 0 && out.length < maxItems) {
+        out.push(patrolCandidates[0]);
+    }
+    // 如果本批完全无词面/角色命中，也保底挑最久未复核的最多 3 条供轻量排查
+    if (out.length === 0) {
+        return patrolCandidates.slice(0, Math.min(3, maxItems));
+    }
+    return out;
+}
+
+/** 应用副模型返回的 loop_audit 强制表态结果（keep / progressed / resolved / expired）。 */
+export function applyLoopAuditDecisions(ledger, decisions = [], { floorRange = [1, 20], rawRelPath = '' } = {}) {
+    const endFloor = Math.max(1, Math.floor(Number(floorRange?.[1]) || 1));
+    const applied = [];
+    const byId = new Map((ledger?.items || []).map((x) => [x.id.toLowerCase(), x]));
+
+    for (const dec of decisions || []) {
+        if (!dec || typeof dec !== 'object') continue;
+        const idKey = String(dec.id || '').trim().toLowerCase();
+        const item = idKey ? byId.get(idKey) : null;
+        if (!item) continue;
+
+        const rawSt = String(dec.status || '').trim().toLowerCase();
+        const fl = Math.max(1, Math.floor(Number(dec.floor) || endFloor));
+        const note = String(dec.note || '').trim();
+        const cite = rawRelPath ? `cite:${rawRelPath}#F${String(fl).padStart(4, '0')}` : item.cite;
+        item.lastAuditedFloor = Math.max(item.lastAuditedFloor, endFloor);
+
+        if (rawSt === 'keep') {
+            applied.push({ id: item.id, action: 'keep' });
+        } else if (rawSt === 'progressed' || rawSt === 'progress') {
+            item.status = 'progressed';
+            item.lastProgressedFloor = Math.max(item.lastProgressedFloor, fl);
+            item.evidenceFloor = fl;
+            if (note) item.progressNote = note;
+            if (cite) item.cite = cite;
+            applied.push({ id: item.id, action: 'progressed', floor: fl, note });
+        } else if (rawSt === 'resolved' || rawSt === 'fulfilled') {
+            item.status = 'resolved';
+            item.closedFloor = fl;
+            item.evidenceFloor = fl;
+            if (note) item.progressNote = note;
+            if (cite) item.cite = cite;
+            applied.push({ id: item.id, action: 'resolved', floor: fl, note });
+        } else if (rawSt === 'expired' || rawSt === 'abandoned' || rawSt === 'cancelled') {
+            item.status = 'expired';
+            item.closedFloor = fl;
+            item.evidenceFloor = fl;
+            if (note) item.progressNote = note;
+            if (cite) item.cite = cite;
+            applied.push({ id: item.id, action: 'expired', floor: fl, note });
+        }
+    }
+    return applied;
+}
+
+/** 纯代码确定性热度衰减：超期无进展自动退居 dormant，只影响每轮直通池，绝不删数据。 */
+export function applyLoopDecay(ledger, {
+    currentFloor = 0,
+    immediateDecayFloors = 50,
+    arcDecayFloors = 180
+} = {}) {
+    const cur = Math.max(0, Math.floor(Number(currentFloor) || 0));
+    const immLimit = Math.max(0, Math.floor(Number(immediateDecayFloors) || 0));
+    const arcLimit = Math.max(0, Math.floor(Number(arcDecayFloors) || 0));
+    if (cur <= 0) return [];
+
+    const decayed = [];
+    for (const item of ledger?.items || []) {
+        if (item.status !== 'open' && item.status !== 'progressed') continue;
+        if (item.pinned || item.scope === 'long_term') continue;
+        const limit = item.scope === 'immediate' ? immLimit : (item.scope === 'arc' ? arcLimit : 0);
+        if (limit <= 0) continue;
+        const age = cur - (item.lastProgressedFloor || item.createdFloor || 0);
+        if (age >= limit) {
+            item.status = 'dormant';
+            decayed.push({ id: item.id, age, scope: item.scope });
+        }
+    }
+    return decayed;
+}
+
+/** 前台发消息时从账本筛选「活跃相关未了之事」与「近期已完结反向提醒」。 */
+export function selectLoopsForInjection(ledger, {
+    focusNames = [],
+    userQuery = '',
+    currentFloor = 0,
+    recentClosedWindow = 40,
+    maxOpen = 4,
+    maxRecentClosed = 3
+} = {}) {
+    const items = ledger?.items || [];
+    if (items.length === 0) {
+        return { openItems: [], recentClosedItems: [] };
+    }
+    const cur = Math.max(0, Math.floor(Number(currentFloor) || Number(ledger?.updatedThrough) || 0));
+    const names = (focusNames || []).map((x) => String(x || '').trim()).filter(Boolean);
+    const qTokens = extractLoopTokens(normalizeLoopText(userQuery));
+    const matchByUserQuery = (item) => {
+        if (qTokens.size === 0) return false;
+        const itemText = `${item.text} ${item.progressNote || ''}`;
+        const itemTokens = extractLoopTokens(normalizeLoopText(itemText));
+        let hits = 0;
+        for (const t of qTokens) {
+            if (itemTokens.has(t)) hits++;
+        }
+        return hits >= 1;
+    };
+    const matchByFocus = (item) => names.some((n) => item.owners.includes(n) || item.text.includes(n));
+
+    const openCandidates = [];
+    for (const item of items) {
+        if (item.status === 'open' || item.status === 'progressed') {
+            if (item.pinned || matchByFocus(item) || matchByUserQuery(item)) {
+                openCandidates.push(item);
+            }
+        } else if (item.status === 'dormant') {
+            // 休眠项退出默认直通，仅当玩家本轮显式提及关键词时按需召回
+            if (matchByUserQuery(item)) {
+                openCandidates.push(item);
+            }
+        }
+    }
+    openCandidates.sort((a, b) => {
+        if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+        return (b.lastProgressedFloor - a.lastProgressedFloor);
+    });
+
+    const win = Math.max(0, Math.floor(Number(recentClosedWindow) || 0));
+    const recentClosedCandidates = [];
+    if (win > 0 && cur > 0) {
+        for (const item of items) {
+            if (item.status !== 'resolved' && item.status !== 'expired') continue;
+            const closedAt = item.closedFloor || item.evidenceFloor || 0;
+            if (closedAt <= 0) continue;
+            const delta = cur - closedAt;
+            if (delta < 0 || delta > win) continue;
+            if (matchByFocus(item) || matchByUserQuery(item)) {
+                recentClosedCandidates.push(item);
+            }
+        }
+        recentClosedCandidates.sort((a, b) => (b.closedFloor - a.closedFloor));
+    }
+
+    return {
+        openItems: openCandidates.slice(0, maxOpen),
+        recentClosedItems: recentClosedCandidates.slice(0, maxRecentClosed)
+    };
+}
+
+export function formatLoopInjectionLine(item, currentFloor = 0) {
+    const tags = [`[${item.id}]`];
+    if (item.pinned) tags.push('[置顶]');
+    if (item.status === 'dormant') tags.push('[历史休眠]');
+    const created = item.createdFloor > 0 ? `立于F${item.createdFloor}` : '';
+    const cur = currentFloor > 0 ? `截至F${currentFloor}` : '';
+    const ageNote = (created && cur) ? `（${created}，${cur}仍未完结）` : (created ? `（${created}）` : '');
+    const prog = item.progressNote ? `｜进展：${item.progressNote}` : '';
+    const ownerTag = item.owners.length ? `${item.owners.join('/')}：` : '';
+    return `${tags.join('')} ${ownerTag}${item.text}${prog}${ageNote}`;
+}
+
+export function formatRecentClosedInjectionLine(item) {
+    const verb = item.status === 'expired' ? '已作废失效' : '已履行完结';
+    const at = item.closedFloor > 0 ? `于F${item.closedFloor}` : '';
+    const note = item.progressNote ? `（${item.progressNote}）` : '';
+    const ownerTag = item.owners.length ? `${item.owners.join('/')}：` : '';
+    return `[${item.id}] ${ownerTag}${item.text} —— ${at}${verb}${note}`;
+}
+
+/** 将统一账本状态同源渲染回未锁定的 foreshadowing.md 与各角色页「未兑现约定」，保证工作台与 Obsidian 导出一致。 */
+export function syncLedgerToMarkdownFiles(ledger, filesMap, { protectedLogs = [] } = {}) {
+    const items = ledger?.items || [];
+    const citeSuffix = (c) => (c ? ` ${c}` : '');
+
+    // 1. 同源渲染 wiki/_meta/foreshadowing.md
+    const fsPath = 'wiki/_meta/foreshadowing.md';
+    if (filesMap[fsPath]) {
+        try {
+            const fsPage = parsePageMarkdown(filesMap[fsPath]);
+            if (!isPageLocked(fsPage)) {
+                const openSec = ensureSection(fsPage, '未回收伏笔');
+                const resolvedSec = ensureSection(fsPage, '已回收伏笔');
+                const openLines = [];
+                const closedLines = [];
+                for (const item of items) {
+                    const pinTag = item.pinned ? '[置顶]' : '';
+                    const dormTag = item.status === 'dormant' ? '[休眠]' : '';
+                    const prog = item.progressNote ? `（进展：${item.progressNote}）` : '';
+                    const ownerPrefix = item.owners.length && !item.owners.some((o) => item.text.includes(o))
+                        ? `${item.owners.join('/')}：`
+                        : '';
+                    if (item.status === 'open' || item.status === 'progressed' || item.status === 'dormant') {
+                        openLines.push(`[${item.id}][F${item.createdFloor || 0}]${pinTag}${dormTag} ${ownerPrefix}${item.text}${prog}${citeSuffix(item.cite)}`);
+                    } else if (item.status === 'resolved') {
+                        closedLines.push(`[${item.id}][回收于F${item.closedFloor || 0}] ${ownerPrefix}${item.text}${prog}${citeSuffix(item.cite)}`);
+                    } else if (item.status === 'expired') {
+                        closedLines.push(`[${item.id}][作废于F${item.closedFloor || 0}][已作废] ${ownerPrefix}${item.text}${prog}${citeSuffix(item.cite)}`);
+                    }
+                }
+                if (!isSectionLocked(fsPage, '未回收伏笔')) {
+                    openSec.content = formatSectionBullets(openLines);
+                } else {
+                    protectedLogs.push('小节已锁定，跳过账本同步 [foreshadowing##未回收伏笔]');
+                }
+                if (!isSectionLocked(fsPage, '已回收伏笔')) {
+                    resolvedSec.content = formatSectionBullets(closedLines);
+                }
+                fsPage.frontmatter.updated_through = Math.max(
+                    Number(fsPage.frontmatter.updated_through || 0),
+                    Number(ledger.updatedThrough || 0)
+                );
+                filesMap[fsPath] = serializePageMarkdown(fsPage);
+            }
+        } catch { /* ignore */ }
+    }
+
+    // 2. 同源渲染各角色页「未兑现约定」（只列该角色名下仍未闭环的 promise/foreshadow）
+    const activeByOwner = new Map();
+    for (const item of items) {
+        if (item.status !== 'open' && item.status !== 'progressed' && item.status !== 'dormant') continue;
+        for (const owner of item.owners) {
+            if (!activeByOwner.has(owner)) activeByOwner.set(owner, []);
+            activeByOwner.get(owner).push(item);
+        }
+    }
+
+    for (const relPath of Object.keys(filesMap)) {
+        if (!relPath.startsWith('wiki/characters/') || !relPath.endsWith('.md') || relPath.endsWith('-archive.md')) continue;
+        try {
+            const page = parsePageMarkdown(filesMap[relPath]);
+            if (isPageLocked(page) || isSectionLocked(page, '未兑现约定')) continue;
+            const title = String(page.frontmatter?.title || '').trim();
+            if (!title) continue;
+            const owned = activeByOwner.get(title) || [];
+            const promSec = page.sections.find((s) => s.heading === '未兑现约定');
+            if (!promSec && owned.length === 0) continue;
+            const sec = ensureSection(page, '未兑现约定');
+            const lines = owned.map((item) => {
+                const pinTag = item.pinned ? '[置顶]' : '';
+                const dormTag = item.status === 'dormant' ? '[休眠]' : '';
+                const prog = item.progressNote ? `（进展：${item.progressNote}）` : '';
+                return `[${item.id}][F${item.createdFloor || 0}]${pinTag}${dormTag} ${item.text}${prog}${citeSuffix(item.cite)}`;
+            });
+            const nextContent = formatSectionBullets(lines);
+            if (nextContent !== (sec.content || '')) {
+                sec.content = nextContent;
+                filesMap[relPath] = serializePageMarkdown(page);
+            }
+        } catch { /* ignore */ }
+    }
+}
+
+/** 区间重编或无备份删楼时按楼层范围清理账本：删除创建于区间内的条目，并恢复在区间内被误关的旧条目。 */
+export function purgeLedgerFloorRange(ledger, startFloor, endFloor) {
+    if (!ledger || !Array.isArray(ledger.items)) return 0;
+    const inRange = (n) => n >= startFloor && n <= endFloor;
+    let changed = 0;
+    const kept = [];
+    for (const item of ledger.items) {
+        if (item.createdFloor > 0 && inRange(item.createdFloor)) {
+            changed++;
+            continue;
+        }
+        if ((item.status === 'resolved' || item.status === 'expired') && item.closedFloor > 0 && inRange(item.closedFloor)) {
+            item.status = 'open';
+            item.closedFloor = 0;
+            item.progressNote = '';
+            changed++;
+        }
+        kept.push(item);
+    }
+    ledger.items = kept;
+    return changed;
+}
+
+/** 重命名或合页时同步迁移账本中所有归属人名与文本双链。 */
+export function renameOwnerInLedger(ledger, oldName, newName) {
+    if (!ledger || !Array.isArray(ledger.items) || !oldName || !newName || oldName === newName) return 0;
+    let count = 0;
+    for (const item of ledger.items) {
+        if (item.owners.includes(oldName)) {
+            item.owners = Array.from(new Set(item.owners.map((o) => (o === oldName ? newName : o))));
+            count++;
+        }
+        if (item.text.includes(`[[${oldName}]]`)) {
+            item.text = item.text.replaceAll(`[[${oldName}]]`, `[[${newName}]]`);
+            count++;
+        }
+    }
+    return count;
+}

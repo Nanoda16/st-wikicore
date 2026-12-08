@@ -60,13 +60,16 @@ export const LOCKED_EXTRACTION_SCHEMA = `{
     }
   ],
   "entity_ops": [
-    { "entity": "角色正名", "category": "character", "op": "set_state | set_status | set_core | set_relation | add_hearsay | add_secret", "field": "仅set_state用：状态/身体状况/所在地/目标/进度", "target": "仅set_relation用：关系对象", "from": "仅add_hearsay用：转述人", "value": "更新值；set_status只填alive/dead/missing/sealed", "floor": 12 }
+    { "entity": "角色正名", "category": "character", "op": "set_state | set_status | set_core | set_relation | add_hearsay | add_secret | add_promise | resolve_promise | supersede_fact", "field": "仅set_state用：状态/身体状况/所在地/目标/进度", "target": "仅set_relation用：关系对象", "from": "仅add_hearsay用：转述人", "scope": "仅add_promise可选：immediate/arc/long_term", "value": "更新值；set_status只填alive/dead/missing/sealed；add_promise填新约定；resolve_promise填已兑现或作废的旧约定关键词；supersede_fact填已被推翻或痊愈的旧事实关键词", "floor": 12 }
   ],
   "new_entities": [
     { "name": "唯一正名", "category": "character | location | faction | item | lore", "aliases": ["别名"], "summary": "一句话摘要", "first_floor": 12 }
   ],
   "foreshadowing_ops": [
-    { "op": "open | resolve", "id": "fs-001", "text": "伏笔内容", "floor": 12 }
+    { "op": "open | resolve | expire", "id": "fs-001", "scope": "可选：immediate/arc/long_term", "text": "伏笔内容", "floor": 12 }
+  ],
+  "loop_audit": [
+    { "id": "待办或伏笔原id", "status": "keep | progressed | resolved | expired", "note": "可选：最新进展或作废原因", "floor": 12 }
   ],
   "conflicts": [
     { "entity": "实体名", "floor": 12, "detail": "与既定设定或前文矛盾的说明" }
@@ -137,6 +140,24 @@ export function resolveAutoHideKeepFloors(settings) {
     return Number.isFinite(fallback) && fallback >= 0 ? fallback : 4;
 }
 
+/** 归类 API Profile 用途：'embedding' | 'chat'（兼容未显式写 kind 的历史配置）。 */
+export function classifyApiProfile(profile, activeProfiles = {}) {
+    if (!profile) return 'chat';
+    if (profile.kind === 'embedding') return 'embedding';
+    if (profile.kind === 'chat') return 'chat';
+    if (
+        activeProfiles?.embedding === profile.id
+        && activeProfiles?.extract !== profile.id
+        && activeProfiles?.polish !== profile.id
+    ) {
+        return 'embedding';
+    }
+    if (/(?:^|[\/_-])(?:embed|embedding|bge-|m3e|jina-embeddings|e5-)/i.test(String(profile.model || ''))) {
+        return 'embedding';
+    }
+    return 'chat';
+}
+
 export const DEFAULT_STRIP_TAGS = [
     'think',
     'thinking',
@@ -153,10 +174,12 @@ export const DEFAULT_STRIP_TAGS = [
 
 export const DEFAULT_PROMPTS = {
     extract: [
-        '你是长篇角色扮演知识库的结构化抽取引擎。',
+        '你是长篇虚构剧本手稿的非生成式结构化档案编目引擎。',
         '阅读【已有实体简表】与【本批次聊天原文】，只提取本批次真正发生的新变化，禁止编造原文未出现的内容。',
         '',
         '规则：',
+        '- 对敏感冲突或亲密桥段统一使用中性、概括的档案书面语记录关系变化与事件结果，严禁摘抄露骨感官词汇。',
+        '- 将原文中的“昨晚、次日、三天后”等相对时间尽量锚定换算为本批次的具体剧情时间刻度。',
         '- reality 枚举：客观事实填 fact，梦境填 dream，心理臆想填 imagination，谎言填 lie，传闻填 rumor，回忆填 flashback。',
         '- actors 填事件核心当事人，witnesses 只填当时在场且能感知该事件的角色，严禁填入不在场角色。',
         '- 只为核心人物、一级主地点、核心势力与重要物品建页；房间、走廊、教室等子区域归入一级主地点，不单独建页。',
@@ -226,11 +249,13 @@ export function createDefaultSettings() {
             activeProfiles: {
                 extract: 'default-openai',
                 polish: 'default-openai',
+                decision: '',
                 embedding: ''
             },
             profiles: [
                 {
                     id: 'default-openai',
+                    kind: 'chat',
                     name: '默认 OpenAI 兼容接口',
                     baseUrl: 'https://api.openai.com/v1',
                     model: '',
@@ -253,6 +278,11 @@ export function createDefaultSettings() {
             stPreset: {
                 enabled: false,
                 presetName: '', // '' 表示自动跟随当前酒馆激活的主预设
+                insertPosition: 'chat_history', // 'chat_history' | 'before_history' | 'append_end'
+                autoFilter: true, // 自动按内容指纹预筛排除字数/状态栏/文风等劫持条目
+                injectModeSwitch: true, // 在 Chat History 位置注入 1-Shot 编译器模式切换问答斩断续写惯性
+                excludedByPreset: {}, // { [presetName]: string[] } 兼容旧版按预设名排除列表
+                overridesByPreset: {}, // { [presetName]: { [key]: { excluded: boolean, contentHash: string } } }
                 applyTo: {
                     extract: true,
                     synthesis: true,
@@ -286,6 +316,15 @@ export function createDefaultSettings() {
             graphNeighborBoost: 0.20,
             maxFactsPerCharacter: 8,
             foldTokenThreshold: 3500,
+            immediateLoopDecayFloors: 50,
+            arcLoopDecayFloors: 180,
+            recentClosedLoopWindow: 40,
+            // 可选条件式决策模型路由（全部控制收拢在工作台 UI，默认关闭）
+            decision: {
+                mode: 'off', // 'off' | 'auto' | 'always'
+                timeoutMs: 2800,
+                skipEmbeddingWhenTriggered: true
+            },
             // 人物重要度三级差异化预算（核心高预算 / 主要中预算 / 次要低预算，全部可自定义）
             characterTiers: {
                 core: { label: '核心人物', tokenBudget: 3500, maxFacts: 15, foldFacts: 36 },

@@ -1,7 +1,20 @@
 // 前台只读检索管线与阶梯式原文窗口裁剪拦截器（零修改原始 chat，最大化 Prompt Cache 命中）
 
 import { AliasMatcher } from './alias-matcher.js';
+import {
+    LOOPS_LEDGER_PATH,
+    formatLoopInjectionLine,
+    formatRecentClosedInjectionLine,
+    loadOrBootstrapLedger,
+    selectLoopsForInjection
+} from '../engine/loop-ledger.js';
 import { parsePageMarkdown, parseSectionBullets } from '../engine/markdown-ast.js';
+import {
+    detectExplicitFloorRequests,
+    hasVerbatimEvidenceIntent,
+    loadFloorEvidenceQuotes
+} from './evidence-loader.js';
+import { evaluateDecisionGate } from './decision-router.js';
 import {
     assembleInjectionBlocks,
     estimateTokens,
@@ -65,14 +78,18 @@ export function computeSteppedWindow(chatMessages, {
 }
 
 export class ReadPipeline {
-    constructor({ vaultManager, vcs, settingsStore, embeddingIndex = null, onStage = null }) {
+    constructor({ vaultManager, vcs, settingsStore, embeddingIndex = null, decisionRouter = null, onStage = null }) {
         this.vaultManager = vaultManager;
         this.vcs = vcs;
         this.settingsStore = settingsStore;
         this.embeddingIndex = embeddingIndex;
+        this.decisionRouter = decisionRouter;
         this.aliasMatcher = new AliasMatcher();
         this.lastInspection = null;
         this._stageListener = typeof onStage === 'function' ? onStage : null;
+        this._aliasCacheKey = '';
+        this._metaCacheKey = '';
+        this._metaCache = null;
     }
 
     setStageListener(listener) {
@@ -89,11 +106,45 @@ export class ReadPipeline {
         }
     }
 
-    syncAliasMatcher() {
+    syncAliasMatcher(commitId = '') {
         const main = this.vaultManager?.mainVault;
         const settings = this.settingsStore.get();
+        const canonicalAliases = settings?.prompts?.canonicalAliases || [];
+        const pagesCount = main ? main.stats().page_count : 0;
+        const cacheKey = `${commitId || 'none'}::${pagesCount}::${JSON.stringify(canonicalAliases)}`;
+        if (commitId && this._aliasCacheKey === cacheKey) {
+            return;
+        }
         const pagesList = main ? main.listPages() : [];
-        this.aliasMatcher.rebuild(pagesList, settings?.prompts?.canonicalAliases || []);
+        this.aliasMatcher.rebuild(pagesList, canonicalAliases);
+        this._aliasCacheKey = cacheKey;
+    }
+
+    async _loadMetaFiles(head) {
+        if (!head?.tree) {
+            return { canonMd: '', stateMd: '', fsMd: '', loopsJson: '' };
+        }
+        const metaKey = `${head.commitId || ''}::${head.tree['wiki/_meta/canon.md'] || ''}:${head.tree['wiki/_meta/state.md'] || ''}:${head.tree['wiki/_meta/foreshadowing.md'] || ''}:${head.tree[LOOPS_LEDGER_PATH] || ''}`;
+        if (this._metaCacheKey === metaKey && this._metaCache) {
+            return this._metaCache;
+        }
+        const metaFiles = typeof this.vcs.readTreePaths === 'function'
+            ? await this.vcs.readTreePaths(head.tree, [
+                'wiki/_meta/canon.md',
+                'wiki/_meta/state.md',
+                'wiki/_meta/foreshadowing.md',
+                LOOPS_LEDGER_PATH
+            ])
+            : await this.vcs.readTreeFiles(head.tree);
+        const result = {
+            canonMd: metaFiles['wiki/_meta/canon.md'] || '',
+            stateMd: metaFiles['wiki/_meta/state.md'] || '',
+            fsMd: metaFiles['wiki/_meta/foreshadowing.md'] || '',
+            loopsJson: metaFiles[LOOPS_LEDGER_PATH] || ''
+        };
+        this._metaCacheKey = metaKey;
+        this._metaCache = result;
+        return result;
     }
 
     async retrieveAndAssemble({
@@ -117,9 +168,8 @@ export class ReadPipeline {
             vector_weight: Number(inj.vectorWeight ?? 0.6),
             graph_neighbor_boost: Number(inj.graphNeighborBoost ?? 0.20)
         });
-        this.syncAliasMatcher();
-
         const head = await this.vcs.getHeadCommit();
+        this.syncAliasMatcher(head?.commitId || '');
         const effCompiled = compiledThrough !== null ? compiledThrough : Number(head?.compiledThrough ?? 0);
 
         const windowInfo = computeSteppedWindow(allMessages, {
@@ -129,9 +179,8 @@ export class ReadPipeline {
             takeoverWindow: Boolean(inj.takeoverWindow)
         });
 
-        const files = head ? await this.vcs.readTreeFiles(head.tree) : {};
-        const canonMd = files['wiki/_meta/canon.md'] || '';
-        const stateMd = files['wiki/_meta/state.md'] || '';
+        // 仅按需读取常驻 _meta 元数据，绝不读取全库 raw/chats/* 与未命中词条
+        const { canonMd, stateMd, fsMd, loopsJson } = await this._loadMetaFiles(head);
 
         // 区分用户本轮显式提问（userQuery）与最近 2 楼辅助上下文，避免上一楼长文冲散本轮话题与点名优先级
         const userQuery = String(queryText || '').trim();
@@ -198,34 +247,133 @@ export class ReadPipeline {
         // 路 3：WASM 混合检索补位（Tier 3，显式排除 _meta 枢纽页；若命中人物归档页 *-archive.md，
         // 反向映射回对应人物主页面，由主页面按话题精准抽取归档中的古早条目，避免 10KB+ 归档页整页占爆预算）
         const topK = Math.max(1, Number(inj.topK ?? 4));
-        if (combinedQuery) {
-            const searchRes = main.search(combinedQuery, topK * 2, {
-                exclude_categories: ['_meta']
-            });
-            for (const h of searchRes.hits || []) {
+        let initialWasmHits = [];
+        const mergeWasmHits = (hits, reasonBuilder, tier = 3) => {
+            for (const h of hits || []) {
                 const hitMeta = main.getPage(h.page_id);
                 if (hitMeta?.found && hitMeta.category === 'archive' && String(hitMeta.rel_path || '').endsWith('-archive.md')) {
                     const parentRel = hitMeta.rel_path.replace(/-archive\.md$/, '.md');
                     const parentPage = main.listPages().find((p) => (p.relPath || p.rel_path) === parentRel);
                     if (parentPage) {
-                        addCandidate(parentPage.id || parentPage.page_id, 3, `古早归档命中(BM25:${h.bm25_score.toFixed(2)})`, h.fused_score);
+                        addCandidate(parentPage.id || parentPage.page_id, tier, `古早归档命中(BM25:${h.bm25_score.toFixed(2)})`, h.fused_score);
                     }
                     continue;
                 }
-                const reason = h.graph_boost > 0 && h.bm25_score === 0
+                addCandidate(h.page_id, tier, reasonBuilder(h), h.fused_score);
+            }
+        };
+        if (combinedQuery) {
+            const searchRes = main.search(combinedQuery, topK * 2, {
+                exclude_categories: ['_meta']
+            });
+            initialWasmHits = searchRes.hits || [];
+            mergeWasmHits(initialWasmHits, (h) => (
+                h.graph_boost > 0 && h.bm25_score === 0
                     ? `图一跳扩展(${h.graph_boost.toFixed(3)})`
-                    : `混合检索(BM25:${h.bm25_score.toFixed(2)} / 图:${h.graph_boost.toFixed(3)})`;
-                addCandidate(h.page_id, 3, reason, h.fused_score);
+                    : `混合检索(BM25:${h.bm25_score.toFixed(2)} / 图:${h.graph_boost.toFixed(3)})`
+            ), 3);
+        }
+
+        // 路 3.2：可选「条件式决策模型」路由（默认关闭；满足门控时做指代消解与查询改写，将 expand 回喂本地 WASM 二次检索）
+        const decisionCfg = this.decisionRouter?.getConfig?.() || { mode: 'off', skipEmbeddingWhenTriggered: true };
+        const currentFloorEst = Math.max(effCompiled, allMessages.length);
+        const directHitsWithAge = directAliasHits.map((ah) => {
+            const meta = main.getPage(ah.pageId);
+            return { ...ah, updatedThrough: Number(meta?.frontmatter?.updated_through || 0) };
+        });
+        const gateRes = this.decisionRouter?.isReady?.()
+            ? evaluateDecisionGate({
+                mode: decisionCfg.mode,
+                userQuery,
+                recentTail,
+                directAliasHits: directHitsWithAge,
+                wasmHits: initialWasmHits,
+                currentFloor: currentFloorEst
+            })
+            : { shouldTrigger: false, reasons: [], score: 0 };
+
+        let decisionInfo = {
+            mode: decisionCfg.mode || 'off',
+            triggered: false,
+            fromCache: false,
+            degraded: false,
+            elapsedMs: 0,
+            gateReasons: gateRes.reasons || [],
+            pickPageIds: [],
+            expandTerms: [],
+            rawFloors: [],
+            error: ''
+        };
+        const decisionRawFloors = [];
+
+        if (gateRes.shouldTrigger && this.decisionRouter) {
+            this._emitStage(onStage, 'decision', { reasons: gateRes.reasons });
+            const allPagesList = main ? main.listPages() : [];
+            const candidateSnippets = Array.from(candidateMap.values())
+                .slice(0, 12)
+                .map((c) => {
+                    const pm = main.getPage(c.pageId);
+                    const sum = pm?.summary ? `：${String(pm.summary).slice(0, 48)}` : '';
+                    const up = pm?.frontmatter?.updated_through ? `[F${pm.frontmatter.updated_through}]` : '';
+                    return `- ${c.title}(${c.category})${up}${sum}`;
+                });
+            const allowedRawFloors = new Set(detectExplicitFloorRequests(userQuery, 2));
+            for (const c of Array.from(candidateMap.values()).slice(0, 10)) {
+                const pm = main.getPage(c.pageId);
+                const ff = Number(pm?.frontmatter?.first_floor || 0);
+                const uf = Number(pm?.frontmatter?.updated_through || 0);
+                if (ff > 0) allowedRawFloors.add(ff);
+                if (uf > 0) allowedRawFloors.add(uf);
+            }
+            const stablePrevMsg = allMessages.length >= 2
+                ? allMessages[allMessages.length - 2]
+                : (allMessages[0] || null);
+            const routeRes = await this.decisionRouter.route({
+                commitId: head?.commitId || '',
+                pagesList: allPagesList,
+                candidateSnippets,
+                allowedRawFloors,
+                userQuery: userQuery || combinedQuery.slice(0, 200),
+                recentMessages: recentMessages.length ? recentMessages : allMessages.slice(-2),
+                lastStableMessage: stablePrevMsg,
+                secretMode: inj.secretMode || 'gm',
+                gateReasons: gateRes.reasons
+            });
+            decisionInfo = {
+                mode: decisionCfg.mode,
+                triggered: Boolean(routeRes.triggered),
+                fromCache: Boolean(routeRes.fromCache),
+                degraded: Boolean(routeRes.degraded),
+                elapsedMs: Number(routeRes.elapsedMs || 0),
+                gateReasons: gateRes.reasons || [],
+                model: routeRes.model || '',
+                pickPageIds: routeRes.pickPageIds || [],
+                expandTerms: routeRes.expandTerms || [],
+                rawFloors: routeRes.rawFloors || [],
+                error: routeRes.error || ''
+            };
+            // 本地代码掌握最终排序与预算权：pick 进入 Tier 2，expand 立刻回喂本地 WASM 二次检索
+            for (const pid of routeRes.pickPageIds || []) {
+                addCandidate(pid, 2, '决策模型指名', 0.88);
+            }
+            for (const term of routeRes.expandTerms || []) {
+                const expRes = main.search(term, Math.max(3, topK), { exclude_categories: ['_meta'] });
+                mergeWasmHits(expRes.hits || [], (h) => `决策改写检索(${term}:${h.fused_score.toFixed(2)})`, 2);
+            }
+            for (const rf of routeRes.rawFloors || []) {
+                if (!decisionRawFloors.includes(rf)) decisionRawFloors.push(rf);
             }
         }
 
-        // 路 3.5：可选外接远端 Embedding 语义向量补位（仅当用户在接口页绑定了远端向量模型时触发，4.5s 超时静默降级）
+        // 路 3.5：可选外接远端 Embedding 语义向量补位（决策模型已触发且开启防 429 并发保护时，本轮跳过前台远端向量）
         let embeddingInfo = { active: false, degraded: false, hitCount: 0, model: '', dim: 0 };
-        if (this.embeddingIndex?.isEnabled() && combinedQuery && head?.vaultId) {
+        const skipEmbForDecision = Boolean(decisionInfo.triggered && !decisionInfo.fromCache && decisionCfg.skipEmbeddingWhenTriggered);
+        if (!skipEmbForDecision && this.embeddingIndex?.isEnabled() && combinedQuery && head?.vaultId) {
             const vecWeight = Math.max(0.1, Number(inj.vectorWeight ?? 0.6));
             const embRes = await this.embeddingIndex.searchByQuery({
                 vaultId: head.vaultId,
-                filesMap: files,
+                treeHashes: head.tree || {},
+                secretMode: inj.secretMode || 'gm',
                 queryText: userQuery || combinedQuery,
                 topK: topK * 2
             });
@@ -233,6 +381,7 @@ export class ReadPipeline {
                 active: Boolean(embRes.active),
                 degraded: Boolean(embRes.degraded),
                 needsWarmup: Boolean(embRes.needsWarmup),
+                staleCount: Number(embRes.staleCount || 0),
                 hitCount: embRes.hits?.length || 0,
                 model: embRes.model || '',
                 dim: embRes.dim || 0,
@@ -263,16 +412,30 @@ export class ReadPipeline {
                 ...aliasHits.map((h) => h.canonicalTitle || h.pageId),
                 ...activeCast.map((a) => a.name || a.pageId)
             ].filter(Boolean);
+        // 仅按需读取入选 topK 页面及其对应人物归档页，彻底避免全树读盘
+        const neededPaths = [];
+        for (const cand of ordered) {
+            if (cand.relPath) neededPaths.push(cand.relPath);
+            if (cand.category === 'character' && cand.relPath?.endsWith('.md')) {
+                neededPaths.push(cand.relPath.replace(/\.md$/, '-archive.md'));
+            }
+        }
+        const selectedFiles = head?.tree
+            ? (typeof this.vcs.readTreePaths === 'function'
+                ? await this.vcs.readTreePaths(head.tree, neededPaths)
+                : await this.vcs.readTreeFiles(head.tree))
+            : {};
+
         // 跨角色卡片事实去重集合：同时召回多位同行角色时，同一条事实只在首位角色卡片注入一次，
         // 后续角色自动把 maxFacts 名额留给自己的独有事件，避免重复消耗 Token。
         const injectedFactKeys = new Set();
         const recallBudgetTotal = Math.max(200, Number(inj.recallBudget ?? 6000));
         const recalledEntries = ordered.map((cand) => {
-            const rawMd = files[cand.relPath] || '';
+            const rawMd = selectedFiles[cand.relPath] || '';
             const archiveRel = cand.category === 'character' && cand.relPath.endsWith('.md')
                 ? cand.relPath.replace(/\.md$/, '-archive.md')
                 : '';
-            const archiveMd = archiveRel ? (files[archiveRel] || '') : '';
+            const archiveMd = archiveRel ? (selectedFiles[archiveRel] || '') : '';
             // 本轮亲口点名角色在触发盘点/历史回溯提问时，弹性放宽单页预算（绝不低于用户已设的单页预算），防止精心捞出的历史条目被腰斩
             const isDirectFocus = directHitIds.has(cand.pageId);
             const baseCharBudget = cand.charTokenBudget || 1600;
@@ -300,16 +463,60 @@ export class ReadPipeline {
             };
         });
 
-        // 路 4：未了之事通道——未回收的伏笔/约定优先按相关性捎带注入（不占 topK 页数名额）
-        const fsMd = files['wiki/_meta/foreshadowing.md'] || '';
-        if (fsMd) {
+        // 路 4：未了之事通道（优先走统一状态账本 loops.json，含年龄标尺与近期已完结反向提醒；无账本时回退 foreshadowing.md）
+        if (loopsJson) {
+            try {
+                const ledger = loadOrBootstrapLedger({ [LOOPS_LEDGER_PATH]: loopsJson });
+                const currentFloor = Math.max(effCompiled, allMessages.length);
+                const { openItems, recentClosedItems } = selectLoopsForInjection(ledger, {
+                    focusNames,
+                    userQuery,
+                    currentFloor,
+                    recentClosedWindow: Number(inj.recentClosedLoopWindow ?? 40),
+                    maxOpen: 4,
+                    maxRecentClosed: 3
+                });
+                if (openItems.length > 0) {
+                    recalledEntries.push({
+                        pageId: '__open_loops__',
+                        relPath: LOOPS_LEDGER_PATH,
+                        title: '未了之事',
+                        category: '_meta',
+                        priorityTier: 2,
+                        reasons: ['未回收伏笔/约定'],
+                        score: 0,
+                        renderedText: `### 未了之事（尚未回收的伏笔与约定）\n${openItems.map((it) => `- ${formatLoopInjectionLine(it, currentFloor)}`).join('\n')}`
+                    });
+                }
+                if (recentClosedItems.length > 0) {
+                    recalledEntries.push({
+                        pageId: '__recent_closed_loops__',
+                        relPath: LOOPS_LEDGER_PATH,
+                        title: '近期已完结事项',
+                        category: '_meta',
+                        priorityTier: 2,
+                        reasons: ['防重提反向记忆'],
+                        score: 0,
+                        renderedText: `### 近期已完结事项（以下约定/伏笔已履行或作废，切勿再作为未完成待办重提）\n${recentClosedItems.map((it) => `- ${formatRecentClosedInjectionLine(it)}`).join('\n')}`
+                    });
+                }
+            } catch { /* 账本解析失败不阻断注入 */ }
+        } else if (fsMd) {
             try {
                 const fsPage = parsePageMarkdown(fsMd);
                 const openSec = fsPage.sections.find((s) => s.heading === '未回收伏笔');
                 const openLoops = openSec ? parseSectionBullets(openSec.content || '') : [];
                 if (openLoops.length) {
-                    const relevant = openLoops.filter((l) => focusNames.some((n) => l.includes(n)));
-                    const pickedLoops = (relevant.length ? relevant : openLoops.slice(-2)).slice(0, 4);
+                    const userTerms = Array.from(new Set(
+                        (userQuery.match(/[\u4e00-\u9fff]{2,}|[a-zA-Z0-9]{3,}/g) || [])
+                            .filter((w) => w.length >= 2)
+                    ));
+                    const pickedLoops = openLoops.filter((l) => {
+                        if (/\[置顶\]|📌/.test(l)) return true;
+                        if (focusNames.some((n) => n && l.includes(n))) return true;
+                        if (userTerms.some((t) => l.includes(t))) return true;
+                        return false;
+                    }).slice(0, 4);
                     if (pickedLoops.length) {
                         recalledEntries.push({
                             pageId: '__open_loops__',
@@ -324,6 +531,73 @@ export class ReadPipeline {
                     }
                 }
             } catch { /* 伏笔页解析失败不阻断注入 */ }
+        }
+
+        // 路 5：本地原文证据穿透（仅在用户显式点明楼层号、追问字面原话口令金额，或后续由决策模型指定合法锚点时按需读单文件）
+        const explicitFloors = detectExplicitFloorRequests(userQuery, 2);
+        const visibleFactFloors = new Set();
+        for (const entry of recalledEntries) {
+            for (const m of String(entry.renderedText || '').matchAll(/\[F0*(\d+)\]/gi)) {
+                const n = Number(m[1]);
+                if (n > 0) visibleFactFloors.add(n);
+            }
+        }
+        const autoEvidenceFloors = Array.from(new Set([...explicitFloors, ...decisionRawFloors])).slice(0, 2);
+        if (autoEvidenceFloors.length === 0 && hasVerbatimEvidenceIntent(userQuery)) {
+            // 从本轮已经过 POV 过滤并选入的 Wiki 事实中，取与本轮提问关键词重合最高的 1 个楼层锚点
+            const qBigrams = new Set(
+                (userQuery.match(/[\u4e00-\u9fff]{2,}/g) || [])
+                    .flatMap((run) => Array.from({ length: Math.max(0, run.length - 1) }, (_, i) => run.slice(i, i + 2)))
+            );
+            let bestFloor = 0;
+            let bestScore = 0;
+            for (const entry of recalledEntries) {
+                for (const line of String(entry.renderedText || '').split('\n')) {
+                    const fm = line.match(/\[F0*(\d+)\]/i);
+                    if (!fm) continue;
+                    const fl = Number(fm[1]);
+                    if (fl <= 0) continue;
+                    let sc = 0;
+                    for (const bg of qBigrams) {
+                        if (line.includes(bg)) sc++;
+                    }
+                    if (sc > bestScore) {
+                        bestScore = sc;
+                        bestFloor = fl;
+                    }
+                }
+            }
+            if (bestFloor > 0 && bestScore >= 1) {
+                autoEvidenceFloors.push(bestFloor);
+            }
+        }
+
+        let evidenceInfo = { requestedFloors: [], quotes: [], blocked: [], totalTokens: 0 };
+        if (autoEvidenceFloors.length > 0 && head?.tree && typeof this.vcs.readTreePaths === 'function') {
+            evidenceInfo = await loadFloorEvidenceQuotes({
+                requestedFloors: autoEvidenceFloors,
+                tree: head.tree,
+                readTreePathsFn: (t, ps) => this.vcs.readTreePaths(t, ps),
+                allMessages,
+                queryText: userQuery || combinedQuery,
+                secretMode: inj.secretMode || 'gm',
+                povVisibleFloors: visibleFactFloors.size > 0 ? visibleFactFloors : null,
+                stripTags: settings?.prompts?.stripTags,
+                maxFloors: 2,
+                maxTotalTokens: 280
+            });
+            if (evidenceInfo.renderedText) {
+                recalledEntries.push({
+                    pageId: '__raw_evidence__',
+                    relPath: evidenceInfo.quotes[0]?.relPath || 'raw/chats/',
+                    title: `原话核对（${evidenceInfo.quotes.map((q) => `F${q.floor}`).join('/')})`,
+                    category: '_evidence',
+                    priorityTier: 2,
+                    reasons: ['本地原文引文查证'],
+                    score: 1.0,
+                    renderedText: evidenceInfo.renderedText
+                });
+            }
         }
 
         const assembled = assembleInjectionBlocks({
@@ -359,6 +633,8 @@ export class ReadPipeline {
             hits: assembled.includedEntries.map(({ renderedText, ...rest }) => rest),
             droppedHits: (assembled.droppedEntries || []).map(({ renderedText, ...rest }) => rest),
             embeddingInfo,
+            decisionInfo,
+            evidenceInfo,
             finalPromptPreview: [assembled.pinnedText, assembled.recallText].filter(Boolean).join('\n\n')
         };
 

@@ -55,8 +55,11 @@ export function isIndexableWikiPath(relPath) {
     return true;
 }
 
-/** 提取适合向量化的干净词条语义文本（标题 + 别名 + 摘要 + 正文主体，去除 cite 路径噪音）。 */
-export function buildPageEmbeddingText(relPath, markdown) {
+const POV_EXCLUDED_SECTIONS = new Set(['秘密', '认知边界']);
+
+/** 提取适合向量化的干净词条语义文本：严格 POV 模式下物理剥离秘密与私人认知边界，防止秘密外发与旁路召回。 */
+export function buildPageEmbeddingText(relPath, markdown, { secretMode = 'gm' } = {}) {
+    const isPov = secretMode === 'pov';
     try {
         const parsed = parsePageMarkdown(markdown || '', { title: normalizePageId(relPath) });
         const fm = parsed.frontmatter || {};
@@ -67,6 +70,7 @@ export function buildPageEmbeddingText(relPath, markdown) {
         if (fm.summary) parts.push(`摘要：${fm.summary}`);
         for (const sec of parsed.sections || []) {
             if (!sec.content || !sec.content.trim()) continue;
+            if (isPov && POV_EXCLUDED_SECTIONS.has(sec.heading)) continue;
             const cleanBody = sec.content.replace(/\s+cite:\S+/g, '').trim();
             if (cleanBody) parts.push(`${sec.heading}：${cleanBody}`);
         }
@@ -105,13 +109,19 @@ export class EmbeddingIndex {
         return Boolean(this.getActiveEmbeddingConfig());
     }
 
-    _cacheStorageKey(vaultId, modelKey) {
-        const shortModel = sha256HexSync(modelKey).slice(0, 12);
-        return `emb_${vaultId || 'default'}_${shortModel}`;
+    _resolveSecretMode(explicitMode = null) {
+        const mode = explicitMode || this.settingsStore?.get?.()?.injection?.secretMode || 'gm';
+        return mode === 'pov' ? 'pov' : 'gm';
     }
 
-    async _loadCache(vaultId, modelKey) {
-        const key = this._cacheStorageKey(vaultId, modelKey);
+    _cacheStorageKey(vaultId, modelKey, secretMode = 'gm') {
+        const shortModel = sha256HexSync(modelKey).slice(0, 12);
+        const suffix = secretMode === 'pov' ? '_pov' : '';
+        return `emb_${vaultId || 'default'}_${shortModel}${suffix}`;
+    }
+
+    async _loadCache(vaultId, modelKey, secretMode = 'gm') {
+        const key = this._cacheStorageKey(vaultId, modelKey, secretMode);
         if (this._memCache.has(key)) {
             return this._memCache.get(key);
         }
@@ -128,11 +138,15 @@ export class EmbeddingIndex {
                 const vec = bytesToFloat32(item?.vecBytes || item?.vec);
                 if (vec && vec.length > 0 && item?.hash) {
                     if (!dim) dim = vec.length;
-                    entries.set(rp, { hash: String(item.hash), vec });
+                    entries.set(rp, {
+                        hash: String(item.hash),
+                        blobSha: item?.blobSha ? String(item.blobSha) : '',
+                        vec
+                    });
                 }
             }
         }
-        const state = { key, modelKey, dim, entries };
+        const state = { key, modelKey, secretMode, dim, entries };
         this._memCache.set(key, state);
         return state;
     }
@@ -142,37 +156,41 @@ export class EmbeddingIndex {
         for (const [rp, item] of state.entries.entries()) {
             plainEntries[rp] = {
                 hash: item.hash,
+                blobSha: item.blobSha || '',
                 vecBytes: float32ToBytes(item.vec)
             };
         }
         await this.storage.set('embeddings', state.key, {
             modelKey: state.modelKey,
+            secretMode: state.secretMode || 'gm',
             dim: state.dim,
             updatedAt: Date.now(),
             entries: plainEntries
         });
     }
 
-    /** 统计当前 Vault 在当前外接向量模型下的索引覆盖情况。 */
-    async getStatus(vaultId, filesMap = {}) {
+    /** 统计当前 Vault 在当前外接向量模型与可见性模式下的索引覆盖情况。 */
+    async getStatus(vaultId, filesMap = {}, { secretMode = null } = {}) {
         const cfg = this.getActiveEmbeddingConfig();
+        const mode = this._resolveSecretMode(secretMode);
         const indexablePaths = Object.keys(filesMap || {}).filter(isIndexableWikiPath);
         if (!cfg) {
             return {
                 enabled: false,
                 model: '',
                 dim: 0,
+                secretMode: mode,
                 totalPages: indexablePaths.length,
                 indexedPages: 0,
                 stalePages: indexablePaths.length
             };
         }
-        const state = await this._loadCache(vaultId, cfg.modelKey);
+        const state = await this._loadCache(vaultId, cfg.modelKey, mode);
         let indexedPages = 0;
         let stalePages = 0;
         for (const rp of indexablePaths) {
-            const text = buildPageEmbeddingText(rp, filesMap[rp]);
-            const hash = sha256HexSync(text).slice(0, 16);
+            const text = buildPageEmbeddingText(rp, filesMap[rp], { secretMode: mode });
+            const hash = sha256HexSync(`${mode}::${text}`).slice(0, 16);
             const cached = state.entries.get(rp);
             if (cached && cached.hash === hash && cached.vec?.length > 0) {
                 indexedPages++;
@@ -184,16 +202,19 @@ export class EmbeddingIndex {
             enabled: true,
             model: cfg.profile.model,
             dim: state.dim,
+            secretMode: mode,
             totalPages: indexablePaths.length,
             indexedPages,
             stalePages
         };
     }
 
-    /** 增量同步当前 Vault 缺失或内容已变的页面向量（支持全量预热或小批量静默补算）。 */
+    /** 增量同步当前 Vault 缺失或内容已变的页面向量（后台静默或手动全量预热，严禁阻塞前台发消息）。 */
     async syncVaultEmbeddings({
         vaultId,
         filesMap = {},
+        treeHashes = null,
+        secretMode = null,
         maxToCompute = 0,
         timeoutMs = 30000,
         onProgress = null,
@@ -203,8 +224,9 @@ export class EmbeddingIndex {
         if (!cfg) {
             return { ok: false, reason: '未绑定远端向量模型', computed: 0, skipped: 0, total: 0, dim: 0 };
         }
+        const mode = this._resolveSecretMode(secretMode);
         const apiKey = await this.settingsStore.getApiKey(cfg.profile.id);
-        const state = await this._loadCache(vaultId, cfg.modelKey);
+        const state = await this._loadCache(vaultId, cfg.modelKey, mode);
 
         const indexablePaths = Object.keys(filesMap || {}).filter(isIndexableWikiPath);
         const validSet = new Set(indexablePaths);
@@ -219,14 +241,20 @@ export class EmbeddingIndex {
         const pending = [];
         let skipped = 0;
         for (const rp of indexablePaths) {
-            const text = buildPageEmbeddingText(rp, filesMap[rp]);
+            const rawContent = String(filesMap[rp] ?? '');
+            const text = buildPageEmbeddingText(rp, rawContent, { secretMode: mode });
             if (!text) continue;
-            const hash = sha256HexSync(text).slice(0, 16);
+            const hash = sha256HexSync(`${mode}::${text}`).slice(0, 16);
+            const blobSha = treeHashes?.[rp] || sha256HexSync(rawContent);
             const existing = state.entries.get(rp);
             if (existing && existing.hash === hash && existing.vec?.length > 0) {
+                if (existing.blobSha !== blobSha) {
+                    existing.blobSha = blobSha;
+                    dirty = true;
+                }
                 skipped++;
             } else {
-                pending.push({ relPath: rp, hash, text });
+                pending.push({ relPath: rp, hash, blobSha, text });
             }
         }
 
@@ -250,7 +278,11 @@ export class EmbeddingIndex {
                     if (!state.dim || state.dim !== vec.length) {
                         state.dim = vec.length;
                     }
-                    state.entries.set(slice[j].relPath, { hash: slice[j].hash, vec });
+                    state.entries.set(slice[j].relPath, {
+                        hash: slice[j].hash,
+                        blobSha: slice[j].blobSha,
+                        vec
+                    });
                     computed++;
                     dirty = true;
                 }
@@ -273,20 +305,24 @@ export class EmbeddingIndex {
             remaining: Math.max(0, pending.length - targets.length),
             total: indexablePaths.length,
             dim: state.dim,
+            secretMode: mode,
             model: cfg.profile.model
         };
     }
 
-    /** 前台发消息时的语义向量检索：短超时容错，异常静默降级绝不阻塞主聊天。 */
+    /** 前台发消息时的语义向量检索：纯查已缓存向量绝不阻塞补算，2.5s 短超时容错静默降级。 */
     async searchByQuery({
         vaultId,
-        filesMap = {},
+        filesMap = null,
+        treeHashes = null,
+        secretMode = null,
         queryText = '',
         topK = 6,
-        timeoutMs = 4500,
-        autoSyncLimit = 4
+        timeoutMs = 2500,
+        signal = null
     } = {}) {
         const cfg = this.getActiveEmbeddingConfig();
+        const mode = this._resolveSecretMode(secretMode);
         const cleanQuery = String(queryText || '').trim().slice(0, MAX_QUERY_CHARS);
         if (!cfg || !cleanQuery) {
             return { active: false, degraded: false, hits: [], model: '', dim: 0 };
@@ -294,31 +330,45 @@ export class EmbeddingIndex {
 
         try {
             const apiKey = await this.settingsStore.getApiKey(cfg.profile.id);
-            const state = await this._loadCache(vaultId, cfg.modelKey);
+            const state = await this._loadCache(vaultId, cfg.modelKey, mode);
 
-            // 若仅有少量未索引页面（如刚编译入库的新词条），前台顺手静默补算；大量未索引则不拖慢发送
-            if (autoSyncLimit > 0 && filesMap) {
-                const indexable = Object.keys(filesMap).filter(isIndexableWikiPath);
-                let missingCount = 0;
-                for (const rp of indexable) {
-                    if (!state.entries.has(rp)) missingCount++;
-                    if (missingCount > autoSyncLimit) break;
+            // 按当前 Commit 树或传入文件清单筛选有效且内容哈希一致的缓存条目，零额外 Blob 读取
+            const validPaths = treeHashes
+                ? Object.keys(treeHashes).filter(isIndexableWikiPath)
+                : (filesMap ? Object.keys(filesMap).filter(isIndexableWikiPath) : null);
+
+            let usableCount = 0;
+            let staleCount = 0;
+            const eligible = [];
+            if (validPaths) {
+                for (const relPath of validPaths) {
+                    const item = state.entries.get(relPath);
+                    if (!item || !item.vec || item.vec.length === 0) {
+                        staleCount++;
+                        continue;
+                    }
+                    // 若同时具备 treeHashes 与记录的 blobSha，跳过内容已变更但尚未后台补算的旧向量
+                    if (treeHashes && item.blobSha && treeHashes[relPath] && item.blobSha !== treeHashes[relPath]) {
+                        staleCount++;
+                        continue;
+                    }
+                    usableCount++;
+                    eligible.push([relPath, item]);
                 }
-                if (missingCount > 0 && missingCount <= autoSyncLimit) {
-                    await this.syncVaultEmbeddings({
-                        vaultId,
-                        filesMap,
-                        maxToCompute: autoSyncLimit,
-                        timeoutMs
-                    });
+            } else {
+                for (const [relPath, item] of state.entries.entries()) {
+                    if (!item?.vec?.length) continue;
+                    usableCount++;
+                    eligible.push([relPath, item]);
                 }
             }
 
-            if (state.entries.size === 0) {
+            if (usableCount === 0) {
                 return {
                     active: true,
                     degraded: false,
                     needsWarmup: true,
+                    staleCount,
                     hits: [],
                     model: cfg.profile.model,
                     dim: state.dim
@@ -331,6 +381,7 @@ export class EmbeddingIndex {
                 input: cleanQuery,
                 useStProxy: cfg.useStProxy,
                 timeoutMs,
+                signal,
                 fetchImpl: this.fetchImpl
             });
             if (!queryVec || queryVec.length === 0) {
@@ -338,9 +389,8 @@ export class EmbeddingIndex {
             }
 
             const scored = [];
-            for (const [relPath, item] of state.entries.entries()) {
-                if (!filesMap || !(relPath in filesMap)) continue;
-                if (!item.vec || item.vec.length !== queryVec.length) continue;
+            for (const [relPath, item] of eligible) {
+                if (item.vec.length !== queryVec.length) continue;
                 const sim = cosineSimilarity(queryVec, item.vec);
                 if (sim >= MIN_COSINE_SCORE) {
                     scored.push({
@@ -355,10 +405,12 @@ export class EmbeddingIndex {
             return {
                 active: true,
                 degraded: false,
+                needsWarmup: false,
+                staleCount,
                 hits: scored.slice(0, Math.max(1, topK)),
                 model: cfg.profile.model,
                 dim: queryVec.length,
-                indexedCount: state.entries.size
+                indexedCount: usableCount
             };
         } catch (err) {
             return {

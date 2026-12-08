@@ -15,6 +15,15 @@ import {
 } from '../engine/markdown-ast.js';
 import { normalizePageId } from '../engine/vault-manager.js';
 import { sanitizeRpMessageForCompile } from '../write-path/extractor.js';
+import {
+    LOOPS_LEDGER_PATH,
+    closeLoopItems,
+    isSameLoopTopic,
+    loadOrBootstrapLedger,
+    serializeLedger,
+    syncLedgerToMarkdownFiles
+} from '../engine/loop-ledger.js';
+import { mergeEntityPages } from '../write-path/merger.js';
 import { showToast } from './workspace-dialog.js';
 
 const LOCK_SVG = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="3.5" y="7" width="9" height="6.5" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg>`;
@@ -269,6 +278,8 @@ export function createWikiEditorTab(app) {
         const citePartMatch = rawLine.match(/(\s*cite:[^\s#]+(?:#F\d+)?)/i);
         const preservedCite = citePartMatch ? citePartMatch[1] : '';
 
+        const isPromiseSection = sec.heading === '未兑现约定';
+        const isOpenLoopSection = sec.heading === '未回收伏笔';
         itemDialog.setAttribute('data-wc-theme', app.settingsStore.get().theme || 'auto');
         itemDialog.innerHTML = `
             <div class="wc-header">
@@ -285,6 +296,10 @@ export function createWikiEditorTab(app) {
                 </label>
                 <div class="wc-row">
                     <button type="button" class="wc-btn wc-btn-primary" id="wc-item-save-btn">保存修改</button>
+                    ${isPromiseSection ? '<button type="button" class="wc-btn" id="wc-item-resolve-promise-btn">标记已兑现</button>' : ''}
+                    ${isOpenLoopSection ? '<button type="button" class="wc-btn" id="wc-item-resolve-loop-btn">标记已回收</button>' : ''}
+                    ${(isPromiseSection || isOpenLoopSection) ? '<button type="button" class="wc-btn" id="wc-item-expire-loop-btn">标为已作废</button>' : ''}
+                    ${(isPromiseSection || isOpenLoopSection) ? '<button type="button" class="wc-btn" id="wc-item-pin-loop-btn">置顶 / 取消置顶</button>' : ''}
                     ${isFactLike ? '<button type="button" class="wc-btn" id="wc-item-nonfact-btn">移入非事实区</button>' : ''}
                     ${otherChars.length > 0 && fm.category === 'character' ? '<button type="button" class="wc-btn" id="wc-item-transfer-btn">转交其他角色</button>' : ''}
                     <button type="button" class="wc-btn wc-btn-danger" id="wc-item-del-btn">删除条目</button>
@@ -357,6 +372,80 @@ export function createWikiEditorTab(app) {
                 onDone();
             });
         }
+
+        const applyManualLoopStatus = async (nextStatus, toastMsg) => {
+            const movedLine = bullets[idx] || '';
+            const idMatch = movedLine.match(/^\[(fs-[^\]]+|lp-[^\]]+)\]/i);
+            const nextFiles = { ...files };
+            const ledger = loadOrBootstrapLedger(nextFiles);
+            const headCommit = await app.vcs.getHeadCommit().catch(() => null);
+            const curFloor = Number(headCommit?.compiledThrough || fm.updated_through || 0);
+            if (nextStatus === 'pin') {
+                const target = (idMatch && ledger.items.find((x) => x.id.toLowerCase() === idMatch[1].toLowerCase()))
+                    || ledger.items.find((x) => isSameLoopTopic(x.text, movedLine));
+                if (target) {
+                    target.pinned = !target.pinned;
+                    if (target.pinned && target.status === 'dormant') target.status = 'open';
+                    nextFiles[LOOPS_LEDGER_PATH] = serializeLedger(ledger);
+                    syncLedgerToMarkdownFiles(ledger, nextFiles);
+                    await saveManualEdit(nextFiles, `${target.pinned ? '置顶' : '取消置顶'}待办：${fm.title}`);
+                    itemDialog.close();
+                    showToast(target.pinned ? '已置顶，不再自动休眠' : '已取消置顶', 'ok');
+                    onDone();
+                    return;
+                }
+                bullets[idx] = /\[置顶\]/.test(movedLine) ? movedLine.replace(/\[置顶\]\s*/g, '') : `[置顶] ${movedLine}`;
+                sec.content = formatSectionBullets(bullets);
+                nextFiles[selectedRelPath] = serializePageMarkdown(parsed);
+                await saveManualEdit(nextFiles, `切换待办置顶：${fm.title}`);
+                itemDialog.close();
+                showToast('已更新置顶标记', 'ok');
+                onDone();
+                return;
+            }
+            const closed = closeLoopItems(ledger, {
+                id: idMatch ? idMatch[1] : '',
+                queryText: movedLine,
+                owner: isPromiseSection ? fm.title : '',
+                status: nextStatus,
+                floor: curFloor
+            });
+            if (closed.length > 0) {
+                nextFiles[LOOPS_LEDGER_PATH] = serializeLedger(ledger);
+                syncLedgerToMarkdownFiles(ledger, nextFiles);
+            } else {
+                const [moved] = bullets.splice(idx, 1);
+                sec.content = formatSectionBullets(bullets);
+                if (isOpenLoopSection) {
+                    const resolvedSec = ensureSection(parsed, '已回收伏笔');
+                    const resolvedItems = parseSectionBullets(resolvedSec.content);
+                    const badge = nextStatus === 'expired' ? '[已手动标为作废]' : '[已手动回收]';
+                    resolvedItems.push(`${badge} ${moved}`);
+                    resolvedSec.content = formatSectionBullets(resolvedItems);
+                }
+                nextFiles[selectedRelPath] = serializePageMarkdown(parsed);
+            }
+            await saveManualEdit(nextFiles, `${nextStatus === 'expired' ? '标为作废' : '手动核销'}：${fm.title}`);
+            itemDialog.close();
+            showToast(toastMsg, 'ok');
+            onDone();
+        };
+
+        itemDialog.querySelector('#wc-item-resolve-promise-btn')?.addEventListener('click', () => {
+            applyManualLoopStatus('resolved', '已标记为兑现并同步台账');
+        });
+
+        itemDialog.querySelector('#wc-item-resolve-loop-btn')?.addEventListener('click', () => {
+            applyManualLoopStatus('resolved', '已移入已回收伏笔区并同步台账');
+        });
+
+        itemDialog.querySelector('#wc-item-expire-loop-btn')?.addEventListener('click', () => {
+            applyManualLoopStatus('expired', '已标记为过期作废并同步台账');
+        });
+
+        itemDialog.querySelector('#wc-item-pin-loop-btn')?.addEventListener('click', () => {
+            applyManualLoopStatus('pin', '已切换置顶状态');
+        });
 
         itemDialog.querySelector('#wc-item-del-btn').addEventListener('click', async () => {
             bullets.splice(idx, 1);
@@ -817,35 +906,45 @@ export function createWikiEditorTab(app) {
         if (editorMode === 'card') {
             const fm = parsed.frontmatter;
             const isCharPage = fm.category === 'character';
-            const metaGrid = document.createElement('div');
-            metaGrid.className = isCharPage ? 'wc-grid-3' : 'wc-grid-2';
-            metaGrid.innerHTML = `
+            const metaBlock = document.createElement('div');
+            metaBlock.className = 'wc-wiki-meta-block';
+            metaBlock.innerHTML = `
                 <label class="wc-field">
                     <span class="wc-label">摘要</span>
-                    <input class="wc-input" id="wc-card-summary" value="${esc(fm.summary || '')}" />
+                    <textarea class="wc-textarea wc-textarea-auto" id="wc-card-summary" rows="2" placeholder="一句话概括该词条的核心定位">${esc(fm.summary || '')}</textarea>
                 </label>
-                <label class="wc-field">
-                    <span class="wc-label">角色状态</span>
-                    <select class="wc-select" id="wc-card-status">
-                        <option value="" ${!fm.status ? 'selected' : ''}>无（非角色）</option>
-                        <option value="alive" ${fm.status === 'alive' ? 'selected' : ''}>alive（存活）</option>
-                        <option value="dead" ${fm.status === 'dead' ? 'selected' : ''}>dead（已死亡）</option>
-                        <option value="missing" ${fm.status === 'missing' ? 'selected' : ''}>missing（失踪）</option>
-                        <option value="sealed" ${fm.status === 'sealed' ? 'selected' : ''}>sealed（封印）</option>
-                    </select>
-                </label>
-                ${isCharPage ? `
+                <div class="${isCharPage ? 'wc-grid-2' : ''}" style="margin-top:10px;">
                     <label class="wc-field">
-                        <span class="wc-label">人物重要度（决定注入预算）</span>
-                        <select class="wc-select" id="wc-card-tier">
-                            <option value="core" ${fm.tier === 'core' ? 'selected' : ''}>核心人物（高预算）</option>
-                            <option value="major" ${!fm.tier || fm.tier === 'major' ? 'selected' : ''}>主要角色（中预算）</option>
-                            <option value="minor" ${fm.tier === 'minor' ? 'selected' : ''}>次要配角（低预算）</option>
+                        <span class="wc-label">角色状态</span>
+                        <select class="wc-select" id="wc-card-status">
+                            <option value="" ${!fm.status ? 'selected' : ''}>无（非角色）</option>
+                            <option value="alive" ${fm.status === 'alive' ? 'selected' : ''}>alive（存活）</option>
+                            <option value="dead" ${fm.status === 'dead' ? 'selected' : ''}>dead（已死亡）</option>
+                            <option value="missing" ${fm.status === 'missing' ? 'selected' : ''}>missing（失踪）</option>
+                            <option value="sealed" ${fm.status === 'sealed' ? 'selected' : ''}>sealed（封印）</option>
                         </select>
                     </label>
-                ` : ''}
+                    ${isCharPage ? `
+                        <label class="wc-field">
+                            <span class="wc-label">人物重要度（决定注入预算）</span>
+                            <select class="wc-select" id="wc-card-tier">
+                                <option value="core" ${fm.tier === 'core' ? 'selected' : ''}>核心人物（高预算）</option>
+                                <option value="major" ${!fm.tier || fm.tier === 'major' ? 'selected' : ''}>主要角色（中预算）</option>
+                                <option value="minor" ${fm.tier === 'minor' ? 'selected' : ''}>次要配角（低预算）</option>
+                            </select>
+                        </label>
+                    ` : ''}
+                </div>
             `;
-            pane.appendChild(metaGrid);
+            const summaryTa = metaBlock.querySelector('#wc-card-summary');
+            const autoResizeSummary = () => {
+                if (!summaryTa) return;
+                summaryTa.style.height = 'auto';
+                summaryTa.style.height = `${Math.max(58, summaryTa.scrollHeight + 2)}px`;
+            };
+            summaryTa?.addEventListener('input', autoResizeSummary);
+            requestAnimationFrame(autoResizeSummary);
+            pane.appendChild(metaBlock);
 
             // 别名标签增删
             const aliasBlock = document.createElement('div');
@@ -1008,9 +1107,9 @@ export function createWikiEditorTab(app) {
                 <button type="button" class="wc-btn wc-btn-danger" id="wc-delete-page-btn">删除词条</button>
             `;
             saveBar.querySelector('#wc-card-save-meta').addEventListener('click', async () => {
-                fm.summary = metaGrid.querySelector('#wc-card-summary').value.trim();
-                fm.status = metaGrid.querySelector('#wc-card-status').value;
-                const tierSel = metaGrid.querySelector('#wc-card-tier');
+                fm.summary = metaBlock.querySelector('#wc-card-summary').value.replace(/\r?\n+/g, ' ').trim();
+                fm.status = metaBlock.querySelector('#wc-card-status').value;
+                const tierSel = metaBlock.querySelector('#wc-card-tier');
                 if (tierSel) fm.tier = tierSel.value;
                 const nextFiles = { ...files, [selectedRelPath]: serializePageMarkdown(parsed) };
                 await saveManualEdit(nextFiles, `更新词条元数据：${fm.title}`);
@@ -1039,31 +1138,35 @@ export function createWikiEditorTab(app) {
                 renderWikiEditor(container);
             });
             saveBar.querySelector('#wc-merge-page-btn').addEventListener('click', async () => {
-                const targetTitle = window.prompt('输入要并入的目标词条正名（当前词条正文与别名将合并至目标页）：');
+                const targetTitle = window.prompt('输入要并入的目标词条正名（当前词条事实、归档与别名将无损合并至目标页，并自动修复全库双链）：');
                 if (!targetTitle || !targetTitle.trim()) return;
                 const targetMeta = main?.getPage(targetTitle.trim());
                 if (!targetMeta?.found || !files[targetMeta.rel_path] || targetMeta.rel_path === selectedRelPath) {
-                    showToast('未找到有效的目标词条');
+                    showToast('未找到有效的目标词条', 'danger');
                     return;
                 }
-                const targetPage = parsePageMarkdown(files[targetMeta.rel_path]);
-                const aliasSet = new Set([...(targetPage.frontmatter.aliases || []), fm.title, ...(fm.aliases || [])]);
-                aliasSet.delete(targetPage.frontmatter.title);
-                targetPage.frontmatter.aliases = Array.from(aliasSet);
-                for (const sec of parsed.sections) {
-                    const items = parseSectionBullets(sec.content);
-                    if (!items.length) continue;
-                    const dst = ensureSection(targetPage, sec.heading);
-                    const merged = Array.from(new Set([...parseSectionBullets(dst.content), ...items]));
-                    dst.content = formatSectionBullets(merged);
+                try {
+                    const merged = mergeEntityPages(files, {
+                        sourceRelPath: selectedRelPath,
+                        targetRelPath: targetMeta.rel_path
+                    });
+                    await saveManualEdit(merged.nextFiles, `合并词条：${merged.srcTitle} → ${merged.dstTitle}`);
+                    if (merged.srcTitle && merged.dstTitle && merged.srcTitle !== merged.dstTitle) {
+                        await app.settingsStore.update((d) => {
+                            const list = Array.isArray(d.prompts.canonicalAliases) ? d.prompts.canonicalAliases : [];
+                            if (!list.some((x) => x.alias === merged.srcTitle)) {
+                                list.push({ alias: merged.srcTitle, canonical: merged.dstTitle });
+                            }
+                            d.prompts.canonicalAliases = list;
+                            return d;
+                        });
+                    }
+                    selectedRelPath = targetMeta.rel_path;
+                    showToast(`已并入「${merged.dstTitle}」（修复 ${merged.rewrittenLinks} 处双链）`, 'ok');
+                    renderWikiEditor(container);
+                } catch (err) {
+                    showToast(err?.message || '合并失败', 'danger');
                 }
-                const nextFiles = { ...files };
-                delete nextFiles[selectedRelPath];
-                nextFiles[targetMeta.rel_path] = serializePageMarkdown(targetPage);
-                await saveManualEdit(nextFiles, `合并词条：${fm.title} → ${targetPage.frontmatter.title}`);
-                selectedRelPath = targetMeta.rel_path;
-                showToast(`已合并至 ${targetPage.frontmatter.title}`);
-                renderWikiEditor(container);
             });
             saveBar.querySelector('#wc-delete-page-btn').addEventListener('click', async () => {
                 if (!window.confirm(`确认删除词条「${fm.title}」？（可在时光机回滚恢复）`)) return;

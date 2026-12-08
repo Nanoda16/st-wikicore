@@ -433,35 +433,98 @@ export class CompileJobQueue {
         const rawMarkdown = formatRawBatchMarkdown(messages, startFloor, endFloor, { sanitize: false });
         const cleanedBatchForLlm = formatRawBatchMarkdown(messages, startFloor, endFloor, { sanitize: true, stripTags });
 
-        // Step 1：副 API 结构化抽取（或使用单测注入的 changeset）
+        // Step 1：副 API 结构化抽取（带失败重试阶梯：拒答/截断时先回退纯净内置框架，再对半切分批次重试，绝不跳楼推进游标）
         const tStep1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
         let changeset = customChangeset;
         if (!changeset) {
             this._pushLog(`[${batchId}] Step 1: 调用副模型抽取结构化变更 JSON（清洗后 ${cleanedBatchForLlm.length} 字符）`);
             const headFilesForBrief = await this.vcs.getActiveFiles().catch(() => null);
-            const entityIndex = buildEntityBriefTable(this.vaultManager, 120, headFilesForBrief);
             const stContext = this.stContextProvider ? this.stContextProvider() : null;
-            const promptMessages = buildExtractionMessages({
-                rawBatch: cleanedBatchForLlm,
-                batchId,
-                entityIndex,
-                settings,
-                stContext
-            });
             const extractProfile = this.settingsStore.getProfileForTask('extract');
             const apiKey = await this.settingsStore.getApiKey(extractProfile?.id);
-            const rawJsonText = await chatCompletion({
-                profile: extractProfile,
-                apiKey,
-                messages: promptMessages,
-                responseFormatJson: true,
-                connectionMode: settings.api.connectionMode,
-                stContext,
-                useStProxy: settings.api.useStProxy,
-                fetchImpl: this.fetchImpl,
-                signal
+
+            const callAndParse = async (sliceRaw, sliceBatchId, effectiveSettings) => {
+                const entityIndex = buildEntityBriefTable(this.vaultManager, 120, headFilesForBrief, {
+                    rawBatchText: sliceRaw
+                });
+                const promptMessages = buildExtractionMessages({
+                    rawBatch: sliceRaw,
+                    batchId: sliceBatchId,
+                    entityIndex,
+                    settings: effectiveSettings,
+                    stContext
+                });
+                const rawJsonText = await chatCompletion({
+                    profile: extractProfile,
+                    apiKey,
+                    messages: promptMessages,
+                    responseFormatJson: true,
+                    connectionMode: effectiveSettings.api.connectionMode,
+                    stContext,
+                    useStProxy: effectiveSettings.api.useStProxy,
+                    fetchImpl: this.fetchImpl,
+                    signal
+                });
+                return parseAndValidateChangeset(rawJsonText, sliceBatchId);
+            };
+
+            const isFormatOrRefusalErr = (err) => {
+                const m = String(err?.message || err || '');
+                return /JSON|为空|截断|拒绝|refus|safety|policy|blocked|content_filter/i.test(m);
+            };
+
+            const mergeSplitChangesets = (firstCs, secondCs, mergedBatchId) => ({
+                batch_id: mergedBatchId,
+                story_time: {
+                    start: firstCs.story_time?.start || secondCs.story_time?.start || '',
+                    end: secondCs.story_time?.end || firstCs.story_time?.end || ''
+                },
+                locations: Array.from(new Set([...(firstCs.locations || []), ...(secondCs.locations || [])])),
+                episode_summary: [firstCs.episode_summary, secondCs.episode_summary].filter(Boolean).join('\n'),
+                active_cast: secondCs.active_cast?.length ? secondCs.active_cast : (firstCs.active_cast || []),
+                events: [...(firstCs.events || []), ...(secondCs.events || [])],
+                entity_ops: [...(firstCs.entity_ops || []), ...(secondCs.entity_ops || [])],
+                new_entities: [...(firstCs.new_entities || []), ...(secondCs.new_entities || [])],
+                foreshadowing_ops: [...(firstCs.foreshadowing_ops || []), ...(secondCs.foreshadowing_ops || [])],
+                loop_audit: [...(firstCs.loop_audit || []), ...(secondCs.loop_audit || [])],
+                conflicts: [...(firstCs.conflicts || []), ...(secondCs.conflicts || [])]
             });
-            changeset = parseAndValidateChangeset(rawJsonText, batchId);
+
+            try {
+                changeset = await callAndParse(cleanedBatchForLlm, batchId, settings);
+            } catch (firstErr) {
+                if (signal?.aborted || !isFormatOrRefusalErr(firstErr)) throw firstErr;
+
+                // 阶梯 1：若开启了酒馆主预设，先临时关闭主预设、回退纯净档案编目框架重试一次
+                const fallbackSettings = settings?.prompts?.stPreset?.enabled
+                    ? { ...settings, prompts: { ...settings.prompts, stPreset: { ...settings.prompts.stPreset, enabled: false } } }
+                    : settings;
+
+                let recovered = false;
+                if (settings?.prompts?.stPreset?.enabled) {
+                    this._pushLog(`[${batchId}] ⚠ 主预设模式抽取失败（${firstErr.message.slice(0, 60)}），自动回退纯净编目框架重试`);
+                    try {
+                        changeset = await callAndParse(cleanedBatchForLlm, batchId, fallbackSettings);
+                        recovered = true;
+                    } catch { /* 继续进入对半切分重试 */ }
+                }
+
+                // 阶梯 2：批次跨度 >= 4 楼时，自动对半拆成两段独立抽取并拼接，显著降低拒答与截断率
+                if (!recovered && (endFloor - startFloor + 1) >= 4) {
+                    const mid = Math.floor((startFloor + endFloor) / 2);
+                    const idA = makeBatchId(startFloor, mid);
+                    const idB = makeBatchId(mid + 1, endFloor);
+                    this._pushLog(`[${batchId}] ⚠ 自动对半切分为 ${idA} 与 ${idB} 重试抽取`);
+                    const rawA = formatRawBatchMarkdown(messages, startFloor, mid, { sanitize: true, stripTags });
+                    const rawB = formatRawBatchMarkdown(messages, mid + 1, endFloor, { sanitize: true, stripTags });
+                    const csA = await callAndParse(rawA, idA, fallbackSettings);
+                    const csB = await callAndParse(rawB, idB, fallbackSettings);
+                    changeset = mergeSplitChangesets(csA, csB, batchId);
+                    recovered = true;
+                }
+
+                if (!recovered) throw firstErr;
+            }
         }
         const step1Sec = (((typeof performance !== 'undefined' ? performance.now() : Date.now()) - tStep1) / 1000).toFixed(1);
 

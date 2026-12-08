@@ -123,8 +123,9 @@ export class SettingsStore {
     }
 
     getProfileForTask(task = 'extract') {
-        const id = this.state.api.activeProfiles?.[task] || this.state.api.activeProfiles?.extract;
         if (task === 'embedding' && !this.state.api.activeProfiles?.embedding) return null;
+        if (task === 'decision' && !this.state.api.activeProfiles?.decision) return null;
+        const id = this.state.api.activeProfiles?.[task] || this.state.api.activeProfiles?.extract;
         return this.getProfileById(id);
     }
 

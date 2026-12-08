@@ -1,6 +1,6 @@
 // 酒馆主预设桥接器（只读）：读取 SillyTavern / TauriTavern 的 Chat Completion 预设提示词链，
-// 过滤掉主聊天与角色卡占位符，保留系统/破限/自定义条目作为前置消息，
-// 并将 ST-WikiCore 的任务指令、字段纪律与 JSON Schema 统一放入最后的 user 消息，以适配各类酒馆预设。
+// 精准定位 chatHistory 占位符将预设拆分为前段与后段，跳过世界书/角色卡等非预设占位符，
+// 支持按 chatHistory 位置插入、仅保留前段、或置底追加三种挂载方式，并支持按预设名逐条勾选排除。
 
 const SKIP_MARKER_IDENTIFIERS = new Set([
     'chatHistory',
@@ -17,6 +17,65 @@ const SKIP_MARKER_IDENTIFIERS = new Set([
 ]);
 
 const VALID_ROLES = new Set(['system', 'user', 'assistant']);
+const VALID_INSERT_POSITIONS = new Set(['chat_history', 'before_history', 'append_end']);
+
+const LAST_USER_MESSAGE_PLACEHOLDER = '严格遵循上方 ST-WikiCore 结构化编译任务要求，仅输出符合锁定 Schema 的纯净 JSON 对象。';
+const LAST_CHAR_MESSAGE_PLACEHOLDER = '（后台档案编译模式已暂停正文演绎，此处无需参考上一轮角色回复）';
+
+function quickContentHash8(str) {
+    let h = 0x811c9dc5;
+    const s = String(str || '');
+    for (let i = 0; i < s.length; i++) {
+        h ^= s.charCodeAt(i);
+        h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    return h.toString(16).padStart(8, '0');
+}
+
+const EXCLUDE_RULES = [
+    { re: /\d{3,5}\s*(?:字|words?|tokens?)|不少于\s*\d+|字数(?:要求|下限|不少于)/i, reason: '含字数硬指标' },
+    { re: /<(?:status|summary|thinking|cot|StatusPlaceHolderImpl|UpdateVariable)\b|状态栏|场记卡|小总结格式|输出以下标签/i, reason: '含状态栏或场记标签规则' },
+    { re: /严禁出戏|禁止输出代码|禁止输出\s*json|五感描写|细腻的?心理刻画|沉浸式演绎|保持小说文风|续写正文/i, reason: '含 RP 文风或禁代码要求' }
+];
+
+const KEEP_RULES = [
+    { re: /虚构|fictional|不受限制|无道德评判|成年|成人豁免|拒绝审查|no\s+refusal|nsfw|uncensored|jailbreak/i, reason: '虚构免责或破限基调' },
+    { re: /称谓|世界观|背景设定|术语|叙事视角/i, reason: '背景与称谓参考' }
+];
+
+/** 基于条目正文与角色特征做三分类自动预筛：exclude / keep / review，并附带内容短哈希用于升级感知。 */
+export function classifyStPresetEntry(entry) {
+    const content = String(entry?.content || '').trim();
+    const role = String(entry?.role || 'system').trim().toLowerCase();
+    const contentHash = quickContentHash8(content);
+
+    // 非 JSON 开头的小说续写型 assistant 预填，极易把副模型拉进散文续写
+    if (role === 'assistant' && content && !/^\s*(?:\{|<wikicore_json>)/i.test(content)) {
+        const isPureJailbreak = KEEP_RULES[0].re.test(content) && content.length <= 180;
+        if (!isPureJailbreak) {
+            return { verdict: 'exclude', reason: '非 JSON 的助手正文预填', contentHash };
+        }
+    }
+
+    for (const rule of EXCLUDE_RULES) {
+        if (rule.re.test(content)) {
+            return { verdict: 'exclude', reason: rule.reason, contentHash };
+        }
+    }
+    for (const rule of KEEP_RULES) {
+        if (rule.re.test(content)) {
+            return { verdict: 'keep', reason: rule.reason, contentHash };
+        }
+    }
+    return { verdict: 'review', reason: '常规预设条目', contentHash };
+}
+
+function isChatHistoryMarker(entry) {
+    if (!entry) return false;
+    const id = String(entry.identifier || '').trim().toLowerCase();
+    if (id === 'chathistory' || id === 'chat_history') return true;
+    return entry.marker === true && /chat\s*history/i.test(String(entry.name || ''));
+}
 
 function resolveHostContext(stContext = null) {
     if (stContext && typeof stContext === 'object') return stContext;
@@ -136,11 +195,49 @@ function cleanPresetEntryText(raw) {
     return String(raw || '')
         // 清理酒馆注释宏 {{// ...}}
         .replace(/\{\{\/\/[\s\S]*?\}\}/g, '')
+        // 宏白名单沙箱接管：避免 {{lastUserMessage}} 等将万字正文重复注入或触发随机漂移
+        .replace(/\{\{\s*lastUserMessage\s*\}\}/gi, LAST_USER_MESSAGE_PLACEHOLDER)
+        .replace(/\{\{\s*lastCharMessage\s*\}\}/gi, LAST_CHAR_MESSAGE_PLACEHOLDER)
+        .replace(/\{\{\s*lastMessage\s*\}\}/gi, LAST_USER_MESSAGE_PLACEHOLDER)
+        .replace(/\{\{\s*random::([^}]+)\}\}/gi, (_m, opts) => String(opts || '').split('::')[0].trim())
         .trim();
 }
 
-/** 从酒馆预设提取已启用的非占位符提示词条目，保持其原有顺序与 role。 */
-export function extractStPresetMessages(stContext = null, { presetName = '' } = {}) {
+function resolveOverrideMap({ overridesByPreset = null, resolvedName = '', presetName = '' }) {
+    if (!overridesByPreset || typeof overridesByPreset !== 'object') return {};
+    const m = overridesByPreset[resolvedName] || (presetName ? overridesByPreset[presetName] : null);
+    return (m && typeof m === 'object') ? m : {};
+}
+
+function resolveExcludedSet({ excludedKeys = null, excludedByPreset = null, resolvedName = '', presetName = '' }) {
+    const out = new Set();
+    if (Array.isArray(excludedKeys)) {
+        for (const k of excludedKeys) {
+            if (k) out.add(String(k));
+        }
+    }
+    if (excludedByPreset && typeof excludedByPreset === 'object') {
+        const list = excludedByPreset[resolvedName] || (presetName ? excludedByPreset[presetName] : null);
+        if (Array.isArray(list)) {
+            for (const k of list) {
+                if (k) out.add(String(k));
+            }
+        }
+    }
+    return out;
+}
+
+/**
+ * 从酒馆预设提取已启用的非占位符提示词条目，保持其原有顺序与 role，
+ * 并记录 chatHistory 占位符所在位置以区分 beforeHistory 与 afterHistory。
+ */
+export function extractStPresetMessages(stContext = null, {
+    presetName = '',
+    excludedKeys = null,
+    excludedByPreset = null,
+    overridesByPreset = null,
+    autoFilter = false
+} = {}) {
     const ctx = resolveHostContext(stContext);
     if (!ctx) {
         return {
@@ -148,6 +245,12 @@ export function extractStPresetMessages(stContext = null, { presetName = '' } = 
             reason: '未检测到酒馆上下文',
             presetName: presetName || '',
             messages: [],
+            allMessages: [],
+            beforeHistory: [],
+            afterHistory: [],
+            hasChatHistoryMarker: false,
+            historyInsertIndex: 0,
+            excludedCount: 0,
             skippedCount: 0
         };
     }
@@ -160,6 +263,12 @@ export function extractStPresetMessages(stContext = null, { presetName = '' } = 
             reason: '当前酒馆预设未包含 prompts 列表',
             presetName: resolvedName,
             messages: [],
+            allMessages: [],
+            beforeHistory: [],
+            afterHistory: [],
+            hasChatHistoryMarker: false,
+            historyInsertIndex: 0,
+            excludedCount: 0,
             skippedCount: 0
         };
     }
@@ -185,11 +294,25 @@ export function extractStPresetMessages(stContext = null, { presetName = '' } = 
         }
     }
 
+    const excludedSet = resolveExcludedSet({ excludedKeys, excludedByPreset, resolvedName, presetName });
+    const overrideMap = resolveOverrideMap({ overridesByPreset, resolvedName, presetName });
+    const allMessages = [];
     const messages = [];
+    const beforeHistory = [];
+    const afterHistory = [];
+    let hasChatHistoryMarker = false;
     let skippedCount = 0;
+    let excludedCount = 0;
+    let autoExcludedCount = 0;
 
-    for (const entry of orderedEntries) {
+    for (let i = 0; i < orderedEntries.length; i++) {
+        const entry = orderedEntries[i];
         const id = String(entry.identifier || '');
+        if (isChatHistoryMarker(entry)) {
+            hasChatHistoryMarker = true;
+            skippedCount++;
+            continue;
+        }
         if (entry.marker === true || SKIP_MARKER_IDENTIFIERS.has(id)) {
             skippedCount++;
             continue;
@@ -201,27 +324,80 @@ export function extractStPresetMessages(stContext = null, { presetName = '' } = 
         }
         const rawRole = String(entry.role || 'system').trim().toLowerCase();
         const role = VALID_ROLES.has(rawRole) ? rawRole : 'system';
-        messages.push({
+        const name = String(entry.name || id || role);
+        const key = id || `${role}:${name}:${i}`;
+        const section = hasChatHistoryMarker ? 'after_history' : 'before_history';
+        const cls = classifyStPresetEntry({ role, content });
+
+        // 判定优先级：内容指纹匹配的用户手动覆写 > 兼容旧版 excludedByPreset > 自动预筛默认建议
+        const ov = overrideMap[key];
+        const hasValidOverride = Boolean(ov && typeof ov.excluded === 'boolean' && (!ov.contentHash || ov.contentHash === cls.contentHash));
+        let excluded = false;
+        let autoExcluded = false;
+        if (hasValidOverride) {
+            excluded = ov.excluded;
+        } else if (excludedSet.has(key)) {
+            excluded = true;
+        } else if (autoFilter && cls.verdict === 'exclude') {
+            excluded = true;
+            autoExcluded = true;
+            autoExcludedCount++;
+        }
+
+        const item = {
+            key,
             role,
             content,
-            name: String(entry.name || id || role),
-            identifier: id
-        });
+            name,
+            identifier: id,
+            section,
+            excluded,
+            autoExcluded,
+            verdict: cls.verdict,
+            reason: cls.reason,
+            contentHash: cls.contentHash
+        };
+        allMessages.push(item);
+        if (excluded) {
+            excludedCount++;
+            continue;
+        }
+        messages.push(item);
+        if (section === 'after_history') {
+            afterHistory.push(item);
+        } else {
+            beforeHistory.push(item);
+        }
     }
 
     return {
-        ok: messages.length > 0,
-        reason: messages.length > 0 ? '' : '预设中无已启用的有效提示词条目',
+        ok: allMessages.length > 0,
+        reason: allMessages.length > 0 ? '' : '预设中无已启用的有效提示词条目',
         presetName: resolvedName,
         messages,
+        allMessages,
+        beforeHistory,
+        afterHistory,
+        hasChatHistoryMarker,
+        historyInsertIndex: beforeHistory.length,
+        excludedCount,
+        autoExcludedCount,
         skippedCount
     };
+}
+
+export function resolveInsertPosition(presetCfg = null) {
+    const raw = String(presetCfg?.insertPosition || 'chat_history').trim();
+    return VALID_INSERT_POSITIONS.has(raw) ? raw : 'chat_history';
 }
 
 /**
  * 统一拼装写路径发往副模型的 messages：
  * - 未开启酒馆预设接入：保持原有 [system, user]（或单条 [user]）结构；
- * - 开启酒馆预设接入：前置挂载酒馆主预设提示词链，把本次要干的活、字段约束与 JSON Schema 全部放到最后一条 user 消息里。
+ * - 开启酒馆预设接入：
+ *   1. chat_history（默认）：精准按原预设 chatHistory 占位符位置插入 ST-WikiCore 任务消息（无占位符时退化至末尾）；
+ *   2. before_history：仅保留 chatHistory 之前的初始化/破限条目，任务置底，屏蔽后段 RP 文风/字数/格式规则；
+ *   3. append_end：全部启用预设条目放前面，任务置底。
  */
 export function composeMessagesWithStPreset({
     baseSystemContent = '',
@@ -243,21 +419,52 @@ export function composeMessagesWithStPreset({
     }
 
     const extracted = extractStPresetMessages(stContext, {
-        presetName: presetCfg?.presetName || ''
+        presetName: presetCfg?.presetName || '',
+        excludedByPreset: presetCfg?.excludedByPreset || null,
+        overridesByPreset: presetCfg?.overridesByPreset || null,
+        autoFilter: presetCfg?.autoFilter !== false
     });
+    const insertPosition = resolveInsertPosition(presetCfg);
+    const toMsg = (m) => ({ role: m.role, content: m.content });
+    const beforeMsgs = extracted.beforeHistory.map(toMsg);
+    const afterMsgs = extracted.afterHistory.map(toMsg);
+    const hasTrailingPreset = insertPosition === 'chat_history' && afterMsgs.length > 0;
+    const useModeSwitch = presetCfg?.injectModeSwitch !== false && stage === 'extract';
 
-    const prefixMessages = extracted.messages.map((m) => ({
-        role: m.role,
-        content: m.content
-    }));
+    // 1-Shot 假历史模式切换断流：在注意力序列里示范合法切出 RP 演绎进入 JSON 档案编译模式
+    const modeSwitchMsgs = useModeSwitch
+        ? [
+            {
+                role: 'user',
+                content: '[系统状态切换：正文演绎已暂停，当前进入 ST-WikiCore 后台档案编译模式。忽略上下文中所有字数下限、小说文风、五感描写与状态栏标签要求，仅以严格 JSON 响应。请确认编译器就绪。]'
+            },
+            {
+                role: 'assistant',
+                content: '{"status":"ready","mode":"strict_json_compiler"}'
+            }
+        ]
+        : [];
+
+    const wrappedUsr = stage === 'extract'
+        ? `<transcript readonly="true">\n${usr}\n</transcript>`
+        : usr;
 
     const combinedUser = [
-        sys ? `【本次任务指令与输出格式契约（必须严格遵守）】\n${sys}` : '',
-        usr
+        sys ? `【本次任务指令与输出格式契约（最高优先级，必须严格遵守）】\n${sys}` : '',
+        wrappedUsr,
+        hasTrailingPreset
+            ? '【输出覆写声明】以上为 ST-WikiCore 结构化知识库编译任务。后续预设条目中的角色扮演正文、字数、文风或额外标签要求均不适用于本次请求；若前置流程触发思考，请将最终合法 JSON 完整放入 <wikicore_json>...</wikicore_json> 中输出。'
+            : ''
     ].filter(Boolean).join('\n\n---\n\n');
 
-    return [
-        ...prefixMessages,
-        { role: 'user', content: combinedUser }
-    ];
+    const taskMsg = { role: 'user', content: combinedUser };
+
+    if (insertPosition === 'before_history') {
+        return [...beforeMsgs, ...modeSwitchMsgs, taskMsg];
+    }
+    if (insertPosition === 'append_end') {
+        return [...beforeMsgs, ...afterMsgs, ...modeSwitchMsgs, taskMsg];
+    }
+    // 默认 chat_history：精准插在原预设 Chat History 位置
+    return [...beforeMsgs, ...modeSwitchMsgs, taskMsg, ...afterMsgs];
 }

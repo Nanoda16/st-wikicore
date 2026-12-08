@@ -4,6 +4,7 @@ import { SettingsStore } from './src/config/settings-store.js';
 import { EmbeddingIndex } from './src/engine/embedding-index.js';
 import { VaultManager } from './src/engine/vault-manager.js';
 import { ReadPipeline } from './src/read-path/interceptor.js';
+import { DecisionRouter } from './src/read-path/decision-router.js';
 import { createStorageAdapter } from './src/storage/adapter.js';
 import { MiniVCS } from './src/storage/mini-vcs.js';
 import { createApiTab } from './src/ui/tab-api.js';
@@ -18,7 +19,8 @@ import { mountSendStatusBar } from './src/ui/send-status-bar.js';
 import { mountTopPill, registerNativeQuickReply } from './src/ui/top-pill.js';
 import { WorkspaceDialog, showToast } from './src/ui/workspace-dialog.js';
 import { CompileJobQueue } from './src/write-path/job-queue.js';
-import { totalFloors, detectFloorShift } from './src/engine/floors.js';
+import { purgeFloorRangeFromFiles } from './src/write-path/merger.js';
+import { totalFloors, detectFloorShift, extractRangesFrom, applyUnhideRangesInHost } from './src/engine/floors.js';
 
 function getSillyTavernContext() {
     if (typeof window !== 'undefined' && typeof window.SillyTavern?.getContext === 'function') {
@@ -87,9 +89,10 @@ export async function bootstrapWikiCoreApp({
         }
     };
 
-    // 3. 初始化外接向量缓存、只读检索管线与持久化断点编译队列
+    // 3. 初始化外接向量缓存、可选条件式决策路由、只读检索管线与持久化断点编译队列
     const embeddingIndex = new EmbeddingIndex({ storage, settingsStore, fetchImpl });
-    const readPipeline = new ReadPipeline({ vaultManager, vcs, settingsStore, embeddingIndex });
+    const decisionRouter = new DecisionRouter({ settingsStore, fetchImpl, stContextProvider: getCtx });
+    const readPipeline = new ReadPipeline({ vaultManager, vcs, settingsStore, embeddingIndex, decisionRouter });
     const jobQueue = new CompileJobQueue({
         storage,
         settingsStore,
@@ -143,7 +146,7 @@ export async function bootstrapWikiCoreApp({
             const backendShort = {
                 tauritavern: 'TT',
                 indexeddb: 'IDB',
-                memory: 'MEM'
+                memory: forceMemoryStorage ? 'MEM' : '⚠ 临时内存(请导出备份)'
             }[storage.getBackendName()] || 'DB';
 
             app.topPill?.update({
@@ -350,18 +353,40 @@ export async function bootstrapWikiCoreApp({
             onMsgMutate();
         };
 
-        const onMsgDeleted = async () => {
+        const promptAndAlignFloorDrift = async () => {
             try {
-                const head = await vcs.getHeadCommit();
-                const compiledThrough = Number(head?.compiledThrough ?? 0);
                 const msgs = getMessages();
-                const shift = detectFloorShift(msgs, head?.boundaryAnchor, compiledThrough);
-                if (shift.shifted) {
-                    const hint = `检测到已编译旧楼可能被删除（${shift.reason}），建议在「概览与调度」重编受影响区间或去时光机回滚。`;
-                    jobQueue._pushLog(`⚠ ${hint}`);
-                    showToast(hint, 'warn');
+                if (!msgs.length) return;
+                const plan = await vcs.inspectFloorDrift(msgs);
+                if (!plan.needed) return;
+                const oldThrough = Number(plan.head?.compiledThrough || 0);
+                const msgText = plan.mode === 'rollback_ancestor' && plan.ancestorCommit
+                    ? `检测到已编译楼层发生删楼或分支切换（${plan.shift.reason}）。\n\n已找到匹配的历史备份（F${plan.safeFloor}），是否一键原样退回该备份并恢复差额隐藏楼层？`
+                    : `检测到已编译楼层发生删楼或分支切换（${plan.shift.reason}）。\n\n未找到可用历史备份，是否按楼层精准摘除 F${plan.safeFloor + 1}–F${oldThrough} 之后的记忆并退回进度到 F${plan.safeFloor}？（注：人物当前状态与关系等覆写槽位建议稍后检查或重编最近一批）`;
+                jobQueue._pushLog(`⚠ ${plan.shift.reason}`);
+                if (typeof window !== 'undefined' && typeof window.confirm === 'function' && window.confirm(msgText)) {
+                    const res = await vcs.alignToFloorDrift(msgs, { purgeFn: purgeFloorRangeFromFiles });
+                    if (res.ok && res.commit) {
+                        await persistMetadataPointer(vcs.buildMetadataPointer(res.commit));
+                        const hiddenAll = await vcs.getVaultHiddenRanges(res.commit.vaultId);
+                        const toUnhide = extractRangesFrom(hiddenAll, Math.max(0, Number(res.safeFloor || 0)));
+                        if (toUnhide.length > 0) {
+                            await applyUnhideRangesInHost(getCtx(), toUnhide).catch(() => null);
+                            await vcs.removeVaultHiddenRanges(res.commit.vaultId, toUnhide);
+                        }
+                        jobQueue._pushLog(`✓ ${res.note}`);
+                        showToast(res.note, 'ok');
+                        await app.syncStatus();
+                        app.workspace?.refreshActiveTab();
+                    }
+                } else {
+                    showToast(`检测到楼层偏移（${plan.shift.reason}），可随时去时光机回滚或重编区间`, 'warn');
                 }
             } catch { /* ignore */ }
+        };
+
+        const onMsgDeleted = async () => {
+            await promptAndAlignFloorDrift();
             onMsgMutate();
         };
 

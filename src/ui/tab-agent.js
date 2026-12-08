@@ -1,12 +1,14 @@
 // 页签：Wiki 维护助手（Agent）——完整对话式核查/修正工作台
 // 布局：顶栏 1 行会话与权限控制 + 独立带边框对话消息窗（空态引导 + 气泡流 + 内联工具轨迹 + 实时工作气泡）+ 待确认卡片 + 贴底输入栏
 
+import { classifyApiProfile } from '../config/defaults.js';
 import { chatCompletion } from '../write-path/api-client.js';
 import {
     WikiAgentTools,
     runAgentTurn,
     createAgentSession,
-    agentContextChars
+    estimateAgentContext,
+    compactAgentSession
 } from '../agent/wiki-agent.js';
 import { showToast } from './workspace-dialog.js';
 
@@ -49,6 +51,10 @@ export function createAgentTab(app) {
     let sessions = [];
     let sessionsLoaded = false;
     let busy = false;
+    let compacting = false;
+    let showSettings = false;
+    let lastHitMaxRounds = false;
+    let activeAbortController = null;
     let statusText = '';
 
     const tools = new WikiAgentTools({
@@ -150,10 +156,14 @@ export function createAgentTab(app) {
         return sessions.find((s) => s.id === currentId) || null;
     }
 
-    async function callModel(messages) {
+    async function callModel(messages, { signal = null } = {}) {
         const settings = app.settingsStore.get();
-        const profile = app.settingsStore.getProfileForTask('polish') || app.settingsStore.getProfileForTask('extract');
-        if (!profile) throw new Error('还没有配置副模型 API（去「API 连接」页签配置）');
+        const agentProfileId = settings.agent?.profileId || '';
+        const customProfile = agentProfileId
+            ? (settings.api.profiles || []).find((p) => p.id === agentProfileId)
+            : null;
+        const profile = customProfile || app.settingsStore.getProfileForTask('polish') || app.settingsStore.getProfileForTask('extract');
+        if (!profile) throw new Error('还没有配置副模型 API（去「接口连接」页签配置）');
         const apiKey = await app.settingsStore.getApiKey(profile.id);
         return chatCompletion({
             profile,
@@ -163,7 +173,8 @@ export function createAgentTab(app) {
             connectionMode: settings.api.connectionMode,
             stContext: app.getStContext ? app.getStContext() : (app.jobQueue?.stContextProvider ? app.jobQueue.stContextProvider() : null),
             useStProxy: settings.api.useStProxy,
-            fetchImpl: app.fetchImpl
+            fetchImpl: app.fetchImpl,
+            signal
         });
     }
 
@@ -244,11 +255,25 @@ export function createAgentTab(app) {
 
     function paint(container) {
         const settings = app.settingsStore.get();
-        const permission = settings.agent?.permission || 'ask';
+        const agentCfg = {
+            permission: 'ask',
+            maxRounds: 32,
+            contextBudgetTokens: 32000,
+            autoCompact: true,
+            autoCompactThreshold: 0.8,
+            keepRecentMessages: 8,
+            profileId: '',
+            ...(settings.agent || {})
+        };
+        const permission = agentCfg.permission || 'ask';
         tools.setPermission(permission);
         const session = currentSession();
         const pending = tools.pendingWrites;
-        const chars = session ? agentContextChars(session) : 0;
+        const ctxStat = estimateAgentContext(session, agentCfg.contextBudgetTokens);
+        const pctBar = Math.min(100, ctxStat.percent);
+        const pctTone = ctxStat.percent >= 85 ? 'danger' : (ctxStat.percent >= 65 ? 'warn' : 'ok');
+        const chatProfiles = (settings.api.profiles || []).filter((p) => classifyApiProfile(p, settings.api.activeProfiles) === 'chat');
+        const fmtK = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : `${n}`);
 
         container.innerHTML = `
             <div class="wc-agent-shell">
@@ -263,11 +288,49 @@ export function createAgentTab(app) {
                     </div>
                     <div class="wc-agent-topbar-row">
                         <div class="wc-row" style="gap:6px;">
-                            <button type="button" class="wc-btn wc-btn-sm" data-agent="new-session" ${busy ? 'disabled' : ''}>新建会话</button>
+                            <button type="button" class="wc-btn wc-btn-sm" data-agent="new-session" ${busy ? 'disabled' : ''}>新建</button>
                             <button type="button" class="wc-btn wc-btn-sm wc-btn-ghost" data-agent="delete-session" ${busy ? 'disabled' : ''}>删除</button>
+                            <button type="button" class="wc-btn wc-btn-sm" data-agent="compact-ctx" ${(busy || compacting || !session?.messages?.length) ? 'disabled' : ''}>${compacting ? '压缩中…' : '压缩上下文'}</button>
+                            <button type="button" class="wc-btn wc-btn-sm ${showSettings ? 'wc-btn-primary' : ''}" data-agent="toggle-settings">助手设置</button>
                         </div>
-                        <span class="wc-muted wc-mono" style="font-size:12px;">上下文 ${chars} 字</span>
+                        <div class="wc-agent-ctx-meter" title="当前会话估算 ${ctxStat.tokens} tokens / 预算 ${ctxStat.budgetTokens} tokens（${ctxStat.chars} 字，${ctxStat.toolCount} 次工具调用）">
+                            <span class="wc-mono" style="font-size:11.5px;">${fmtK(ctxStat.tokens)} / ${fmtK(ctxStat.budgetTokens)} tok (${ctxStat.percent}%)</span>
+                            <div class="wc-agent-ctx-bar"><div class="wc-agent-ctx-fill is-${pctTone}" style="width:${pctBar}%;"></div></div>
+                        </div>
                     </div>
+                    ${showSettings ? `
+                        <div class="wc-agent-settings-drawer">
+                            <div class="wc-grid-2">
+                                <label class="wc-field">
+                                    <span class="wc-label">单轮最大工具步数（默认 32）</span>
+                                    <div class="wc-row" style="gap:4px;">
+                                        <input class="wc-input" id="wc-agent-max-rounds" type="number" min="4" max="120" step="4" value="${agentCfg.maxRounds}" style="max-width:90px;" />
+                                        ${[16, 32, 64, 100].map((v) => `<button type="button" class="wc-ref-chip${agentCfg.maxRounds === v ? ' is-active' : ''}" data-agent-set-rounds="${v}">${v}步</button>`).join('')}
+                                    </div>
+                                </label>
+                                <label class="wc-field">
+                                    <span class="wc-label">上下文预算上限（tok）</span>
+                                    <div class="wc-row" style="gap:4px;">
+                                        <input class="wc-input" id="wc-agent-ctx-budget" type="number" min="4000" max="256000" step="4000" value="${agentCfg.contextBudgetTokens}" style="max-width:105px;" />
+                                        ${[16000, 32000, 64000, 128000].map((v) => `<button type="button" class="wc-ref-chip${agentCfg.contextBudgetTokens === v ? ' is-active' : ''}" data-agent-set-budget="${v}">${v / 1000}k</button>`).join('')}
+                                    </div>
+                                </label>
+                            </div>
+                            <div class="wc-grid-2">
+                                <label class="wc-field">
+                                    <span class="wc-label">维护助手专用模型（可选）</span>
+                                    <select class="wc-select" id="wc-agent-profile">
+                                        <option value="" ${!agentCfg.profileId ? 'selected' : ''}>默认跟随画像/抽取接口</option>
+                                        ${chatProfiles.map((p) => `<option value="${esc(p.id)}" ${agentCfg.profileId === p.id ? 'selected' : ''}>${esc(p.name)}${p.model ? ` (${esc(p.model)})` : ''}</option>`).join('')}
+                                    </select>
+                                </label>
+                                <label class="wc-check-row" style="align-self:flex-end;">
+                                    <input type="checkbox" id="wc-agent-auto-compact" ${agentCfg.autoCompact !== false ? 'checked' : ''} />
+                                    <span>上下文达 80% 时自动压缩早期工具记录</span>
+                                </label>
+                            </div>
+                        </div>
+                    ` : ''}
                 </div>
 
                 <div class="wc-agent-chat" data-agent-chat>
@@ -302,9 +365,17 @@ export function createAgentTab(app) {
                     </div>
                 ` : ''}
 
+                ${(lastHitMaxRounds && !busy) ? `
+                    <div class="wc-row" style="justify-content:flex-end;margin-bottom:4px;">
+                        <button type="button" class="wc-btn wc-btn-sm wc-btn-primary" data-agent="continue-turn">接着继续执行</button>
+                    </div>
+                ` : ''}
+
                 <div class="wc-agent-composer">
                     <textarea class="wc-textarea wc-agent-input" rows="1" data-agent="input" placeholder="输入核查或修改指令，例如：核对某角色页与对应原文…" ${busy ? 'disabled' : ''}></textarea>
-                    <button type="button" class="wc-btn wc-btn-primary wc-agent-send" data-agent="send" ${busy ? 'disabled' : ''}>${busy ? '工作中…' : '发送'}</button>
+                    ${busy
+                        ? '<button type="button" class="wc-btn wc-btn-danger wc-agent-send" data-agent="stop">停止</button>'
+                        : '<button type="button" class="wc-btn wc-btn-primary wc-agent-send" data-agent="send">发送</button>'}
                 </div>
             </div>
         `;
@@ -351,6 +422,65 @@ export function createAgentTab(app) {
             tools.setPermission(value);
             showToast(`修改权限：${PERMISSION_LABELS[value]}`);
             rerender();
+        });
+        q('[data-agent="toggle-settings"]')?.addEventListener('click', () => {
+            showSettings = !showSettings;
+            rerender();
+        });
+        q('[data-agent="compact-ctx"]')?.addEventListener('click', async () => {
+            const s = currentSession();
+            if (!s || busy || compacting) return;
+            compacting = true;
+            rerender();
+            try {
+                const cfg = app.settingsStore.get().agent || {};
+                const res = await compactAgentSession({
+                    session: s,
+                    callModel,
+                    keepRecent: cfg.keepRecentMessages ?? 8
+                });
+                await persistSession(s);
+                if (res.compacted) {
+                    showToast(`上下文已压缩：${res.beforeTokens} → ${res.afterTokens} tok`, 'ok');
+                } else {
+                    showToast('当前上下文已经很精简，无需压缩');
+                }
+            } catch (err) {
+                showToast(`压缩失败：${err?.message || err}`, 'danger');
+            } finally {
+                compacting = false;
+                rerender();
+            }
+        });
+        q('#wc-agent-max-rounds')?.addEventListener('change', async (e) => {
+            const v = Math.max(4, Math.min(120, Math.floor(Number(e.target.value) || 32)));
+            await app.settingsStore.setPath('agent.maxRounds', v);
+            rerender();
+        });
+        container.querySelectorAll('[data-agent-set-rounds]').forEach((b) => {
+            b.addEventListener('click', async () => {
+                await app.settingsStore.setPath('agent.maxRounds', Number(b.dataset.agentSetRounds));
+                rerender();
+            });
+        });
+        q('#wc-agent-ctx-budget')?.addEventListener('change', async (e) => {
+            const v = Math.max(4000, Math.min(256000, Math.floor(Number(e.target.value) || 32000)));
+            await app.settingsStore.setPath('agent.contextBudgetTokens', v);
+            rerender();
+        });
+        container.querySelectorAll('[data-agent-set-budget]').forEach((b) => {
+            b.addEventListener('click', async () => {
+                await app.settingsStore.setPath('agent.contextBudgetTokens', Number(b.dataset.agentSetBudget));
+                rerender();
+            });
+        });
+        q('#wc-agent-profile')?.addEventListener('change', async (e) => {
+            await app.settingsStore.setPath('agent.profileId', e.target.value);
+            showToast(e.target.value ? '已切换维护助手专用模型' : '已设为跟随主力接口');
+            rerender();
+        });
+        q('#wc-agent-auto-compact')?.addEventListener('change', (e) => {
+            app.settingsStore.setPath('agent.autoCompact', e.target.checked);
         });
 
         container.querySelectorAll('[data-starter]').forEach((btn) => {
@@ -416,15 +546,24 @@ export function createAgentTab(app) {
             const s = currentSession();
             if (!text || !s || busy) return;
             busy = true;
+            lastHitMaxRounds = false;
+            activeAbortController = new AbortController();
             statusText = '正在查页并比对原文…';
             rerender();
             try {
-                tools.setPermission(app.settingsStore.get().agent?.permission || 'ask');
-                await runAgentTurn({
+                const cfg = app.settingsStore.get().agent || {};
+                tools.setPermission(cfg.permission || 'ask');
+                const turnRes = await runAgentTurn({
                     session: s,
                     userText: text,
                     callModel,
                     tools,
+                    maxRounds: Number(cfg.maxRounds ?? 32),
+                    contextBudgetTokens: Number(cfg.contextBudgetTokens ?? 32000),
+                    autoCompact: cfg.autoCompact !== false,
+                    autoCompactThreshold: Number(cfg.autoCompactThreshold ?? 0.8),
+                    keepRecentMessages: Number(cfg.keepRecentMessages ?? 8),
+                    signal: activeAbortController.signal,
                     onActivity: (t) => {
                         statusText = t;
                         const liveBody = container.querySelector('[data-agent-live-status] .wc-agent-bubble-body');
@@ -435,15 +574,21 @@ export function createAgentTab(app) {
                         }
                     }
                 });
+                lastHitMaxRounds = Boolean(turnRes?.hitMaxRounds);
                 if (s.messages.filter((m) => m.role === 'user').length === 1 && s.title === '新核查会话') {
                     s.title = text.slice(0, 20);
                 }
                 await persistSession(s);
             } catch (err) {
-                s.messages.push({ role: 'assistant', content: `执行出错：${err?.message || err}`, ts: Date.now() });
+                if (activeAbortController?.signal?.aborted) {
+                    s.messages.push({ role: 'assistant', content: '已停止本轮执行，前面查到的信息已保留。', ts: Date.now() });
+                } else {
+                    s.messages.push({ role: 'assistant', content: `执行出错：${err?.message || err}`, ts: Date.now() });
+                }
                 await persistSession(s);
             } finally {
                 busy = false;
+                activeAbortController = null;
                 statusText = '';
                 rerender();
             }
@@ -453,6 +598,13 @@ export function createAgentTab(app) {
             return sendText(input?.value || '');
         };
         q('[data-agent="send"]')?.addEventListener('click', send);
+        q('[data-agent="stop"]')?.addEventListener('click', () => {
+            activeAbortController?.abort();
+            showToast('正在停止本轮执行…');
+        });
+        q('[data-agent="continue-turn"]')?.addEventListener('click', () => {
+            sendText('请接着上面未完成的核查与修改继续执行，直到全部完成后汇总。');
+        });
         q('[data-agent="input"]')?.addEventListener('keydown', (e) => {
             if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) send();
         });

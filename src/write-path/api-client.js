@@ -181,7 +181,9 @@ export async function chatCompletion({
     stContext = null,
     useStProxy = false,
     fetchImpl = globalThis.fetch,
-    signal = null
+    signal = null,
+    minTimeoutMs = 10000,
+    minMaxTokens = 512
 }) {
     // 模式 2 / 3：复用酒馆主 API 或酒馆 Connection Profile
     if (connectionMode === 'st_main' || connectionMode === 'st_profile') {
@@ -211,12 +213,12 @@ export async function chatCompletion({
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
 
     const maxRetries = Math.max(0, Number(profile?.retries ?? 2));
-    const timeoutMs = Math.max(10000, Number(profile?.timeoutMs ?? 90000));
+    const timeoutMs = Math.max(minTimeoutMs, Number(profile?.timeoutMs ?? 90000));
     const isReasoner = /(?:reasoner|deepseek-r1|\bo1\b|\bo3\b)/i.test(String(profile.model || ''));
 
     const payload = {
         model: profile.model,
-        max_tokens: Math.max(512, Number(profile.maxTokens ?? 8192)),
+        max_tokens: Math.max(minMaxTokens, Number(profile.maxTokens ?? 8192)),
         messages
     };
     // 推理模型（如 deepseek-reasoner）不支持部分采样参数与 json_object 约束，自动跳过以防空回/400
@@ -396,4 +398,100 @@ export async function createEmbeddingsBatch({
         }
         throw err;
     }
+}
+
+/** 规范化 Google Gemini Decisions API 端点地址，默认指向 https://generativelanguage.googleapis.com/v1beta/decisions。 */
+export function normalizeGeminiDecisionsUrl(rawUrl = '') {
+    let url = String(rawUrl || '').trim();
+    if (!url) return 'https://generativelanguage.googleapis.com/v1beta/decisions';
+    url = url.replace(/\/+$/, '');
+    if (/\/decisions$/i.test(url)) return url;
+    if (/\/v1beta$/i.test(url) || /\/v1alpha$/i.test(url) || /\/v1$/i.test(url)) {
+        return `${url}/decisions`;
+    }
+    return `${url}/v1beta/decisions`;
+}
+
+/** 调用 Google Gemini Decisions API (/v1beta/decisions)：单次前向评估多道 noul / choice / score 问题，0 输出 token。 */
+export async function callGeminiDecisions({
+    baseUrl = '',
+    apiKey = '',
+    model = 'gemini-decision-1',
+    input = '',
+    questions = {},
+    useStProxy = false,
+    timeoutMs = 2800,
+    signal = null,
+    fetchImpl = globalThis.fetch
+}) {
+    const endpoint = normalizeGeminiDecisionsUrl(baseUrl);
+    const headers = { 'Content-Type': 'application/json' };
+    if (apiKey) {
+        headers['x-goog-api-key'] = apiKey;
+        // 自定义中转网关可能同时依赖 Bearer 头鉴权；官方 googleapis 仅需 x-goog-api-key
+        if (!/googleapis\.com/i.test(endpoint)) {
+            headers.Authorization = `Bearer ${apiKey}`;
+        }
+    }
+    const { json } = await dispatchHttp({
+        url: endpoint,
+        method: 'POST',
+        headers,
+        body: {
+            model: String(model || 'gemini-decision-1').trim() || 'gemini-decision-1',
+            input: String(input || ''),
+            questions
+        },
+        useStProxy,
+        timeoutMs: Math.max(800, Number(timeoutMs || 2800)),
+        signal,
+        fetchImpl
+    });
+
+    if (!json || typeof json.answers !== 'object') {
+        throw new Error('Gemini Decisions API 返回格式异常，缺少 answers 字段');
+    }
+    return {
+        answers: json.answers,
+        usage: json.usage || null
+    };
+}
+
+/** 测试 Gemini Decisions API 连通性（仅发 1 道 noul 题，0 输出 token）。 */
+export async function testGeminiDecisionsConnection({
+    baseUrl = '',
+    apiKey = '',
+    model = 'gemini-decision-1',
+    useStProxy = false,
+    timeoutMs = 15000,
+    fetchImpl = globalThis.fetch
+}) {
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const res = await callGeminiDecisions({
+        baseUrl,
+        apiKey,
+        model,
+        input: '系统连通测试：今天天气晴朗。',
+        questions: {
+            ping: {
+                type: 'noul',
+                instructions: '这段文本是否提到天气晴朗？'
+            }
+        },
+        useStProxy,
+        timeoutMs,
+        fetchImpl
+    });
+    const latencyMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
+    const prob = Number(res.answers?.ping?.noul);
+    if (!Number.isFinite(prob)) {
+        throw new Error('Gemini Decisions API 未返回有效的 noul 概率值');
+    }
+    return {
+        ok: true,
+        latencyMs,
+        probability: prob,
+        confidence: Number(res.answers?.ping?.confidence || 0),
+        modelUsed: String(model || 'gemini-decision-1')
+    };
 }

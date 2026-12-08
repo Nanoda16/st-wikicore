@@ -14,6 +14,7 @@ import { createRunnerTab } from './src/ui/tab-runner.js';
 import { createAgentTab } from './src/ui/tab-agent.js';
 import { createReviewHistoryTab } from './src/ui/tab-review-history.js';
 import { createWikiEditorTab } from './src/ui/tab-wiki-editor.js';
+import { createGuideTab } from './src/ui/tab-guide.js';
 import { mountExtensionDrawer } from './src/ui/extension-drawer.js';
 import { mountSendStatusBar } from './src/ui/send-status-bar.js';
 import { mountTopPill, registerNativeQuickReply } from './src/ui/top-pill.js';
@@ -111,6 +112,7 @@ export async function bootstrapWikiCoreApp({
 
     let needsColdStart = false;
     let chatBindGen = 0; // 切聊代次锁：快速连续切换聊天时丢弃过期绑定，防并发重建 WASM 互踩
+    let lastPromptedDriftKey = '';
 
     const app = {
         storage,
@@ -214,7 +216,48 @@ export async function bootstrapWikiCoreApp({
                 return { status: 'stale-superseded' };
             }
             app.workspace?.refreshActiveTab();
+            if (res.status === 'bound' && msgs.length > 0 && typeof app.promptAndAlignFloorDrift === 'function') {
+                setTimeout(() => {
+                    if (myGen === chatBindGen) {
+                        app.promptAndAlignFloorDrift().catch(() => {});
+                    }
+                }, 200);
+            }
             return res;
+        },
+        async promptAndAlignFloorDrift({ forcePrompt = false } = {}) {
+            try {
+                const msgs = getMessages();
+                if (!msgs.length) return;
+                const plan = await vcs.inspectFloorDrift(msgs);
+                if (!plan.needed) return;
+                const driftKey = `${plan.head?.commitId || ''}:${msgs.length}:${plan.safeFloor}`;
+                if (!forcePrompt && driftKey === lastPromptedDriftKey) return;
+                lastPromptedDriftKey = driftKey;
+                const oldThrough = Number(plan.head?.compiledThrough || 0);
+                const msgText = plan.mode === 'rollback_ancestor' && plan.ancestorCommit
+                    ? `检测到已编译楼层发生删楼或分支切换（${plan.shift.reason}）。\n\n已找到匹配的历史备份（F${plan.safeFloor}），是否一键原样退回该备份并恢复差额隐藏楼层？`
+                    : `检测到已编译楼层发生删楼或分支切换（${plan.shift.reason}）。\n\n未找到可用历史备份，是否按楼层精准摘除 F${plan.safeFloor + 1}–F${oldThrough} 之后的记忆并退回进度到 F${plan.safeFloor}？（注：人物当前状态与关系等覆写槽位建议稍后检查或重编最近一批）`;
+                jobQueue._pushLog(`⚠ ${plan.shift.reason}`);
+                if (typeof window !== 'undefined' && typeof window.confirm === 'function' && window.confirm(msgText)) {
+                    const res = await vcs.alignToFloorDrift(msgs, { purgeFn: purgeFloorRangeFromFiles });
+                    if (res.ok && res.commit) {
+                        await persistMetadataPointer(vcs.buildMetadataPointer(res.commit));
+                        const hiddenAll = await vcs.getVaultHiddenRanges(res.commit.vaultId);
+                        const toUnhide = extractRangesFrom(hiddenAll, Math.max(0, Number(res.safeFloor || 0)));
+                        if (toUnhide.length > 0) {
+                            await applyUnhideRangesInHost(getCtx(), toUnhide).catch(() => null);
+                            await vcs.removeVaultHiddenRanges(res.commit.vaultId, toUnhide);
+                        }
+                        jobQueue._pushLog(`✓ ${res.note}`);
+                        showToast(res.note, 'ok');
+                        await app.syncStatus();
+                        app.workspace?.refreshActiveTab();
+                    }
+                } else {
+                    showToast(`检测到楼层偏移（${plan.shift.reason}），可随时去时光机回滚或重编区间`, 'warn');
+                }
+            } catch { /* ignore */ }
         }
     };
 
@@ -228,7 +271,8 @@ export async function bootstrapWikiCoreApp({
             prompts: createPromptsTab(app),
             injection: createInjectionTab(app),
             review: createReviewHistoryTab(app),
-            agent: createAgentTab(app)
+            agent: createAgentTab(app),
+            guide: createGuideTab(app)
         }
     });
     app.workspace = workspace;
@@ -353,40 +397,8 @@ export async function bootstrapWikiCoreApp({
             onMsgMutate();
         };
 
-        const promptAndAlignFloorDrift = async () => {
-            try {
-                const msgs = getMessages();
-                if (!msgs.length) return;
-                const plan = await vcs.inspectFloorDrift(msgs);
-                if (!plan.needed) return;
-                const oldThrough = Number(plan.head?.compiledThrough || 0);
-                const msgText = plan.mode === 'rollback_ancestor' && plan.ancestorCommit
-                    ? `检测到已编译楼层发生删楼或分支切换（${plan.shift.reason}）。\n\n已找到匹配的历史备份（F${plan.safeFloor}），是否一键原样退回该备份并恢复差额隐藏楼层？`
-                    : `检测到已编译楼层发生删楼或分支切换（${plan.shift.reason}）。\n\n未找到可用历史备份，是否按楼层精准摘除 F${plan.safeFloor + 1}–F${oldThrough} 之后的记忆并退回进度到 F${plan.safeFloor}？（注：人物当前状态与关系等覆写槽位建议稍后检查或重编最近一批）`;
-                jobQueue._pushLog(`⚠ ${plan.shift.reason}`);
-                if (typeof window !== 'undefined' && typeof window.confirm === 'function' && window.confirm(msgText)) {
-                    const res = await vcs.alignToFloorDrift(msgs, { purgeFn: purgeFloorRangeFromFiles });
-                    if (res.ok && res.commit) {
-                        await persistMetadataPointer(vcs.buildMetadataPointer(res.commit));
-                        const hiddenAll = await vcs.getVaultHiddenRanges(res.commit.vaultId);
-                        const toUnhide = extractRangesFrom(hiddenAll, Math.max(0, Number(res.safeFloor || 0)));
-                        if (toUnhide.length > 0) {
-                            await applyUnhideRangesInHost(getCtx(), toUnhide).catch(() => null);
-                            await vcs.removeVaultHiddenRanges(res.commit.vaultId, toUnhide);
-                        }
-                        jobQueue._pushLog(`✓ ${res.note}`);
-                        showToast(res.note, 'ok');
-                        await app.syncStatus();
-                        app.workspace?.refreshActiveTab();
-                    }
-                } else {
-                    showToast(`检测到楼层偏移（${plan.shift.reason}），可随时去时光机回滚或重编区间`, 'warn');
-                }
-            } catch { /* ignore */ }
-        };
-
         const onMsgDeleted = async () => {
-            await promptAndAlignFloorDrift();
+            await app.promptAndAlignFloorDrift({ forcePrompt: true });
             onMsgMutate();
         };
 

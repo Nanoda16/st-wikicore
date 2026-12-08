@@ -1,8 +1,15 @@
-// 页签：接口连接与模型配置（对话模型接口与外接远端向量接口独立分区管理、/models 拉取过滤、连通测试、任务绑定与 CORS 代理）
+// 页签：接口连接（渐进披露版：首屏只放主力副模型必填 4 项，外接向量、前台决策路由与多接口高级项收进带状态摘要的折叠面板）
 
 import { classifyApiProfile } from '../config/defaults.js';
+import { resolveDecisionProtocol } from '../read-path/decision-router.js';
 import { generateId } from '../storage/mini-vcs.js';
-import { fetchModels, testConnection, testEmbeddingConnection } from '../write-path/api-client.js';
+import {
+    fetchModels,
+    normalizeGeminiDecisionsUrl,
+    testConnection,
+    testEmbeddingConnection,
+    testGeminiDecisionsConnection
+} from '../write-path/api-client.js';
 import { showToast } from './workspace-dialog.js';
 
 function esc(s) {
@@ -18,18 +25,25 @@ export function createApiTab(app) {
     let selectedEmbedId = '';
     let showChatKey = false;
     let showEmbedKey = false;
+    let showDecKey = false;
     let chatModelFilter = '';
     let embedModelFilter = '';
-    let chatTestStatus = null; // { tone: 'ok' | 'danger' | 'warn', text: string }
+    let chatTestStatus = null;
     let embedTestStatus = null;
+    let decTestStatus = null;
+    let openEmbedPanel = false;
+    let openDecisionPanel = false;
+    let openAdvancedPanel = false;
+    let decisionUiTab = ''; // '' 自动跟随当前绑定 | 'llm' | 'gemini_decisions'
 
     return async function renderApi(container) {
         const settings = app.settingsStore.get();
         const allProfiles = settings.api.profiles || [];
         const activeProfiles = settings.api.activeProfiles || {};
 
-        const chatProfiles = allProfiles.filter((p) => classifyApiProfile(p, activeProfiles) !== 'embedding');
+        const chatProfiles = allProfiles.filter((p) => classifyApiProfile(p, activeProfiles) === 'chat');
         const embedProfiles = allProfiles.filter((p) => classifyApiProfile(p, activeProfiles) === 'embedding');
+        const decisionOnlyProfiles = allProfiles.filter((p) => classifyApiProfile(p, activeProfiles) === 'decision');
 
         if (!selectedChatId || !chatProfiles.some((p) => p.id === selectedChatId)) {
             selectedChatId = chatProfiles.find((p) => p.id === activeProfiles.extract)?.id || chatProfiles[0]?.id || '';
@@ -40,107 +54,78 @@ export function createApiTab(app) {
 
         const chatProfile = chatProfiles.find((p) => p.id === selectedChatId) || chatProfiles[0] || null;
         const embedProfile = embedProfiles.find((p) => p.id === selectedEmbedId) || embedProfiles[0] || null;
+        const geminiDecProfile = decisionOnlyProfiles[0] || null;
+
+        const boundDecProfile = activeProfiles.decision
+            ? (allProfiles.find((p) => p.id === activeProfiles.decision) || null)
+            : null;
+        const boundDecProtocol = boundDecProfile ? resolveDecisionProtocol(boundDecProfile) : '';
+        if (!decisionUiTab) {
+            decisionUiTab = boundDecProtocol === 'gemini_decisions' ? 'gemini_decisions' : 'llm';
+        }
 
         const currentChatKey = chatProfile ? await app.settingsStore.getApiKey(chatProfile.id) : '';
         const currentEmbedKey = embedProfile ? await app.settingsStore.getApiKey(embedProfile.id) : '';
+        const currentDecKey = geminiDecProfile ? await app.settingsStore.getApiKey(geminiDecProfile.id) : '';
 
         const chatCachedModels = Array.isArray(chatProfile?.cachedModels) ? chatProfile.cachedModels : [];
         const chatFilteredModels = chatModelFilter.trim()
             ? chatCachedModels.filter((m) => m.toLowerCase().includes(chatModelFilter.trim().toLowerCase()))
             : chatCachedModels;
-
         const embedCachedModels = Array.isArray(embedProfile?.cachedModels) ? embedProfile.cachedModels : [];
         const embedFilteredModels = embedModelFilter.trim()
             ? embedCachedModels.filter((m) => m.toLowerCase().includes(embedModelFilter.trim().toLowerCase()))
             : embedCachedModels;
 
+        const headCommit = await app.vcs.getHeadCommit().catch(() => null);
+        const headFiles = headCommit ? await app.vcs.readTreeFiles(headCommit.tree).catch(() => ({})) : {};
+        const embStatus = app.embeddingIndex
+            ? await app.embeddingIndex.getStatus(headCommit?.vaultId, headFiles).catch(() => null)
+            : null;
+
+        const connModeLabel = {
+            direct: '直连 OpenAI 兼容',
+            st_profile: '酒馆 Profile',
+            st_main: '酒馆主 API'
+        }[settings.api.connectionMode] || '直连';
+
         container.innerHTML = '';
 
-        // 1. 连接模式切换
-        const modeSec = document.createElement('section');
-        modeSec.className = 'wc-section';
-        modeSec.innerHTML = `
+        // ==================== 1. 首屏主区：主力副模型接口（日常整理记忆用） ====================
+        const mainSec = document.createElement('section');
+        mainSec.className = 'wc-section';
+        const chatReady = Boolean(chatProfile?.baseUrl && chatProfile?.model);
+        mainSec.innerHTML = `
             <div class="wc-section-head">
-                <h3 class="wc-section-title">副模型连接方式</h3>
+                <h3 class="wc-section-title">主力副模型接口（整理记忆用）</h3>
+                <span class="wc-tag ${chatReady ? 'wc-tag-ok' : ''}">${chatReady ? esc(chatProfile.model) : '待填写模型'}</span>
             </div>
-            <div class="wc-segmented" role="group" aria-label="API 连接模式">
-                <button type="button" class="wc-seg-btn" data-cmode="direct" aria-pressed="${settings.api.connectionMode === 'direct'}">自定义 OpenAI 兼容直连</button>
-                <button type="button" class="wc-seg-btn" data-cmode="st_profile" aria-pressed="${settings.api.connectionMode === 'st_profile'}">复用酒馆 Connection Profile</button>
-                <button type="button" class="wc-seg-btn" data-cmode="st_main" aria-pressed="${settings.api.connectionMode === 'st_main'}">复用酒馆当前主 API</button>
-            </div>
-            ${settings.api.connectionMode === 'st_profile' ? `
-                <label class="wc-field">
-                    <span class="wc-label">酒馆 Connection Profile ID</span>
-                    <input class="wc-input" id="wc-st-profile-id" value="${esc(settings.api.stProfileId || '')}" placeholder="输入 SillyTavern Connection Manager Profile 名称或 ID" />
-                </label>
+            ${settings.api.connectionMode !== 'direct' ? `
+                <div class="wc-banner" data-tone="warn">
+                    <span>当前连接方式为「${esc(connModeLabel)}」，以下直连表单仅在切回「自定义直连」时生效（可在下方高级设置切换）。</span>
+                </div>
             ` : ''}
-            <label class="wc-check-row">
-                <input type="checkbox" id="wc-st-proxy" ${settings.api.useStProxy ? 'checked' : ''} />
-                <span>经酒馆后端代理转发请求（/proxy，解决部分手机 WebView 跨域 CORS）</span>
-            </label>
-        `;
-        modeSec.querySelectorAll('[data-cmode]').forEach((btn) => {
-            btn.addEventListener('click', async () => {
-                await app.settingsStore.setPath('api.connectionMode', btn.dataset.cmode);
-                app.syncStatus();
-                renderApi(container);
-            });
-        });
-        const stProfInput = modeSec.querySelector('#wc-st-profile-id');
-        if (stProfInput) {
-            stProfInput.addEventListener('change', async (e) => {
-                await app.settingsStore.setPath('api.stProfileId', e.target.value.trim());
-                showToast('已保存酒馆 Profile');
-            });
-        }
-        modeSec.querySelector('#wc-st-proxy').addEventListener('change', async (e) => {
-            await app.settingsStore.setPath('api.useStProxy', e.target.checked);
-        });
-        container.appendChild(modeSec);
-
-        // 2. 对话模型接口独立管理区（抽取 / 画像刷新 / 整卷归档）
-        const chatSec = document.createElement('section');
-        chatSec.className = 'wc-section';
-        chatSec.innerHTML = `
-            <div class="wc-section-head">
-                <div class="wc-grow">
-                    <h3 class="wc-section-title">对话模型接口</h3>
-                    <div class="wc-muted" style="font-size:12px;">仅管理用于抽取、画像刷新与整卷归档的对话接口，与向量接口完全分开。</div>
-                </div>
-                <div class="wc-row">
-                    ${chatProfiles.length > 0 ? `
-                        <select class="wc-select" id="wc-chat-profile-select" style="width:auto;min-width:180px;" aria-label="选择对话接口">
-                            ${chatProfiles.map((p) => `<option value="${esc(p.id)}" ${p.id === chatProfile?.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
-                        </select>
-                    ` : ''}
-                    <button type="button" class="wc-btn wc-btn-sm" id="wc-new-chat-profile-btn">新建对话接口</button>
-                    <button type="button" class="wc-btn wc-btn-sm wc-btn-danger" id="wc-del-chat-profile-btn" ${chatProfiles.length <= 1 ? 'disabled' : ''}>删除</button>
-                </div>
-            </div>
             ${chatProfile ? `
                 <div class="wc-grid-2">
                     <label class="wc-field">
-                        <span class="wc-label">接口名称</span>
-                        <input class="wc-input" id="wc-chat-name" value="${esc(chatProfile.name)}" />
-                    </label>
-                    <label class="wc-field">
-                        <span class="wc-label">API Base URL（自动规范 /v1）</span>
+                        <span class="wc-label">API Base URL</span>
                         <input class="wc-input" id="wc-chat-url" type="url" value="${esc(chatProfile.baseUrl)}" placeholder="https://api.deepseek.com/v1" />
                     </label>
+                    <label class="wc-field">
+                        <span class="wc-label">API Key（仅存本机，导出时自动剔除）</span>
+                        <div class="wc-row-nowrap">
+                            <input class="wc-input wc-grow" id="wc-chat-key" type="${showChatKey ? 'text' : 'password'}" value="${esc(currentChatKey)}" placeholder="sk-..." autocomplete="off" />
+                            <button type="button" class="wc-btn wc-btn-sm" id="wc-toggle-chat-key">${showChatKey ? '隐藏' : '显示'}</button>
+                        </div>
+                    </label>
                 </div>
                 <div class="wc-field">
-                    <span class="wc-label">API Key（独立存于本地 secrets 表，导出配置/Vault 时物理剥离）</span>
-                    <div class="wc-row-nowrap">
-                        <input class="wc-input wc-grow" id="wc-chat-key" type="${showChatKey ? 'text' : 'password'}" value="${esc(currentChatKey)}" placeholder="sk-..." autocomplete="off" />
-                        <button type="button" class="wc-btn wc-btn-sm" id="wc-toggle-chat-key">${showChatKey ? '隐藏' : '显示'}</button>
-                    </div>
-                </div>
-                <div class="wc-field">
-                    <span class="wc-label">对话模型 ID（支持手动输入或点右侧拉取 /models）</span>
+                    <span class="wc-label">模型 ID</span>
                     <div class="wc-row">
-                        <input class="wc-input wc-grow" id="wc-chat-model" value="${esc(chatProfile.model || '')}" placeholder="如 deepseek-chat / gpt-4o-mini / gemini-2.5-flash" />
-                        <button type="button" class="wc-btn wc-btn-primary" id="wc-chat-fetch-models">拉取模型列表</button>
-                        <button type="button" class="wc-btn" id="wc-chat-test-conn">测试连接</button>
+                        <input class="wc-input wc-grow" id="wc-chat-model" value="${esc(chatProfile.model || '')}" placeholder="如 deepseek-chat / gemini-2.5-flash / gpt-4.1-mini" />
+                        <button type="button" class="wc-btn" id="wc-chat-fetch-models">拉取模型</button>
+                        <button type="button" class="wc-btn" id="wc-chat-test-conn">测试连通</button>
+                        <button type="button" class="wc-btn wc-btn-primary" id="wc-save-chat-profile">保存</button>
                     </div>
                 </div>
                 ${chatTestStatus ? `
@@ -149,77 +134,29 @@ export function createApiTab(app) {
                     </div>
                 ` : '<div id="wc-chat-conn-result" hidden></div>'}
                 ${chatCachedModels.length > 0 ? `
-                    <div class="wc-field">
-                        <div class="wc-row">
-                            <input class="wc-input wc-grow" id="wc-chat-model-filter" type="search" placeholder="筛选已拉取的 ${chatCachedModels.length} 个模型…" value="${esc(chatModelFilter)}" />
-                            <select class="wc-select wc-grow" id="wc-chat-model-picker" aria-label="从拉取结果中选择对话模型">
-                                <option value="">选择模型 (${chatFilteredModels.length})</option>
-                                ${chatFilteredModels.map((m) => `<option value="${esc(m)}" ${m === chatProfile.model ? 'selected' : ''}>${esc(m)}</option>`).join('')}
-                            </select>
-                        </div>
+                    <div class="wc-row" style="margin-top:4px;">
+                        <input class="wc-input wc-grow" id="wc-chat-model-filter" type="search" placeholder="筛选已拉取的 ${chatCachedModels.length} 个模型…" value="${esc(chatModelFilter)}" />
+                        <select class="wc-select wc-grow" id="wc-chat-model-picker" aria-label="从拉取结果中选择对话模型">
+                            <option value="">选择模型 (${chatFilteredModels.length})</option>
+                            ${chatFilteredModels.map((m) => `<option value="${esc(m)}" ${m === chatProfile.model ? 'selected' : ''}>${esc(m)}</option>`).join('')}
+                        </select>
                     </div>
                 ` : ''}
-                <div class="wc-grid-3">
-                    <label class="wc-field">
-                        <span class="wc-label">Temperature</span>
-                        <input class="wc-input" id="wc-chat-temp" type="number" step="0.05" min="0" max="2" value="${chatProfile.temperature ?? 0.2}" />
-                    </label>
-                    <label class="wc-field">
-                        <span class="wc-label">Max Tokens</span>
-                        <input class="wc-input" id="wc-chat-maxtok" type="number" step="256" min="256" value="${chatProfile.maxTokens ?? 8192}" />
-                    </label>
-                    <label class="wc-field">
-                        <span class="wc-label">超时(ms) / 重试 / 并发</span>
-                        <div class="wc-row-nowrap">
-                            <input class="wc-input" id="wc-chat-timeout" type="number" step="5000" min="5000" value="${chatProfile.timeoutMs ?? 90000}" aria-label="超时毫秒" />
-                            <input class="wc-input" id="wc-chat-retries" type="number" min="0" max="5" value="${chatProfile.retries ?? 2}" style="max-width:72px;" aria-label="重试次数" />
-                            <input class="wc-input" id="wc-chat-conc" type="number" min="1" max="3" value="${chatProfile.concurrency ?? 1}" style="max-width:72px;" aria-label="并发度" />
-                        </div>
-                    </label>
-                </div>
-                <div class="wc-row">
-                    <button type="button" class="wc-btn wc-btn-primary" id="wc-save-chat-profile">保存当前对话接口</button>
-                </div>
-                <div class="wc-api-bind-bar">
-                    <div class="wc-grid-2">
-                        <label class="wc-field">
-                            <span class="wc-label">日常结构化抽取使用</span>
-                            <select class="wc-select" id="wc-bind-extract">
-                                ${chatProfiles.map((p) => `<option value="${esc(p.id)}" ${activeProfiles.extract === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
-                            </select>
-                        </label>
-                        <label class="wc-field">
-                            <span class="wc-label">画像刷新与结卷归档使用</span>
-                            <select class="wc-select" id="wc-bind-polish">
-                                ${chatProfiles.map((p) => `<option value="${esc(p.id)}" ${activeProfiles.polish === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
-                            </select>
-                        </label>
-                    </div>
-                    <label class="wc-field" style="margin-top:8px;">
-                        <span class="wc-label">前台决策路由模型（可选，推荐绑极速轻量非推理模型，开启方式见「注入与透视镜」）</span>
-                        <select class="wc-select" id="wc-bind-decision">
-                            <option value="" ${!activeProfiles.decision ? 'selected' : ''}>停用（默认仅走本地 WASM 检索）</option>
-                            ${chatProfiles.map((p) => `<option value="${esc(p.id)}" ${activeProfiles.decision === p.id ? 'selected' : ''}>${esc(p.name)}${p.model ? ` (${esc(p.model)})` : ''}</option>`).join('')}
-                        </select>
-                    </label>
-                </div>
-            ` : `
-                <div class="wc-muted" style="padding:8px 0;">当前没有对话接口，点击右上角「新建对话接口」添加。</div>
-            `}
+            ` : '<div class="wc-muted">暂无对话接口，请在下方「高级接口设置」中新建。</div>'}
         `;
 
         const collectChatForm = async () => {
             if (!chatProfile) return null;
-            const name = chatSec.querySelector('#wc-chat-name').value.trim() || chatProfile.name;
-            const baseUrl = chatSec.querySelector('#wc-chat-url').value.trim();
-            const model = chatSec.querySelector('#wc-chat-model').value.trim();
-            const apiKey = chatSec.querySelector('#wc-chat-key').value.trim();
-            const temperature = Number(chatSec.querySelector('#wc-chat-temp').value);
-            const maxTokens = Number(chatSec.querySelector('#wc-chat-maxtok').value) || 8192;
-            const timeoutMs = Number(chatSec.querySelector('#wc-chat-timeout').value) || 90000;
-            const retries = Math.max(0, Number(chatSec.querySelector('#wc-chat-retries').value) || 0);
-            const concurrency = Math.min(3, Math.max(1, Number(chatSec.querySelector('#wc-chat-conc').value) || 1));
-
+            const advSecEl = container.querySelector('#wc-api-advanced-sec');
+            const name = advSecEl?.querySelector('#wc-chat-name')?.value?.trim() || chatProfile.name || '默认接口';
+            const baseUrl = mainSec.querySelector('#wc-chat-url').value.trim();
+            const key = mainSec.querySelector('#wc-chat-key').value.trim();
+            const model = mainSec.querySelector('#wc-chat-model').value.trim();
+            const temperature = Number(advSecEl?.querySelector('#wc-chat-temp')?.value ?? chatProfile.temperature ?? 0.2);
+            const maxTokens = Math.max(256, Number(advSecEl?.querySelector('#wc-chat-maxtok')?.value ?? chatProfile.maxTokens ?? 8192));
+            const timeoutMs = Math.max(5000, Number(advSecEl?.querySelector('#wc-chat-timeout')?.value ?? chatProfile.timeoutMs ?? 90000));
+            const retries = Math.max(0, Number(advSecEl?.querySelector('#wc-chat-retries')?.value ?? chatProfile.retries ?? 2));
+            const concurrency = Math.max(1, Number(advSecEl?.querySelector('#wc-chat-conc')?.value ?? chatProfile.concurrency ?? 1));
             await app.settingsStore.update((draft) => {
                 const target = draft.api.profiles.find((p) => p.id === chatProfile.id);
                 if (target) {
@@ -227,25 +164,588 @@ export function createApiTab(app) {
                 }
                 return draft;
             });
-            await app.settingsStore.setApiKey(chatProfile.id, apiKey);
+            await app.settingsStore.setApiKey(chatProfile.id, key);
             app.syncStatus();
-            return { baseUrl, apiKey, model };
+            return { name, baseUrl, key, model, timeoutMs };
         };
 
-        chatSec.querySelector('#wc-chat-profile-select')?.addEventListener('change', (e) => {
-            selectedChatId = e.target.value;
-            chatTestStatus = null;
-            chatModelFilter = '';
+        mainSec.querySelector('#wc-toggle-chat-key')?.addEventListener('click', () => {
+            showChatKey = !showChatKey;
             renderApi(container);
         });
-        chatSec.querySelector('#wc-new-chat-profile-btn').addEventListener('click', async () => {
+        mainSec.querySelector('#wc-save-chat-profile')?.addEventListener('click', async () => {
+            await collectChatForm();
+            showToast('主力接口已保存', 'ok');
+            renderApi(container);
+        });
+        mainSec.querySelector('#wc-chat-fetch-models')?.addEventListener('click', async () => {
+            const btn = mainSec.querySelector('#wc-chat-fetch-models');
+            const saved = await collectChatForm();
+            if (!saved?.baseUrl) { showToast('请先填写 API Base URL', 'danger'); return; }
+            btn.disabled = true;
+            btn.textContent = '拉取中…';
+            try {
+                const list = await fetchModels({
+                    baseUrl: saved.baseUrl,
+                    apiKey: saved.key,
+                    useStProxy: app.settingsStore.get().api.useStProxy,
+                    fetchImpl: app.fetchImpl
+                });
+                await app.settingsStore.update((draft) => {
+                    const target = draft.api.profiles.find((p) => p.id === chatProfile.id);
+                    if (target) target.cachedModels = list;
+                    return draft;
+                });
+                chatModelFilter = '';
+                showToast(`已拉取 ${list.length} 个模型`, 'ok');
+                renderApi(container);
+            } catch (err) {
+                chatTestStatus = { tone: 'danger', text: `拉取失败：${err.message}` };
+                showToast(`拉取失败：${err.message}`, 'danger');
+                renderApi(container);
+            }
+        });
+        mainSec.querySelector('#wc-chat-test-conn')?.addEventListener('click', async () => {
+            const btn = mainSec.querySelector('#wc-chat-test-conn');
+            const saved = await collectChatForm();
+            if (!saved?.baseUrl || !saved?.model) { showToast('请先填写 Base URL 和模型 ID', 'danger'); return; }
+            btn.disabled = true;
+            btn.textContent = '测试中…';
+            chatTestStatus = null;
+            try {
+                const res = await testConnection({
+                    baseUrl: saved.baseUrl,
+                    apiKey: saved.key,
+                    model: saved.model,
+                    useStProxy: app.settingsStore.get().api.useStProxy,
+                    fetchImpl: app.fetchImpl
+                });
+                const okText = `连通成功 · ${res.latencyMs}ms · 模型 ${res.modelUsed}${res.jsonValid ? ' · JSON 正常' : ' · 返回非纯 JSON'}`;
+                chatTestStatus = { tone: res.jsonValid ? 'ok' : 'warn', text: okText };
+                showToast(okText, res.jsonValid ? 'ok' : 'warn');
+                renderApi(container);
+            } catch (err) {
+                chatTestStatus = { tone: 'danger', text: `连接失败：${err.message}` };
+                showToast(`连接失败：${err.message}`, 'danger');
+                renderApi(container);
+            }
+        });
+        mainSec.querySelector('#wc-chat-model-filter')?.addEventListener('input', (e) => {
+            chatModelFilter = e.target.value;
+            const picker = mainSec.querySelector('#wc-chat-model-picker');
+            if (!picker) return;
+            const kw = chatModelFilter.trim().toLowerCase();
+            const list = kw ? chatCachedModels.filter((m) => m.toLowerCase().includes(kw)) : chatCachedModels;
+            picker.innerHTML = `<option value="">选择模型 (${list.length})</option>` +
+                list.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join('');
+        });
+        mainSec.querySelector('#wc-chat-model-picker')?.addEventListener('change', (e) => {
+            if (e.target.value) mainSec.querySelector('#wc-chat-model').value = e.target.value;
+        });
+        container.appendChild(mainSec);
+
+        // ==================== 2. 可选增强 1：外接向量模型（折叠面板） ====================
+        const embSec = document.createElement('section');
+        embSec.className = 'wc-section';
+        const embBadgeText = embStatus?.enabled
+            ? `已启用 · ${embStatus.model}${embStatus.totalPages ? ` · ${embStatus.indexedPages}/${embStatus.totalPages} 页` : ''}`
+            : '未启用（默认本地极速检索）';
+        embSec.innerHTML = `
+            <details class="wc-disclosure" id="wc-embed-details" ${openEmbedPanel ? 'open' : ''}>
+                <summary>
+                    <span>可选增强：外接向量模型（语义补位）</span>
+                    <span class="wc-tag ${embStatus?.enabled ? 'wc-tag-ok' : ''}" style="margin-left:auto;">${esc(embBadgeText)}</span>
+                </summary>
+                <div class="wc-disclosure-body">
+                    <div class="wc-row" style="justify-content:space-between;">
+                        <span class="wc-muted" style="font-size:12px;">填硅基流动免费模型 <span class="wc-mono">BAAI/bge-m3</span> 即可零成本补齐同义词与模糊描写召回。</span>
+                        <div class="wc-row" style="gap:6px;">
+                            ${embedProfiles.length > 1 ? `
+                                <select class="wc-select" id="wc-embed-profile-select" style="width:auto;min-width:150px;" aria-label="选择向量接口">
+                                    ${embedProfiles.map((p) => `<option value="${esc(p.id)}" ${p.id === embedProfile?.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
+                                </select>
+                            ` : ''}
+                            <button type="button" class="wc-btn wc-btn-sm" id="wc-new-embed-profile-btn">新建向量接口</button>
+                            ${embedProfile ? '<button type="button" class="wc-btn wc-btn-sm wc-btn-danger" id="wc-del-embed-profile-btn">删除</button>' : ''}
+                        </div>
+                    </div>
+                    ${embedProfile ? `
+                        <div class="wc-grid-2">
+                            <label class="wc-field">
+                                <span class="wc-label">向量 API Base URL</span>
+                                <input class="wc-input" id="wc-embed-url" type="url" value="${esc(embedProfile.baseUrl)}" placeholder="https://api.siliconflow.cn/v1" />
+                            </label>
+                            <label class="wc-field">
+                                <span class="wc-label">向量 API Key</span>
+                                <div class="wc-row-nowrap">
+                                    <input class="wc-input wc-grow" id="wc-embed-key" type="${showEmbedKey ? 'text' : 'password'}" value="${esc(currentEmbedKey)}" placeholder="sk-..." autocomplete="off" />
+                                    <button type="button" class="wc-btn wc-btn-sm" id="wc-toggle-embed-key">${showEmbedKey ? '隐藏' : '显示'}</button>
+                                </div>
+                            </label>
+                        </div>
+                        <div class="wc-field">
+                            <span class="wc-label">向量模型 ID</span>
+                            <div class="wc-row">
+                                <input class="wc-input wc-grow" id="wc-embed-model" value="${esc(embedProfile.model || '')}" placeholder="BAAI/bge-m3" />
+                                <button type="button" class="wc-btn" id="wc-embed-fetch-models">拉取列表</button>
+                                <button type="button" class="wc-btn" id="wc-embed-test-conn">测试连通</button>
+                                <button type="button" class="wc-btn wc-btn-primary" id="wc-save-embed-profile">保存</button>
+                            </div>
+                        </div>
+                        ${embedTestStatus ? `
+                            <div class="wc-banner" data-tone="${esc(embedTestStatus.tone)}">
+                                <span>${esc(embedTestStatus.text)}</span>
+                            </div>
+                        ` : ''}
+                        ${embedCachedModels.length > 0 ? `
+                            <div class="wc-row">
+                                <input class="wc-input wc-grow" id="wc-embed-model-filter" type="search" placeholder="筛选向量模型…" value="${esc(embedModelFilter)}" />
+                                <select class="wc-select wc-grow" id="wc-embed-model-picker" aria-label="选择向量模型">
+                                    <option value="">选择模型 (${embedFilteredModels.length})</option>
+                                    ${embedFilteredModels.map((m) => `<option value="${esc(m)}" ${m === embedProfile.model ? 'selected' : ''}>${esc(m)}</option>`).join('')}
+                                </select>
+                            </div>
+                        ` : ''}
+                        <div class="wc-row" style="margin-top:6px;">
+                            <label class="wc-field wc-grow">
+                                <span class="wc-label">当前启用状态</span>
+                                <select class="wc-select" id="wc-bind-embedding">
+                                    <option value="" ${!activeProfiles.embedding ? 'selected' : ''}>停用（仅走本地 WASM）</option>
+                                    ${embedProfiles.map((p) => `<option value="${esc(p.id)}" ${activeProfiles.embedding === p.id ? 'selected' : ''}>启用：${esc(p.name)}${p.model ? ` (${esc(p.model)})` : ''}</option>`).join('')}
+                                </select>
+                            </label>
+                            <button type="button" class="wc-btn" id="wc-sync-embeddings-btn" style="align-self:flex-end;" ${(!embStatus?.enabled || !headCommit) ? 'disabled' : ''}>
+                                ${embStatus?.stalePages > 0 ? `立即同步索引（待算 ${embStatus.stalePages} 页）` : '同步向量索引'}
+                            </button>
+                        </div>
+                    ` : '<div class="wc-muted" style="font-size:12px;">点击右上角「新建向量接口」即可快速填入硅基流动等免费向量接口。</div>'}
+                </div>
+            </details>
+        `;
+        embSec.querySelector('#wc-embed-details').addEventListener('toggle', (e) => {
+            openEmbedPanel = e.target.open;
+        });
+
+        const collectEmbedForm = async () => {
+            if (!embedProfile) return null;
+            const baseUrl = embSec.querySelector('#wc-embed-url').value.trim();
+            const key = embSec.querySelector('#wc-embed-key').value.trim();
+            const model = embSec.querySelector('#wc-embed-model').value.trim();
+            await app.settingsStore.update((draft) => {
+                const target = draft.api.profiles.find((p) => p.id === embedProfile.id);
+                if (target) Object.assign(target, { kind: 'embedding', baseUrl, model, timeoutMs: target.timeoutMs || 30000 });
+                return draft;
+            });
+            await app.settingsStore.setApiKey(embedProfile.id, key);
+            return { baseUrl, key, model };
+        };
+
+        embSec.querySelector('#wc-embed-profile-select')?.addEventListener('change', (e) => {
+            selectedEmbedId = e.target.value;
+            embedTestStatus = null;
+            renderApi(container);
+        });
+        embSec.querySelector('#wc-new-embed-profile-btn')?.addEventListener('click', async () => {
+            const newId = generateId('emb');
+            openEmbedPanel = true;
+            await app.settingsStore.update((draft) => {
+                const n = draft.api.profiles.filter((p) => classifyApiProfile(p, draft.api.activeProfiles) === 'embedding').length;
+                draft.api.profiles.push({
+                    id: newId,
+                    kind: 'embedding',
+                    name: n === 0 ? '硅基流动向量' : `向量接口 ${n + 1}`,
+                    baseUrl: 'https://api.siliconflow.cn/v1',
+                    model: 'BAAI/bge-m3',
+                    cachedModels: [],
+                    timeoutMs: 30000
+                });
+                if (!draft.api.activeProfiles.embedding) draft.api.activeProfiles.embedding = newId;
+                return draft;
+            });
+            selectedEmbedId = newId;
+            showToast('已创建向量接口，填入 Key 保存即可');
+            renderApi(container);
+        });
+        embSec.querySelector('#wc-del-embed-profile-btn')?.addEventListener('click', async () => {
+            if (!embedProfile || !window.confirm(`确认删除向量接口「${embedProfile.name}」？`)) return;
+            await app.settingsStore.update((draft) => {
+                draft.api.profiles = draft.api.profiles.filter((p) => p.id !== embedProfile.id);
+                if (draft.api.activeProfiles.embedding === embedProfile.id) {
+                    const next = draft.api.profiles.find((p) => classifyApiProfile(p, draft.api.activeProfiles) === 'embedding');
+                    draft.api.activeProfiles.embedding = next?.id || '';
+                }
+                return draft;
+            });
+            await app.settingsStore.deleteApiKey(embedProfile.id);
+            selectedEmbedId = '';
+            embedTestStatus = null;
+            renderApi(container);
+        });
+        embSec.querySelector('#wc-toggle-embed-key')?.addEventListener('click', () => {
+            showEmbedKey = !showEmbedKey;
+            renderApi(container);
+        });
+        embSec.querySelector('#wc-save-embed-profile')?.addEventListener('click', async () => {
+            await collectEmbedForm();
+            showToast('向量接口已保存', 'ok');
+            renderApi(container);
+        });
+        embSec.querySelector('#wc-embed-fetch-models')?.addEventListener('click', async () => {
+            const saved = await collectEmbedForm();
+            if (!saved?.baseUrl) { showToast('请先填写向量 API Base URL', 'danger'); return; }
+            try {
+                const list = await fetchModels({
+                    baseUrl: saved.baseUrl,
+                    apiKey: saved.key,
+                    useStProxy: app.settingsStore.get().api.useStProxy,
+                    fetchImpl: app.fetchImpl
+                });
+                await app.settingsStore.update((draft) => {
+                    const target = draft.api.profiles.find((p) => p.id === embedProfile.id);
+                    if (target) target.cachedModels = list;
+                    return draft;
+                });
+                showToast(`已拉取 ${list.length} 个模型`, 'ok');
+                renderApi(container);
+            } catch (err) {
+                embedTestStatus = { tone: 'danger', text: `拉取失败：${err.message}` };
+                renderApi(container);
+            }
+        });
+        embSec.querySelector('#wc-embed-test-conn')?.addEventListener('click', async () => {
+            const saved = await collectEmbedForm();
+            if (!saved?.baseUrl || !saved?.model) { showToast('请先填写 Base URL 和向量模型 ID', 'danger'); return; }
+            embedTestStatus = null;
+            try {
+                const res = await testEmbeddingConnection({
+                    baseUrl: saved.baseUrl,
+                    apiKey: saved.key,
+                    model: saved.model,
+                    useStProxy: app.settingsStore.get().api.useStProxy,
+                    fetchImpl: app.fetchImpl
+                });
+                const okText = `向量接口连通成功 · ${res.latencyMs}ms · ${res.dim} 维`;
+                embedTestStatus = { tone: 'ok', text: okText };
+                showToast(okText, 'ok');
+                renderApi(container);
+            } catch (err) {
+                embedTestStatus = { tone: 'danger', text: `连接失败：${err.message}` };
+                showToast(`连接失败：${err.message}`, 'danger');
+                renderApi(container);
+            }
+        });
+        embSec.querySelector('#wc-embed-model-filter')?.addEventListener('input', (e) => {
+            embedModelFilter = e.target.value;
+            const picker = embSec.querySelector('#wc-embed-model-picker');
+            if (!picker) return;
+            const kw = embedModelFilter.trim().toLowerCase();
+            const list = kw ? embedCachedModels.filter((m) => m.toLowerCase().includes(kw)) : embedCachedModels;
+            picker.innerHTML = `<option value="">选择模型 (${list.length})</option>` +
+                list.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join('');
+        });
+        embSec.querySelector('#wc-embed-model-picker')?.addEventListener('change', (e) => {
+            if (e.target.value) embSec.querySelector('#wc-embed-model').value = e.target.value;
+        });
+        embSec.querySelector('#wc-bind-embedding')?.addEventListener('change', async (e) => {
+            await app.settingsStore.setPath('api.activeProfiles.embedding', e.target.value);
+            showToast(e.target.value ? '已启用外接向量模型' : '已停用外接向量模型');
+            renderApi(container);
+        });
+        embSec.querySelector('#wc-sync-embeddings-btn')?.addEventListener('click', async () => {
+            if (!headCommit || !app.embeddingIndex) return;
+            const btn = embSec.querySelector('#wc-sync-embeddings-btn');
+            btn.disabled = true;
+            btn.textContent = '同步中…';
+            try {
+                const res = await app.embeddingIndex.syncVaultEmbeddings({
+                    vaultId: headCommit.vaultId,
+                    filesMap: headFiles,
+                    treeHashes: headCommit.tree,
+                    onProgress: ({ computed, totalPending }) => {
+                        btn.textContent = `同步中 ${computed}/${totalPending}…`;
+                    }
+                });
+                showToast(`同步完成：新增/更新 ${res.computed} 页，跳过 ${res.skipped} 页`, 'ok');
+                renderApi(container);
+            } catch (err) {
+                showToast(`同步失败：${err.message}`, 'danger');
+                renderApi(container);
+            }
+        });
+        container.appendChild(embSec);
+
+        // ==================== 3. 可选增强 2：前台决策路由模型（LLM & Gemini Decisions 双协议） ====================
+        const decSec = document.createElement('section');
+        decSec.className = 'wc-section';
+        const decBadge = boundDecProfile
+            ? (boundDecProtocol === 'gemini_decisions'
+                ? `Gemini Decisions · ${boundDecProfile.model || 'gemini-decision-1'}`
+                : `LLM · ${boundDecProfile.model || boundDecProfile.name}`)
+            : '未绑定（默认关闭）';
+        decSec.innerHTML = `
+            <details class="wc-disclosure" id="wc-dec-details" ${openDecisionPanel ? 'open' : ''}>
+                <summary>
+                    <span>可选增强：前台决策路由模型（支持普通 LLM 与 Gemini Decisions）</span>
+                    <span class="wc-tag ${boundDecProfile ? 'wc-tag-ok' : ''}" style="margin-left:auto;">${esc(decBadge)}</span>
+                </summary>
+                <div class="wc-disclosure-body">
+                    <div class="wc-segmented" role="group" aria-label="决策路由协议类型">
+                        <button type="button" class="wc-seg-btn" data-dec-proto="llm" aria-pressed="${decisionUiTab === 'llm'}">普通对话 LLM（OpenAI 兼容）</button>
+                        <button type="button" class="wc-seg-btn" data-dec-proto="gemini_decisions" aria-pressed="${decisionUiTab === 'gemini_decisions'}">Gemini Decisions 专化接口（0 输出 token）</button>
+                    </div>
+                    ${decisionUiTab === 'llm' ? `
+                        <div class="wc-muted" style="font-size:12px;">直接选用上方已配好的轻量快模型（如 gemini-2.5-flash / deepseek-chat），负责改写隐喻检索词回喂本地引擎。</div>
+                        <label class="wc-field">
+                            <span class="wc-label">绑定对话接口作为决策路由</span>
+                            <select class="wc-select" id="wc-bind-decision-llm">
+                                <option value="" ${!boundDecProfile || boundDecProtocol !== 'openai_chat' ? 'selected' : ''}>不绑定（停用）</option>
+                                ${chatProfiles.map((p) => `<option value="${esc(p.id)}" ${activeProfiles.decision === p.id ? 'selected' : ''}>${esc(p.name)}${p.model ? ` (${esc(p.model)})` : ''}</option>`).join('')}
+                            </select>
+                        </label>
+                    ` : `
+                        <div class="wc-muted" style="font-size:12px;">原生调用 Google <span class="wc-mono">/v1beta/decisions</span>，一次并发给候选词条打相关性概率分，约 0.2 秒出结果、零 JSON 报错。</div>
+                        <div class="wc-grid-2">
+                            <label class="wc-field">
+                                <span class="wc-label">Decisions 接口地址</span>
+                                <input class="wc-input" id="wc-dec-url" type="url" value="${esc(geminiDecProfile?.baseUrl || 'https://generativelanguage.googleapis.com/v1beta/decisions')}" placeholder="https://generativelanguage.googleapis.com/v1beta/decisions" />
+                            </label>
+                            <label class="wc-field">
+                                <span class="wc-label">Gemini API Key</span>
+                                <div class="wc-row-nowrap">
+                                    <input class="wc-input wc-grow" id="wc-dec-key" type="${showDecKey ? 'text' : 'password'}" value="${esc(currentDecKey)}" placeholder="AIza..." autocomplete="off" />
+                                    <button type="button" class="wc-btn wc-btn-sm" id="wc-toggle-dec-key">${showDecKey ? '隐藏' : '显示'}</button>
+                                </div>
+                            </label>
+                        </div>
+                        <div class="wc-field">
+                            <span class="wc-label">专化模型 ID</span>
+                            <div class="wc-row">
+                                <input class="wc-input wc-grow" id="wc-dec-model" value="${esc(geminiDecProfile?.model || 'gemini-decision-1')}" placeholder="gemini-decision-1" />
+                                <button type="button" class="wc-btn" id="wc-dec-test-conn">测试连通</button>
+                                <button type="button" class="wc-btn wc-btn-primary" id="wc-save-dec-gemini">保存并绑定为决策路由</button>
+                                ${boundDecProtocol === 'gemini_decisions' ? '<button type="button" class="wc-btn" id="wc-unbind-dec">解除绑定</button>' : ''}
+                            </div>
+                        </div>
+                        ${decTestStatus ? `
+                            <div class="wc-banner" data-tone="${esc(decTestStatus.tone)}">
+                                <span>${esc(decTestStatus.text)}</span>
+                            </div>
+                        ` : ''}
+                    `}
+                    <div class="wc-muted" style="font-size:12px;">绑定完成后，前往「注入透视」页将决策模型切到「智能按需」或「始终开启」即可生效。</div>
+                </div>
+            </details>
+        `;
+        decSec.querySelector('#wc-dec-details').addEventListener('toggle', (e) => {
+            openDecisionPanel = e.target.open;
+        });
+        decSec.querySelectorAll('[data-dec-proto]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                decisionUiTab = btn.dataset.decProto;
+                openDecisionPanel = true;
+                renderApi(container);
+            });
+        });
+        decSec.querySelector('#wc-bind-decision-llm')?.addEventListener('change', async (e) => {
+            await app.settingsStore.setPath('api.activeProfiles.decision', e.target.value);
+            showToast(e.target.value ? '已绑定对话 LLM 作为决策路由' : '已解除决策路由绑定');
+            renderApi(container);
+        });
+        decSec.querySelector('#wc-toggle-dec-key')?.addEventListener('click', () => {
+            showDecKey = !showDecKey;
+            renderApi(container);
+        });
+
+        const saveGeminiDecProfile = async (bindNow = true) => {
+            const baseUrl = normalizeGeminiDecisionsUrl(decSec.querySelector('#wc-dec-url').value.trim());
+            const key = decSec.querySelector('#wc-dec-key').value.trim();
+            const model = decSec.querySelector('#wc-dec-model').value.trim() || 'gemini-decision-1';
+            let targetId = geminiDecProfile?.id || generateId('dec');
+            await app.settingsStore.update((draft) => {
+                const existing = draft.api.profiles.find((p) => p.id === targetId);
+                if (existing) {
+                    Object.assign(existing, { kind: 'decision', protocol: 'gemini_decisions', name: 'Gemini Decisions 专化', baseUrl, model, timeoutMs: 2800 });
+                } else {
+                    draft.api.profiles.push({
+                        id: targetId,
+                        kind: 'decision',
+                        protocol: 'gemini_decisions',
+                        name: 'Gemini Decisions 专化',
+                        baseUrl,
+                        model,
+                        timeoutMs: 2800
+                    });
+                }
+                if (bindNow) draft.api.activeProfiles.decision = targetId;
+                return draft;
+            });
+            await app.settingsStore.setApiKey(targetId, key);
+            return { targetId, baseUrl, key, model };
+        };
+
+        decSec.querySelector('#wc-save-dec-gemini')?.addEventListener('click', async () => {
+            await saveGeminiDecProfile(true);
+            showToast('已保存并绑定 Gemini Decisions 专化接口', 'ok');
+            renderApi(container);
+        });
+        decSec.querySelector('#wc-unbind-dec')?.addEventListener('click', async () => {
+            await app.settingsStore.setPath('api.activeProfiles.decision', '');
+            showToast('已解除决策路由绑定');
+            renderApi(container);
+        });
+        decSec.querySelector('#wc-dec-test-conn')?.addEventListener('click', async () => {
+            const saved = await saveGeminiDecProfile(false);
+            if (!saved.key && /googleapis\.com/i.test(saved.baseUrl)) {
+                showToast('请先填写 Gemini API Key', 'danger');
+                return;
+            }
+            decTestStatus = null;
+            try {
+                const res = await testGeminiDecisionsConnection({
+                    baseUrl: saved.baseUrl,
+                    apiKey: saved.key,
+                    model: saved.model,
+                    useStProxy: app.settingsStore.get().api.useStProxy,
+                    fetchImpl: app.fetchImpl
+                });
+                const okText = `Gemini Decisions 连通成功 · ${res.latencyMs}ms · noul=${res.probability.toFixed(2)}（0 输出 token）`;
+                decTestStatus = { tone: 'ok', text: okText };
+                showToast(okText, 'ok');
+                renderApi(container);
+            } catch (err) {
+                decTestStatus = { tone: 'danger', text: `连接失败：${err.message}` };
+                showToast(`连接失败：${err.message}`, 'danger');
+                renderApi(container);
+            }
+        });
+        container.appendChild(decSec);
+
+        // ==================== 4. 高级接口设置（全部折叠，留给折腾党） ====================
+        const advSec = document.createElement('section');
+        advSec.className = 'wc-section';
+        advSec.id = 'wc-api-advanced-sec';
+        advSec.innerHTML = `
+            <details class="wc-disclosure" id="wc-api-adv-details" ${openAdvancedPanel ? 'open' : ''}>
+                <summary>
+                    <span>高级接口设置（连接方式、多接口切换、超时并发与配置备份）</span>
+                    <span class="wc-tag" style="margin-left:auto;">${esc(connModeLabel)} · ${chatProfiles.length} 个对话接口</span>
+                </summary>
+                <div class="wc-disclosure-body">
+                    <div class="wc-field">
+                        <span class="wc-label">副模型连接方式</span>
+                        <div class="wc-segmented" role="group" aria-label="API 连接模式">
+                            <button type="button" class="wc-seg-btn" data-cmode="direct" aria-pressed="${settings.api.connectionMode === 'direct'}">自定义直连</button>
+                            <button type="button" class="wc-seg-btn" data-cmode="st_profile" aria-pressed="${settings.api.connectionMode === 'st_profile'}">酒馆 Profile</button>
+                            <button type="button" class="wc-seg-btn" data-cmode="st_main" aria-pressed="${settings.api.connectionMode === 'st_main'}">酒馆主 API</button>
+                        </div>
+                    </div>
+                    ${settings.api.connectionMode === 'st_profile' ? `
+                        <label class="wc-field">
+                            <span class="wc-label">酒馆 Connection Profile ID</span>
+                            <input class="wc-input" id="wc-st-profile-id" value="${esc(settings.api.stProfileId || '')}" placeholder="输入酒馆 Connection Manager Profile 名称或 ID" />
+                        </label>
+                    ` : ''}
+                    <label class="wc-check-row">
+                        <input type="checkbox" id="wc-st-proxy" ${settings.api.useStProxy ? 'checked' : ''} />
+                        <span>经酒馆后端 /proxy 转发请求（手机跨域报错时开启）</span>
+                    </label>
+                    <hr style="border:none;border-top:1px solid var(--wc-border);margin:6px 0;" />
+                    <div class="wc-row" style="justify-content:space-between;">
+                        <div class="wc-row" style="gap:6px;">
+                            <span class="wc-label" style="margin:0;">当前编辑对话接口</span>
+                            <select class="wc-select" id="wc-chat-profile-select" style="width:auto;min-width:160px;">
+                                ${chatProfiles.map((p) => `<option value="${esc(p.id)}" ${p.id === chatProfile?.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
+                            </select>
+                        </div>
+                        <div class="wc-row" style="gap:6px;">
+                            <button type="button" class="wc-btn wc-btn-sm" id="wc-new-chat-profile-btn">新建对话接口</button>
+                            <button type="button" class="wc-btn wc-btn-sm wc-btn-danger" id="wc-del-chat-profile-btn" ${chatProfiles.length <= 1 ? 'disabled' : ''}>删除</button>
+                        </div>
+                    </div>
+                    ${chatProfile ? `
+                        <div class="wc-grid-2">
+                            <label class="wc-field">
+                                <span class="wc-label">接口别名</span>
+                                <input class="wc-input" id="wc-chat-name" value="${esc(chatProfile.name)}" />
+                            </label>
+                            <label class="wc-field">
+                                <span class="wc-label">Temperature / Max Tokens</span>
+                                <div class="wc-row-nowrap">
+                                    <input class="wc-input" id="wc-chat-temp" type="number" step="0.05" min="0" max="2" value="${chatProfile.temperature ?? 0.2}" style="max-width:90px;" />
+                                    <input class="wc-input" id="wc-chat-maxtok" type="number" step="256" min="256" value="${chatProfile.maxTokens ?? 8192}" />
+                                </div>
+                            </label>
+                        </div>
+                        <div class="wc-grid-3">
+                            <label class="wc-field">
+                                <span class="wc-label">超时 (ms)</span>
+                                <input class="wc-input" id="wc-chat-timeout" type="number" step="5000" min="5000" value="${chatProfile.timeoutMs ?? 90000}" />
+                            </label>
+                            <label class="wc-field">
+                                <span class="wc-label">失败重试次数</span>
+                                <input class="wc-input" id="wc-chat-retries" type="number" min="0" max="5" value="${chatProfile.retries ?? 2}" />
+                            </label>
+                            <label class="wc-field">
+                                <span class="wc-label">并发度</span>
+                                <input class="wc-input" id="wc-chat-conc" type="number" min="1" max="3" value="${chatProfile.concurrency ?? 1}" />
+                            </label>
+                        </div>
+                        <div class="wc-grid-2">
+                            <label class="wc-field">
+                                <span class="wc-label">日常结构化抽取绑定</span>
+                                <select class="wc-select" id="wc-bind-extract">
+                                    ${chatProfiles.map((p) => `<option value="${esc(p.id)}" ${activeProfiles.extract === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
+                                </select>
+                            </label>
+                            <label class="wc-field">
+                                <span class="wc-label">画像刷新与结卷归档绑定</span>
+                                <select class="wc-select" id="wc-bind-polish">
+                                    ${chatProfiles.map((p) => `<option value="${esc(p.id)}" ${activeProfiles.polish === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
+                                </select>
+                            </label>
+                        </div>
+                    ` : ''}
+                    <hr style="border:none;border-top:1px solid var(--wc-border);margin:6px 0;" />
+                    <div class="wc-row">
+                        <button type="button" class="wc-btn wc-btn-sm" id="wc-export-cfg">导出脱敏配置 JSON（不含密钥）</button>
+                        <label class="wc-btn wc-btn-sm" style="cursor:pointer;">
+                            导入配置 JSON
+                            <input type="file" id="wc-import-cfg" accept="application/json" style="display:none;" />
+                        </label>
+                    </div>
+                </div>
+            </details>
+        `;
+        advSec.querySelector('#wc-api-adv-details').addEventListener('toggle', (e) => {
+            openAdvancedPanel = e.target.open;
+        });
+        advSec.querySelectorAll('[data-cmode]').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+                await app.settingsStore.setPath('api.connectionMode', btn.dataset.cmode);
+                app.syncStatus();
+                renderApi(container);
+            });
+        });
+        advSec.querySelector('#wc-st-profile-id')?.addEventListener('change', async (e) => {
+            await app.settingsStore.setPath('api.stProfileId', e.target.value.trim());
+            showToast('已保存酒馆 Profile');
+        });
+        advSec.querySelector('#wc-st-proxy')?.addEventListener('change', (e) => {
+            app.settingsStore.setPath('api.useStProxy', e.target.checked);
+        });
+        advSec.querySelector('#wc-chat-profile-select')?.addEventListener('change', (e) => {
+            selectedChatId = e.target.value;
+            chatTestStatus = null;
+            renderApi(container);
+        });
+        advSec.querySelector('#wc-new-chat-profile-btn')?.addEventListener('click', async () => {
             const newId = generateId('prof');
             await app.settingsStore.update((draft) => {
-                const chatCount = draft.api.profiles.filter((p) => classifyApiProfile(p, draft.api.activeProfiles) !== 'embedding').length;
+                const cnt = draft.api.profiles.filter((p) => classifyApiProfile(p, draft.api.activeProfiles) === 'chat').length;
                 draft.api.profiles.push({
                     id: newId,
                     kind: 'chat',
-                    name: `对话接口 ${chatCount + 1}`,
+                    name: `对话接口 ${cnt + 1}`,
                     baseUrl: 'https://api.openai.com/v1',
                     model: '',
                     cachedModels: [],
@@ -255,415 +755,52 @@ export function createApiTab(app) {
                     retries: 2,
                     concurrency: 1
                 });
-                if (!draft.api.activeProfiles.extract) draft.api.activeProfiles.extract = newId;
-                if (!draft.api.activeProfiles.polish) draft.api.activeProfiles.polish = newId;
                 return draft;
             });
             selectedChatId = newId;
-            chatTestStatus = null;
-            chatModelFilter = '';
+            showToast('已新建对话接口，可在顶部填入地址与模型');
             renderApi(container);
         });
-        chatSec.querySelector('#wc-del-chat-profile-btn').addEventListener('click', async () => {
+        advSec.querySelector('#wc-del-chat-profile-btn')?.addEventListener('click', async () => {
             if (!chatProfile || chatProfiles.length <= 1) return;
-            await app.settingsStore.deleteApiKey(chatProfile.id);
+            if (!window.confirm(`确认删除对话接口「${chatProfile.name}」？`)) return;
             await app.settingsStore.update((draft) => {
                 draft.api.profiles = draft.api.profiles.filter((p) => p.id !== chatProfile.id);
-                const remainingChats = draft.api.profiles.filter((p) => classifyApiProfile(p, draft.api.activeProfiles) !== 'embedding');
-                const fallbackId = remainingChats[0]?.id || '';
+                const rem = draft.api.profiles.filter((p) => classifyApiProfile(p, draft.api.activeProfiles) === 'chat');
+                const fallbackId = rem[0]?.id || '';
                 if (draft.api.activeProfiles.extract === chatProfile.id) draft.api.activeProfiles.extract = fallbackId;
                 if (draft.api.activeProfiles.polish === chatProfile.id) draft.api.activeProfiles.polish = fallbackId;
                 if (draft.api.activeProfiles.decision === chatProfile.id) draft.api.activeProfiles.decision = '';
                 return draft;
             });
+            await app.settingsStore.deleteApiKey(chatProfile.id);
             selectedChatId = '';
-            chatTestStatus = null;
             renderApi(container);
         });
-        chatSec.querySelector('#wc-toggle-chat-key')?.addEventListener('click', () => {
-            showChatKey = !showChatKey;
-            renderApi(container);
+        advSec.querySelector('#wc-bind-extract')?.addEventListener('change', (e) => app.settingsStore.setPath('api.activeProfiles.extract', e.target.value));
+        advSec.querySelector('#wc-bind-polish')?.addEventListener('change', (e) => app.settingsStore.setPath('api.activeProfiles.polish', e.target.value));
+        advSec.querySelector('#wc-export-cfg')?.addEventListener('click', () => {
+            const jsonText = app.settingsStore.exportSanitizedConfig();
+            const blob = new Blob([jsonText], { type: 'application/json' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `st-wikicore-config-${new Date().toISOString().slice(0, 10)}.json`;
+            a.click();
+            URL.revokeObjectURL(url);
+            showToast('已导出脱敏配置文件');
         });
-        chatSec.querySelector('#wc-save-chat-profile')?.addEventListener('click', async () => {
-            await collectChatForm();
-            showToast('对话接口已保存', 'ok');
-            renderApi(container);
-        });
-        chatSec.querySelector('#wc-chat-fetch-models')?.addEventListener('click', async () => {
-            const btn = chatSec.querySelector('#wc-chat-fetch-models');
-            btn.disabled = true;
-            btn.textContent = '拉取中…';
+        advSec.querySelector('#wc-import-cfg')?.addEventListener('change', async (e) => {
+            const file = e.target.files?.[0];
+            if (!file) return;
             try {
-                const { baseUrl, apiKey } = await collectChatForm();
-                const models = await fetchModels({
-                    baseUrl,
-                    apiKey,
-                    useStProxy: app.settingsStore.get().api.useStProxy,
-                    fetchImpl: app.fetchImpl
-                });
-                await app.settingsStore.update((draft) => {
-                    const target = draft.api.profiles.find((p) => p.id === chatProfile.id);
-                    if (target) {
-                        target.cachedModels = models;
-                        if (!target.model && models.length > 0) target.model = models[0];
-                    }
-                    return draft;
-                });
-                chatTestStatus = { tone: 'ok', text: `成功拉取 ${models.length} 个模型` };
-                showToast(chatTestStatus.text, 'ok');
+                await app.settingsStore.importSanitizedConfig(await file.text());
+                showToast('配置导入成功', 'ok');
                 renderApi(container);
             } catch (err) {
-                chatTestStatus = { tone: 'danger', text: `拉取失败：${err.message}` };
-                showToast(chatTestStatus.text, 'danger');
-                renderApi(container);
+                showToast(`导入失败：${err.message}`, 'danger');
             }
         });
-        chatSec.querySelector('#wc-chat-test-conn')?.addEventListener('click', async () => {
-            const btn = chatSec.querySelector('#wc-chat-test-conn');
-            btn.disabled = true;
-            btn.textContent = '测试中…';
-            try {
-                const { baseUrl, apiKey, model } = await collectChatForm();
-                const res = await testConnection({
-                    baseUrl,
-                    apiKey,
-                    model,
-                    useStProxy: app.settingsStore.get().api.useStProxy,
-                    fetchImpl: app.fetchImpl
-                });
-                chatTestStatus = {
-                    tone: res.jsonValid ? 'ok' : 'warn',
-                    text: `连通正常 · ${res.latencyMs}ms · JSON ${res.jsonValid ? '有效' : '非标准'} (${res.modelUsed})`
-                };
-                showToast(chatTestStatus.text, res.jsonValid ? 'ok' : 'default');
-                renderApi(container);
-            } catch (err) {
-                chatTestStatus = { tone: 'danger', text: `连接失败：${err.message}` };
-                showToast(chatTestStatus.text, 'danger');
-                renderApi(container);
-            }
-        });
-        chatSec.querySelector('#wc-chat-model-filter')?.addEventListener('input', (e) => {
-            chatModelFilter = e.target.value;
-            renderApi(container);
-            const ref = container.querySelector('#wc-chat-model-filter');
-            if (ref) {
-                ref.focus();
-                ref.setSelectionRange(chatModelFilter.length, chatModelFilter.length);
-            }
-        });
-        chatSec.querySelector('#wc-chat-model-picker')?.addEventListener('change', async (e) => {
-            if (!e.target.value || !chatProfile) return;
-            await app.settingsStore.update((draft) => {
-                const target = draft.api.profiles.find((p) => p.id === chatProfile.id);
-                if (target) target.model = e.target.value;
-                return draft;
-            });
-            app.syncStatus();
-            showToast(`已选定对话模型：${e.target.value}`);
-            renderApi(container);
-        });
-        chatSec.querySelector('#wc-bind-extract')?.addEventListener('change', (e) => app.settingsStore.setPath('api.activeProfiles.extract', e.target.value));
-        chatSec.querySelector('#wc-bind-polish')?.addEventListener('change', (e) => app.settingsStore.setPath('api.activeProfiles.polish', e.target.value));
-        chatSec.querySelector('#wc-bind-decision')?.addEventListener('change', (e) => {
-            app.settingsStore.setPath('api.activeProfiles.decision', e.target.value);
-            showToast(e.target.value ? '已绑定前台决策路由模型' : '已解除前台决策路由绑定');
-        });
-        container.appendChild(chatSec);
-
-        // 3. 外接远端向量接口独立管理区（可选，走 /embeddings）
-        const headCommit = await app.vcs.getHeadCommit().catch(() => null);
-        const headFiles = headCommit ? await app.vcs.readTreeFiles(headCommit.tree).catch(() => ({})) : {};
-        const embStatus = app.embeddingIndex
-            ? await app.embeddingIndex.getStatus(headCommit?.vaultId, headFiles).catch(() => null)
-            : null;
-
-        const embedSec = document.createElement('section');
-        embedSec.className = 'wc-section';
-        embedSec.innerHTML = `
-            <div class="wc-section-head">
-                <div class="wc-grow">
-                    <h3 class="wc-section-title">外接向量模型接口（可选 · /embeddings）</h3>
-                    <div class="wc-muted" style="font-size:12px;">独立管理语义检索向量接口，不与对话接口混排；未启用时默认仅使用本地 WASM 混合检索。</div>
-                </div>
-                <div class="wc-row">
-                    ${embedProfiles.length > 0 ? `
-                        <select class="wc-select" id="wc-embed-profile-select" style="width:auto;min-width:180px;" aria-label="选择向量接口">
-                            ${embedProfiles.map((p) => `<option value="${esc(p.id)}" ${p.id === embedProfile?.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
-                        </select>
-                    ` : ''}
-                    <button type="button" class="wc-btn wc-btn-sm" id="wc-new-embed-profile-btn">新建向量接口</button>
-                    ${embedProfiles.length > 0 ? '<button type="button" class="wc-btn wc-btn-sm wc-btn-danger" id="wc-del-embed-profile-btn">删除</button>' : ''}
-                </div>
-            </div>
-
-            ${embedProfile ? `
-                <div class="wc-grid-2">
-                    <label class="wc-field">
-                        <span class="wc-label">向量接口名称</span>
-                        <input class="wc-input" id="wc-embed-name" value="${esc(embedProfile.name)}" />
-                    </label>
-                    <label class="wc-field">
-                        <span class="wc-label">API Base URL（自动规范 /v1）</span>
-                        <input class="wc-input" id="wc-embed-url" type="url" value="${esc(embedProfile.baseUrl)}" placeholder="https://api.openai.com/v1" />
-                    </label>
-                </div>
-                <div class="wc-field">
-                    <span class="wc-label">API Key（独立存于本地 secrets 表）</span>
-                    <div class="wc-row-nowrap">
-                        <input class="wc-input wc-grow" id="wc-embed-key" type="${showEmbedKey ? 'text' : 'password'}" value="${esc(currentEmbedKey)}" placeholder="sk-..." autocomplete="off" />
-                        <button type="button" class="wc-btn wc-btn-sm" id="wc-toggle-embed-key">${showEmbedKey ? '隐藏' : '显示'}</button>
-                    </div>
-                </div>
-                <div class="wc-field">
-                    <span class="wc-label">向量模型 ID（如 text-embedding-3-small / BAAI/bge-m3，走 /embeddings）</span>
-                    <div class="wc-row">
-                        <input class="wc-input wc-grow" id="wc-embed-model" value="${esc(embedProfile.model || '')}" placeholder="如 text-embedding-3-small / BAAI/bge-m3" />
-                        <button type="button" class="wc-btn wc-btn-primary" id="wc-embed-fetch-models">拉取模型列表</button>
-                        <button type="button" class="wc-btn" id="wc-embed-test-conn">测试向量连通</button>
-                    </div>
-                </div>
-                ${embedTestStatus ? `
-                    <div class="wc-banner" id="wc-embed-conn-result" data-tone="${esc(embedTestStatus.tone)}">
-                        <span>${esc(embedTestStatus.text)}</span>
-                    </div>
-                ` : '<div id="wc-embed-conn-result" hidden></div>'}
-                ${embedCachedModels.length > 0 ? `
-                    <div class="wc-field">
-                        <div class="wc-row">
-                            <input class="wc-input wc-grow" id="wc-embed-model-filter" type="search" placeholder="筛选已拉取的 ${embedCachedModels.length} 个模型…" value="${esc(embedModelFilter)}" />
-                            <select class="wc-select wc-grow" id="wc-embed-model-picker" aria-label="从拉取结果中选择向量模型">
-                                <option value="">选择模型 (${embedFilteredModels.length})</option>
-                                ${embedFilteredModels.map((m) => `<option value="${esc(m)}" ${m === embedProfile.model ? 'selected' : ''}>${esc(m)}</option>`).join('')}
-                            </select>
-                        </div>
-                    </div>
-                ` : ''}
-                <div class="wc-row">
-                    <label class="wc-field" style="max-width:220px;">
-                        <span class="wc-label">请求超时(ms)</span>
-                        <input class="wc-input" id="wc-embed-timeout" type="number" step="5000" min="5000" value="${embedProfile.timeoutMs ?? 30000}" />
-                    </label>
-                    <div style="align-self:flex-end;">
-                        <button type="button" class="wc-btn wc-btn-primary" id="wc-save-embed-profile">保存当前向量接口</button>
-                    </div>
-                </div>
-            ` : `
-                <div class="wc-hide-config-box">
-                    <div class="wc-row" style="justify-content:space-between;align-items:center;">
-                        <span class="wc-muted" style="font-size:13px;">尚未添加外接向量接口。当前仅使用本地单线程 WASM 混合检索，零额外费用。</span>
-                        <button type="button" class="wc-btn wc-btn-sm wc-btn-primary" id="wc-empty-new-embed-btn">立即新建向量接口</button>
-                    </div>
-                </div>
-            `}
-
-            <div class="wc-api-bind-bar">
-                <label class="wc-field">
-                    <span class="wc-label">语义检索启用状态</span>
-                    <select class="wc-select" id="wc-bind-embed">
-                        <option value="" ${!activeProfiles.embedding ? 'selected' : ''}>停用（默认本地 WASM 混合检索）</option>
-                        ${embedProfiles.map((p) => `<option value="${esc(p.id)}" ${activeProfiles.embedding === p.id ? 'selected' : ''}>启用：${esc(p.name)}${p.model ? ` (${esc(p.model)})` : ''}</option>`).join('')}
-                    </select>
-                </label>
-                <div class="wc-hide-config-box" style="margin-top:8px;">
-                    <div class="wc-row" style="justify-content:space-between;align-items:center;">
-                        <div class="wc-grow" style="font-size:12.5px;line-height:1.55;">
-                            ${embStatus?.enabled
-                                ? `<strong>外接向量索引状态：</strong>当前模型 <span class="wc-mono">${esc(embStatus.model)}</span>${embStatus.dim ? `（${embStatus.dim} 维）` : ''} · 已缓存 <strong>${embStatus.indexedPages} / ${embStatus.totalPages}</strong> 页${embStatus.stalePages > 0 ? `，另有 ${embStatus.stalePages} 页待构建` : '（已全部同步）'}。`
-                                : '<strong>默认模式：</strong>当前仅使用内置单线程 WASM（BM25 + 本地轻量向量 + 图谱），零外部向量开销。新建并启用向量接口后，可在此一键构建或增量同步向量索引。'
-                            }
-                        </div>
-                        ${embStatus?.enabled ? `<button type="button" class="wc-btn wc-btn-sm wc-btn-primary" id="wc-sync-embed-btn" ${!headCommit ? 'disabled' : ''}>立即构建/同步向量索引</button>` : ''}
-                    </div>
-                </div>
-            </div>
-        `;
-
-        const collectEmbedForm = async () => {
-            if (!embedProfile) return null;
-            const name = embedSec.querySelector('#wc-embed-name').value.trim() || embedProfile.name;
-            const baseUrl = embedSec.querySelector('#wc-embed-url').value.trim();
-            const model = embedSec.querySelector('#wc-embed-model').value.trim();
-            const apiKey = embedSec.querySelector('#wc-embed-key').value.trim();
-            const timeoutMs = Number(embedSec.querySelector('#wc-embed-timeout').value) || 30000;
-
-            await app.settingsStore.update((draft) => {
-                const target = draft.api.profiles.find((p) => p.id === embedProfile.id);
-                if (target) {
-                    Object.assign(target, { kind: 'embedding', name, baseUrl, model, timeoutMs });
-                }
-                return draft;
-            });
-            await app.settingsStore.setApiKey(embedProfile.id, apiKey);
-            app.syncStatus();
-            return { baseUrl, apiKey, model };
-        };
-
-        const createNewEmbedProfile = async () => {
-            const newId = generateId('emb');
-            await app.settingsStore.update((draft) => {
-                const embCount = draft.api.profiles.filter((p) => classifyApiProfile(p, draft.api.activeProfiles) === 'embedding').length;
-                draft.api.profiles.push({
-                    id: newId,
-                    kind: 'embedding',
-                    name: `向量接口 ${embCount + 1}`,
-                    baseUrl: 'https://api.openai.com/v1',
-                    model: '',
-                    cachedModels: [],
-                    temperature: 0,
-                    maxTokens: 2048,
-                    timeoutMs: 30000,
-                    retries: 1,
-                    concurrency: 1
-                });
-                if (!draft.api.activeProfiles.embedding) {
-                    draft.api.activeProfiles.embedding = newId;
-                }
-                return draft;
-            });
-            selectedEmbedId = newId;
-            embedTestStatus = null;
-            embedModelFilter = '';
-            showToast('已新建向量接口，填好地址、Key 和向量模型 ID 后可点「测试向量连通」');
-            renderApi(container);
-        };
-
-        embedSec.querySelector('#wc-embed-profile-select')?.addEventListener('change', (e) => {
-            selectedEmbedId = e.target.value;
-            embedTestStatus = null;
-            embedModelFilter = '';
-            renderApi(container);
-        });
-        embedSec.querySelector('#wc-new-embed-profile-btn').addEventListener('click', createNewEmbedProfile);
-        embedSec.querySelector('#wc-empty-new-embed-btn')?.addEventListener('click', createNewEmbedProfile);
-        embedSec.querySelector('#wc-del-embed-profile-btn')?.addEventListener('click', async () => {
-            if (!embedProfile) return;
-            await app.settingsStore.deleteApiKey(embedProfile.id);
-            await app.settingsStore.update((draft) => {
-                draft.api.profiles = draft.api.profiles.filter((p) => p.id !== embedProfile.id);
-                if (draft.api.activeProfiles.embedding === embedProfile.id) {
-                    const nextEmb = draft.api.profiles.find((p) => classifyApiProfile(p, draft.api.activeProfiles) === 'embedding');
-                    draft.api.activeProfiles.embedding = nextEmb?.id || '';
-                }
-                return draft;
-            });
-            selectedEmbedId = '';
-            embedTestStatus = null;
-            renderApi(container);
-        });
-        embedSec.querySelector('#wc-toggle-embed-key')?.addEventListener('click', () => {
-            showEmbedKey = !showEmbedKey;
-            renderApi(container);
-        });
-        embedSec.querySelector('#wc-save-embed-profile')?.addEventListener('click', async () => {
-            await collectEmbedForm();
-            showToast('向量接口已保存', 'ok');
-            renderApi(container);
-        });
-        embedSec.querySelector('#wc-embed-fetch-models')?.addEventListener('click', async () => {
-            const btn = embedSec.querySelector('#wc-embed-fetch-models');
-            btn.disabled = true;
-            btn.textContent = '拉取中…';
-            try {
-                const { baseUrl, apiKey } = await collectEmbedForm();
-                const models = await fetchModels({
-                    baseUrl,
-                    apiKey,
-                    useStProxy: app.settingsStore.get().api.useStProxy,
-                    fetchImpl: app.fetchImpl
-                });
-                await app.settingsStore.update((draft) => {
-                    const target = draft.api.profiles.find((p) => p.id === embedProfile.id);
-                    if (target) {
-                        target.cachedModels = models;
-                        if (!target.model && models.length > 0) {
-                            const embHint = models.find((m) => /(?:embed|bge-|m3e|e5-)/i.test(m));
-                            target.model = embHint || models[0];
-                        }
-                    }
-                    return draft;
-                });
-                embedTestStatus = { tone: 'ok', text: `成功拉取 ${models.length} 个模型` };
-                showToast(embedTestStatus.text, 'ok');
-                renderApi(container);
-            } catch (err) {
-                embedTestStatus = { tone: 'danger', text: `拉取失败：${err.message}` };
-                showToast(embedTestStatus.text, 'danger');
-                renderApi(container);
-            }
-        });
-        embedSec.querySelector('#wc-embed-test-conn')?.addEventListener('click', async () => {
-            const btn = embedSec.querySelector('#wc-embed-test-conn');
-            btn.disabled = true;
-            btn.textContent = '测试中…';
-            try {
-                const { baseUrl, apiKey, model } = await collectEmbedForm();
-                const res = await testEmbeddingConnection({
-                    baseUrl,
-                    apiKey,
-                    model,
-                    useStProxy: app.settingsStore.get().api.useStProxy,
-                    fetchImpl: app.fetchImpl
-                });
-                embedTestStatus = {
-                    tone: 'ok',
-                    text: `向量接口连通正常 · ${res.latencyMs}ms · ${res.dim} 维 (${res.modelUsed})`
-                };
-                showToast(embedTestStatus.text, 'ok');
-                renderApi(container);
-            } catch (err) {
-                embedTestStatus = { tone: 'danger', text: `连接失败：${err.message}` };
-                showToast(embedTestStatus.text, 'danger');
-                renderApi(container);
-            }
-        });
-        embedSec.querySelector('#wc-embed-model-filter')?.addEventListener('input', (e) => {
-            embedModelFilter = e.target.value;
-            renderApi(container);
-            const ref = container.querySelector('#wc-embed-model-filter');
-            if (ref) {
-                ref.focus();
-                ref.setSelectionRange(embedModelFilter.length, embedModelFilter.length);
-            }
-        });
-        embedSec.querySelector('#wc-embed-model-picker')?.addEventListener('change', async (e) => {
-            if (!e.target.value || !embedProfile) return;
-            await app.settingsStore.update((draft) => {
-                const target = draft.api.profiles.find((p) => p.id === embedProfile.id);
-                if (target) target.model = e.target.value;
-                return draft;
-            });
-            app.syncStatus();
-            showToast(`已选定向量模型：${e.target.value}`);
-            renderApi(container);
-        });
-        embedSec.querySelector('#wc-bind-embed').addEventListener('change', async (e) => {
-            await app.settingsStore.setPath('api.activeProfiles.embedding', e.target.value);
-            renderApi(container);
-        });
-        embedSec.querySelector('#wc-sync-embed-btn')?.addEventListener('click', async () => {
-            const btn = embedSec.querySelector('#wc-sync-embed-btn');
-            if (!headCommit || !app.embeddingIndex) return;
-            btn.disabled = true;
-            btn.textContent = '构建中…';
-            try {
-                const res = await app.embeddingIndex.syncVaultEmbeddings({
-                    vaultId: headCommit.vaultId,
-                    filesMap: headFiles,
-                    onProgress: ({ computed, totalPending }) => {
-                        btn.textContent = `构建中 (${computed}/${totalPending})…`;
-                    }
-                });
-                if (!res.ok) {
-                    showToast(res.reason || '向量索引构建失败', 'danger');
-                } else {
-                    showToast(`向量索引同步完成：新增/更新 ${res.computed} 页，复用缓存 ${res.skipped} 页（${res.dim} 维）`, 'ok');
-                }
-            } catch (err) {
-                showToast(`向量索引构建失败：${err.message}`, 'danger');
-            }
-            renderApi(container);
-        });
-        container.appendChild(embedSec);
+        container.appendChild(advSec);
     };
 }

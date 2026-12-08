@@ -1002,6 +1002,20 @@ export function createWikiEditorTab(app) {
                 const startIdx = isLong && !isExpanded ? bullets.length - VISIBLE_RECENT : 0;
                 const hiddenCount = startIdx;
 
+                const isLoopSec = sec.heading === '未兑现约定' || sec.heading === '未回收伏笔';
+                const currentHeadFloor = Math.max(Number(head?.compiledThrough || 0), Number(fm.updated_through || 0));
+                const visibleRows = bullets.slice(startIdx).map((line, offset) => {
+                    const i = startIdx + offset;
+                    const info = parseDisplayBullet(line);
+                    const stallFloors = (isLoopSec && info.floorNum && currentHeadFloor > info.floorNum && !/\[置顶\]|\[休眠\]/.test(line))
+                        ? (currentHeadFloor - info.floorNum)
+                        : 0;
+                    return { line, i, info, stallFloors, isStalled: stallFloors >= 80 };
+                });
+                if (isLoopSec) {
+                    visibleRows.sort((a, b) => (Number(b.isStalled) - Number(a.isStalled)) || (b.stallFloors - a.stallFloors) || (a.i - b.i));
+                }
+
                 secDiv.innerHTML = `
                     <div class="wc-section-head">
                         <span class="wc-section-title">${esc(sec.heading)} (${bullets.length})</span>
@@ -1021,16 +1035,15 @@ export function createWikiEditorTab(app) {
                         </div>
                     ` : ''}
                     <div class="wc-list">
-                        ${bullets.slice(startIdx).map((line, offset) => {
-                            const i = startIdx + offset;
-                            const info = parseDisplayBullet(line);
+                        ${visibleRows.map(({ line, i, info, stallFloors, isStalled }) => {
                             return `
                                 <div class="wc-fact-item" data-open-detail="${i}" role="button" tabindex="0">
                                     <div class="wc-fact-body">
                                         <div class="wc-fact-clamp">${esc(info.cleanText || line)}</div>
-                                        ${info.floorNum ? `
+                                        ${(info.floorNum || isStalled) ? `
                                             <div class="wc-fact-meta">
-                                                <button type="button" class="wc-floor-link" data-quick-floor="${info.floorNum}">F${info.floorNum}</button>
+                                                ${isStalled ? `<span class="wc-tag wc-tag-warn">已挂起 ${stallFloors} 楼 · 疑似过期</span>` : ''}
+                                                ${info.floorNum ? `<button type="button" class="wc-floor-link" data-quick-floor="${info.floorNum}">F${info.floorNum}</button>` : ''}
                                             </div>
                                         ` : ''}
                                     </div>

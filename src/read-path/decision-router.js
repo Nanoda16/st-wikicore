@@ -7,7 +7,7 @@
 
 import { DEFAULT_STRIP_TAGS } from '../config/defaults.js';
 import { sha256HexSync } from '../storage/mini-vcs.js';
-import { chatCompletion } from '../write-path/api-client.js';
+import { callGeminiDecisions, chatCompletion } from '../write-path/api-client.js';
 import { computeMessageUid, sanitizeRpMessageForCompile } from '../write-path/extractor.js';
 
 const RECALL_CUE_RE = /还记得|记不记得|当初|当年|以前|上次|那次|答应过|承诺过|说过|留下的|怎么来的|真相|信物|暗号|原话|那件事|那个东西|那个人/;
@@ -181,6 +181,105 @@ export function parseDecisionOutput(rawText, { codeToPageId = new Map(), allowed
     }
 }
 
+export function resolveDecisionProtocol(profile = null) {
+    if (!profile) return 'openai_chat';
+    if (profile.protocol === 'gemini_decisions' || profile.kind === 'decision') return 'gemini_decisions';
+    if (/gemini-decision/i.test(String(profile.model || '')) || /\/decisions$/i.test(String(profile.baseUrl || ''))) {
+        return 'gemini_decisions';
+    }
+    return 'openai_chat';
+}
+
+/** 构造 Gemini Decisions API (/v1beta/decisions) 的共享上下文与并行 noul 评分题，0 输出 token，零 JSON 幻觉。 */
+export function buildGeminiDecisionsPayload({
+    pagesList = [],
+    candidateSnippets = [],
+    allowedRawFloors = new Set(),
+    userQuery = '',
+    recentText = '',
+    secretMode = 'gm',
+    maxEntities = 40
+} = {}) {
+    const eligible = (pagesList || [])
+        .filter((p) => p && p.category !== '_meta' && p.category !== 'episode' && p.category !== 'arc' && p.category !== 'archive')
+        .sort((a, b) => String(a.title || a.page_id || '').localeCompare(String(b.title || b.page_id || '')))
+        .slice(0, maxEntities);
+
+    const keyToPageId = new Map();
+    const entityLines = [];
+    const questions = {};
+
+    eligible.forEach((p, idx) => {
+        const qKey = `ent_${String(idx + 1).padStart(2, '0')}`;
+        const pageId = p.id || p.page_id || p.title;
+        const title = p.title || pageId;
+        keyToPageId.set(qKey, pageId);
+        const aliases = Array.isArray(p.aliases) && p.aliases.length ? ` | 别名:${p.aliases.slice(0, 4).join(',')}` : '';
+        const sum = p.summary ? ` | ${String(p.summary).replace(/\s+/g, ' ').trim().slice(0, 56)}` : '';
+        entityLines.push(`[${qKey}] ${title} (${p.category})${aliases}${sum}`);
+        questions[qKey] = {
+            type: 'noul',
+            instructions: `根据【近楼对白】与【本轮发言】，记忆条目 [${qKey}]「${title}」是否与本轮暗喻、指代或隐性旧事直接相关并应当注入上下文？`
+        };
+    });
+
+    const rawFloorList = Array.from(allowedRawFloors || [])
+        .map((n) => Math.floor(Number(n) || 0))
+        .filter((n) => n > 0)
+        .slice(0, 6);
+    for (const fl of rawFloorList) {
+        questions[`raw_${fl}`] = {
+            type: 'noul',
+            instructions: `【本轮发言】是否在追问第 F${fl} 楼的字面原话、精确口令、金额或数字细节（仅在原文措辞会改变回答时判是）？`
+        };
+    }
+
+    const input = [
+        secretMode === 'pov' ? '视角限制：严格角色视角模式，不得关联角色未知的暗线机密。' : '',
+        recentText ? `【近楼对白】\n${recentText}` : '',
+        `【本轮发言】\n${String(userQuery || '').slice(0, 400)}`,
+        candidateSnippets?.length ? `【本地初筛摘要】\n${candidateSnippets.slice(0, 10).join('\n')}` : '',
+        `【候选记忆条目】\n${entityLines.join('\n') || '（空）'}`
+    ].filter(Boolean).join('\n\n');
+
+    return { input, questions, keyToPageId, rawFloorList };
+}
+
+/** 解析 Gemini Decisions API 返回的 calibrated noul 概率分布，提取高置信度实体与原话楼层。 */
+export function parseGeminiDecisionsAnswers(answers = {}, {
+    keyToPageId = new Map(),
+    rawFloorList = [],
+    entityThreshold = 0.55,
+    rawThreshold = 0.65,
+    maxPicks = 4,
+    maxRawFloors = 2
+} = {}) {
+    const scoredEntities = [];
+    for (const [qKey, pageId] of keyToPageId.entries()) {
+        const ans = answers?.[qKey];
+        const prob = Number(ans?.noul);
+        if (Number.isFinite(prob) && prob >= entityThreshold) {
+            scoredEntities.push({ pageId, prob, confidence: Number(ans?.confidence || 0) });
+        }
+    }
+    scoredEntities.sort((a, b) => (b.prob - a.prob) || (b.confidence - a.confidence));
+    const pickPageIds = scoredEntities.slice(0, maxPicks).map((x) => x.pageId);
+    const pickScores = Object.fromEntries(scoredEntities.slice(0, maxPicks).map((x) => [x.pageId, x.prob]));
+
+    const scoredRaw = [];
+    for (const fl of rawFloorList || []) {
+        const ans = answers?.[`raw_${fl}`];
+        const prob = Number(ans?.noul);
+        if (Number.isFinite(prob) && prob >= rawThreshold) {
+            scoredRaw.push({ floor: fl, prob });
+        }
+    }
+    scoredRaw.sort((a, b) => b.prob - a.prob);
+    const rawFloors = scoredRaw.slice(0, maxRawFloors).map((x) => x.floor);
+
+    return { pickPageIds, pickScores, rawFloors };
+}
+
 export class DecisionRouter {
     constructor({ settingsStore, fetchImpl = globalThis.fetch, stContextProvider = null } = {}) {
         this.settingsStore = settingsStore;
@@ -196,10 +295,13 @@ export class DecisionRouter {
         const dec = settings?.injection?.decision || {};
         const mode = ['off', 'auto', 'always'].includes(dec.mode) ? dec.mode : 'off';
         const profileId = settings?.api?.activeProfiles?.decision || '';
-        const profile = profileId ? this.settingsStore.getProfileById(profileId) : null;
+        const profiles = Array.isArray(settings?.api?.profiles) ? settings.api.profiles : [];
+        const profile = profileId ? (profiles.find((p) => p.id === profileId) || null) : null;
+        const protocol = resolveDecisionProtocol(profile);
         return {
             mode,
             profile,
+            protocol,
             timeoutMs: Math.max(800, Math.min(8000, Number(dec.timeoutMs ?? 2800))),
             skipEmbeddingWhenTriggered: dec.skipEmbeddingWhenTriggered !== false,
             connectionMode: settings?.api?.connectionMode || 'direct',
@@ -210,7 +312,11 @@ export class DecisionRouter {
 
     isReady() {
         const cfg = this.getConfig();
-        return cfg.mode !== 'off' && Boolean(cfg.profile && cfg.profile.baseUrl && cfg.profile.model);
+        if (cfg.mode === 'off' || !cfg.profile) return false;
+        if (cfg.protocol === 'gemini_decisions') {
+            return Boolean(cfg.profile.model || 'gemini-decision-1');
+        }
+        return Boolean(cfg.profile.baseUrl && cfg.profile.model);
     }
 
     _getOrBuildPrefix(commitId, pagesList, secretMode) {
@@ -262,7 +368,7 @@ export class DecisionRouter {
         }
 
         const stableUid = lastStableMessage ? computeMessageUid(lastStableMessage) : 'none';
-        const swipeKey = sha256HexSync(`${commitId}|${stableUid}|${userQuery}|${secretMode}|${cfg.mode}|${cfg.profile.model}`).slice(0, 20);
+        const swipeKey = sha256HexSync(`${commitId}|${stableUid}|${userQuery}|${secretMode}|${cfg.mode}|${cfg.protocol}|${cfg.profile.model}`).slice(0, 20);
         if (this._swipeCache.has(swipeKey)) {
             const cached = this._swipeCache.get(swipeKey);
             return {
@@ -274,8 +380,67 @@ export class DecisionRouter {
 
         try {
             const apiKey = await this.settingsStore.getApiKey(cfg.profile.id);
-            const prefix = this._getOrBuildPrefix(commitId, pagesList, secretMode);
             const recentText = dehydrateRecentContext(recentMessages, { stripTags: cfg.stripTags, maxChars: 400 });
+
+            // 通道 A：Google Gemini Decisions API 专化精排（0 输出 token，并行 noul 概率打分）
+            if (cfg.protocol === 'gemini_decisions') {
+                const { input, questions, keyToPageId, rawFloorList } = buildGeminiDecisionsPayload({
+                    pagesList,
+                    candidateSnippets,
+                    allowedRawFloors,
+                    userQuery: userQuery || '',
+                    recentText,
+                    secretMode,
+                    maxEntities: 40
+                });
+                if (Object.keys(questions).length === 0) {
+                    return {
+                        triggered: false,
+                        fromCache: false,
+                        degraded: false,
+                        protocol: 'gemini_decisions',
+                        elapsedMs: 0,
+                        gateReasons,
+                        pickPageIds: [],
+                        expandTerms: [],
+                        rawFloors: []
+                    };
+                }
+                const decResp = await callGeminiDecisions({
+                    baseUrl: cfg.profile.baseUrl,
+                    apiKey,
+                    model: cfg.profile.model || 'gemini-decision-1',
+                    input,
+                    questions,
+                    useStProxy: cfg.useStProxy,
+                    timeoutMs: cfg.timeoutMs,
+                    signal,
+                    fetchImpl: this.fetchImpl
+                });
+                const parsedDec = parseGeminiDecisionsAnswers(decResp.answers, {
+                    keyToPageId,
+                    rawFloorList
+                });
+                const elapsedMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
+                const result = {
+                    triggered: true,
+                    fromCache: false,
+                    degraded: false,
+                    protocol: 'gemini_decisions',
+                    elapsedMs,
+                    gateReasons,
+                    model: cfg.profile.model || 'gemini-decision-1',
+                    pickPageIds: parsedDec.pickPageIds,
+                    pickScores: parsedDec.pickScores,
+                    expandTerms: [],
+                    rawFloors: parsedDec.rawFloors
+                };
+                this._rememberSwipeCache(swipeKey, result);
+                return result;
+            }
+
+            // 通道 B：OpenAI 兼容轻量对话 LLM 路由（指代消解 + expand 查询改写）
+            const prefix = this._getOrBuildPrefix(commitId, pagesList, secretMode);
             const candLines = (candidateSnippets || []).slice(0, 14).join('\n');
             const floorList = Array.from(allowedRawFloors || []).slice(0, 16).join(', ');
 
@@ -286,11 +451,11 @@ export class DecisionRouter {
                 `【本轮发言】\n${String(userQuery || '').slice(0, 400)}`
             ].filter(Boolean).join('\n\n');
 
-            // 单次无重试、低温、限短输出（120 tokens）与硬超时
+            // 单次无重试、低温、限短输出（120 tokens）与真实硬超时（绕过后台 10s 最小超时下限）
             const routeProfile = {
                 ...cfg.profile,
                 temperature: 0,
-                maxTokens: 120,
+                maxTokens: 160,
                 timeoutMs: cfg.timeoutMs,
                 retries: 0
             };
@@ -307,7 +472,9 @@ export class DecisionRouter {
                 stContext: this.stContextProvider ? this.stContextProvider() : null,
                 useStProxy: cfg.useStProxy,
                 fetchImpl: this.fetchImpl,
-                signal
+                signal,
+                minTimeoutMs: 800,
+                minMaxTokens: 120
             });
 
             const parsed = parseDecisionOutput(rawText, {
@@ -320,6 +487,7 @@ export class DecisionRouter {
                     triggered: true,
                     fromCache: false,
                     degraded: true,
+                    protocol: 'openai_chat',
                     error: '决策模型返回非合法 JSON，已降级本地结果',
                     elapsedMs,
                     gateReasons,
@@ -334,6 +502,7 @@ export class DecisionRouter {
                 triggered: true,
                 fromCache: false,
                 degraded: false,
+                protocol: 'openai_chat',
                 elapsedMs,
                 gateReasons,
                 model: cfg.profile.model,
@@ -348,6 +517,7 @@ export class DecisionRouter {
                 triggered: true,
                 fromCache: false,
                 degraded: true,
+                protocol: cfg.protocol,
                 error: String(err?.message || err),
                 elapsedMs: (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0,
                 gateReasons,

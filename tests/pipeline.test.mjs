@@ -2020,12 +2020,12 @@ async function run() {
         assert.equal(hugeAssembled.droppedEntries.length, 0);
         assert.equal(hugeAssembled.includedEntries.every((e) => !e.truncated), true);
 
-        // 15.5 顶栏页签按常用频率排序（低频的 prompts/api 排在最后）且全部 4 字等长
+        // 15.5 顶栏页签按常用频率排序（使用教程排在最后）且全部 4 字等长
         assert.deepEqual(
             TAB_DEFS.map((t) => t.id),
-            ['runner', 'wiki', 'review', 'agent', 'injection', 'prompts', 'api']
+            ['runner', 'wiki', 'review', 'agent', 'injection', 'prompts', 'api', 'guide']
         );
-        assert.ok(TAB_DEFS.every((t) => t.label.length === 4), '全部 7 个顶栏页签应保持 4 字等长');
+        assert.ok(TAB_DEFS.every((t) => t.label.length === 4), '全部 8 个顶栏页签应保持 4 字等长');
 
         // 15.6 外接远端 Embedding：连通测试 / 批量缓存 / 零字面重合语义召回 / 超时降级
         const { testEmbeddingConnection, createEmbeddingsBatch } = await import('../src/write-path/api-client.js');
@@ -2933,6 +2933,228 @@ async function run() {
         assert.ok(fbRes.recallText.includes('林雪'), '降级后仍应完整放行本地检索结果');
 
         console.log('[v1.3.0-S3/S4] local evidence quotes + hash/POV guard + conditional decision router + expand/cache/fallback tests passed');
+    }
+
+    // 20. v1.3.0 Gemini Decisions 专化协议 + 分类隔离 + 后台并发手改三方合并 + 整卷自动搭车待办清理
+    {
+        const { normalizeGeminiDecisionsUrl, testGeminiDecisionsConnection } = await import('../src/write-path/api-client.js');
+        const { classifyApiProfile } = await import('../src/config/defaults.js');
+        const { DecisionRouter, resolveDecisionProtocol } = await import('../src/read-path/decision-router.js');
+        const { ReadPipeline: PipeG } = await import('../src/read-path/interceptor.js');
+        const { MiniVCS: VcsG } = await import('../src/storage/mini-vcs.js');
+        const { MemoryStorageAdapter: MemG } = await import('../src/storage/adapter.js');
+        const { SettingsStore: SettingsG } = await import('../src/config/settings-store.js');
+        const { computeMessageUid: uidG } = await import('../src/write-path/extractor.js');
+        const { CompileJobQueue: QueueG } = await import('../src/write-path/job-queue.js');
+        const { LOOPS_LEDGER_PATH, loadOrBootstrapLedger, serializeLedger } = await import('../src/engine/loop-ledger.js');
+
+        // 20.1 地址规范化与 Profile 分类隔离
+        assert.equal(normalizeGeminiDecisionsUrl(''), 'https://generativelanguage.googleapis.com/v1beta/decisions');
+        assert.equal(normalizeGeminiDecisionsUrl('https://generativelanguage.googleapis.com'), 'https://generativelanguage.googleapis.com/v1beta/decisions');
+        assert.equal(normalizeGeminiDecisionsUrl('https://proxy.example.com/v1beta'), 'https://proxy.example.com/v1beta/decisions');
+        assert.equal(classifyApiProfile({ id: 'd1', model: 'gemini-decision-1' }), 'decision', 'gemini-decision-1 应归类为专化 decision，避免误选为抽取对话模型');
+        assert.equal(resolveDecisionProtocol({ model: 'gemini-decision-1' }), 'gemini_decisions');
+
+        // 20.2 Gemini Decisions 连通测试与路由端到端精排（0 输出 token 并行 noul 概率打分）
+        let lastUrl = '';
+        let lastHeaders = null;
+        let lastBody = null;
+        const mockGeminiFetch = async (url, opts) => {
+            lastUrl = url;
+            lastHeaders = opts.headers;
+            lastBody = JSON.parse(opts.body);
+            const answers = {};
+            for (const [k, q] of Object.entries(lastBody.questions || {})) {
+                if (k === 'ping') {
+                    answers[k] = { noul: 0.99, confidence: 0.99 };
+                } else if (String(q.instructions).includes('白玉信物')) {
+                    answers[k] = { noul: 0.93, confidence: 0.95 };
+                } else if (k === 'raw_12') {
+                    answers[k] = { noul: 0.88, confidence: 0.92 };
+                } else {
+                    answers[k] = { noul: 0.05, confidence: 0.90 };
+                }
+            }
+            return { ok: true, status: 200, text: async () => JSON.stringify({ answers, usage: { total_input_tokens: 320 } }) };
+        };
+
+        const pingRes = await testGeminiDecisionsConnection({
+            baseUrl: 'https://generativelanguage.googleapis.com',
+            apiKey: 'AIza-test-key',
+            model: 'gemini-decision-1',
+            fetchImpl: mockGeminiFetch
+        });
+        assert.equal(pingRes.ok, true);
+        assert.equal(lastUrl, 'https://generativelanguage.googleapis.com/v1beta/decisions');
+        assert.equal(lastHeaders['x-goog-api-key'], 'AIza-test-key');
+        assert.equal(lastHeaders.Authorization, undefined, 'Google 官方域名只应发送 x-goog-api-key');
+
+        const gStorage = new MemG();
+        const gSettings = new SettingsG(gStorage);
+        await gSettings.load();
+        await gSettings.update((d) => {
+            d.api.profiles.push({
+                id: 'dec-gemini',
+                kind: 'decision',
+                protocol: 'gemini_decisions',
+                name: 'Gemini Decisions 专化',
+                baseUrl: 'https://generativelanguage.googleapis.com/v1beta/decisions',
+                model: 'gemini-decision-1',
+                timeoutMs: 2800
+            });
+            d.api.activeProfiles.decision = 'dec-gemini';
+            d.injection.decision = { mode: 'auto', timeoutMs: 2800, skipEmbeddingWhenTriggered: true };
+            return d;
+        });
+        await gSettings.setApiKey('dec-gemini', 'AIza-test-key');
+
+        const gVcs = new VcsG(gStorage, vaultManager);
+        const f12 = { name: '林雪', send_date: '2026-01-01', mes: '她低声说道：“暗号是残月照松影，玉佩埋在石碑下。”' };
+        const gChat = Array.from({ length: 20 }, (_, i) => (i === 11 ? f12 : { name: '主角', mes: `日常${i + 1}` }));
+        await gVcs.createCommit({
+            vaultId: 'v_gemdec',
+            filesMap: {
+                'wiki/_meta/canon.md': '---\ntitle: 世界观\ncategory: _meta\n---\n- 规则',
+                'wiki/_meta/state.md': '---\ntitle: 状态\ncategory: _meta\n---\n## 当前在场角色\n- [[林雪]]',
+                'wiki/characters/林雪.md': '---\ntitle: 林雪\ncategory: character\ntier: core\nfirst_floor: 12\nupdated_through: 12\n---\n## 已知事实\n- [F12] 交代暗号',
+                'wiki/items/白玉信物.md': '---\ntitle: 白玉信物\ncategory: item\nsummary: 祖传定情青玉佩\n---\n## 概况\n- 藏于石碑下',
+                'raw/chats/f0001-0020.md': `# Raw\n## F0012 | 林雪 | ${uidG(f12)}\n${f12.mes}\n`
+            },
+            floorRange: [1, 20],
+            compiledThrough: 20,
+            activate: true
+        });
+
+        const gRouter = new DecisionRouter({ settingsStore: gSettings, fetchImpl: mockGeminiFetch });
+        const gPipe = new PipeG({ vaultManager, vcs: gVcs, settingsStore: gSettings, decisionRouter: gRouter });
+        const gRes = await gPipe.retrieveAndAssemble({
+            queryText: '上次你答应留下的那个东西，原话怎么说的？',
+            recentMessages: [{ is_user: true, mes: '上次你答应留下的那个东西，原话怎么说的？' }],
+            allMessages: gChat
+        });
+        assert.equal(gRes.inspection.decisionInfo.protocol, 'gemini_decisions');
+        assert.ok(gRes.recallText.includes('白玉信物'), 'Gemini Decisions 并行 noul 打分应选中零字面重合词条白玉信物');
+        assert.ok(gRes.recallText.includes('残月照松影'), 'Gemini Decisions 判定 raw_12 为高概率后应通过本地证据加载器安全注入 F12 原话');
+
+        // 20.3 整卷归档自动搭车宏观待办清理
+        await gSettings.update((d) => {
+            d.api.profiles[0].model = 'mock-arc';
+            d.runner.arcRemindEpisodes = 2;
+            return d;
+        });
+        await gSettings.setApiKey(gSettings.get().api.profiles[0].id, 'sk-arc');
+        const arcVcs = new VcsG(gStorage, vaultManager);
+        await arcVcs.createCommit({
+            vaultId: 'v_arc_gc',
+            filesMap: {
+                'wiki/_meta/foreshadowing.md': '---\ntitle: 伏笔\ncategory: _meta\n---\n## 未回收伏笔\n- [fs-501][F05] 追查失窃账簿\n\n## 已回收伏笔\n',
+                [LOOPS_LEDGER_PATH]: serializeLedger({
+                    version: 1,
+                    updatedThrough: 20,
+                    items: [{ id: 'fs-501', kind: 'foreshadow', scope: 'arc', owners: [], text: '追查失窃账簿', status: 'open', createdFloor: 5, lastProgressedFloor: 5 }]
+                }),
+                'wiki/episodes/ep-0001-0010.md': '---\ntitle: 第1幕\ncategory: episode\n---\n## 客观剧情摘要\n账簿失窃。',
+                'wiki/episodes/ep-0011-0020.md': '---\ntitle: 第2幕\ncategory: episode\n---\n## 客观剧情摘要\n幕后黑手伏法，账簿已追回。'
+            },
+            floorRange: [1, 20],
+            compiledThrough: 20,
+            activate: true
+        });
+        const arcQueue = new QueueG({
+            storage: gStorage,
+            settingsStore: gSettings,
+            vcs: arcVcs,
+            vaultManager,
+            fetchImpl: async (_url, opts) => {
+                const body = JSON.parse(opts.body);
+                const isAudit = JSON.stringify(body.messages).includes('loop_audit');
+                const content = isAudit
+                    ? '{"loop_audit":[{"id":"fs-501","status":"resolved","note":"幕后黑手伏法账簿已追回","floor":20}]}'
+                    : '第一卷归档摘要：账簿失窃案最终水落石出，幕后黑手落网。';
+                return { ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ message: { content } }] }) };
+            }
+        });
+        const arcRunRes = await arcQueue.runArcCompilationPass({ episodesPerArc: 2 });
+        assert.equal(arcRunRes.report.length, 1);
+        const filesAfterArc = await arcVcs.getActiveFiles();
+        const ledgerAfterArc = loadOrBootstrapLedger(filesAfterArc);
+        assert.equal(ledgerAfterArc.items.find((x) => x.id === 'fs-501')?.status, 'resolved', '整卷归档应自动搭车完成宏观待办核销');
+
+        console.log('[v1.3.0-GeminiDec] Gemini Decisions API protocol + profile isolation + arc macro loop GC tests passed');
+    }
+
+    // 21. v1.3.0 维护助手 Agent 上下文计量、手动/自动压缩、自定义步数上限与中止信号
+    {
+        const {
+            createAgentSession,
+            estimateAgentContext,
+            compactAgentSession,
+            runAgentTurn
+        } = await import('../src/agent/wiki-agent.js');
+
+        const sess = createAgentSession('长核查测试');
+        for (let i = 0; i < 12; i++) {
+            sess.messages.push({
+                role: 'tool',
+                tool: 'read_page',
+                callJson: '{"tool":"read_page","args":{"page":"林雪"}}',
+                content: `第${i + 1}次工具长输出：${'测试长剧情段落内容。'.repeat(120)}`
+            });
+        }
+        const beforeCtx = estimateAgentContext(sess, 4000);
+        assert.ok(beforeCtx.tokens > 4000 && beforeCtx.percent > 100, '多轮长工具输出后上下文应明显超过 4000 tok 预算');
+        assert.equal(beforeCtx.toolCount, 12);
+
+        // 手动压缩（带模型摘要回调）：保留最近 4 条，早期压成 1 条紧凑工作备忘
+        const cRes = await compactAgentSession({
+            session: sess,
+            keepRecent: 4,
+            callModel: async () => '已核查林雪页前 8 轮记录，确认 F12 约定已兑现，待继续核对沈青页。'
+        });
+        assert.equal(cRes.compacted, true);
+        assert.equal(cRes.mode, 'llm');
+        assert.ok(cRes.afterTokens < cRes.beforeTokens * 0.6, '压缩后上下文 token 应显著下降');
+        assert.equal(sess.messages.length, 5, '应为 1 条压缩摘要 + 4 条保留近消息');
+        assert.ok(sess.messages[0].content.includes('已核查林雪页'));
+
+        // runAgentTurn：自定义 maxRounds 撞上限返回 hitMaxRounds=true，且支持 autoCompact 自动压缩
+        const autoSess = createAgentSession('自动压缩与步数上限测试');
+        for (let i = 0; i < 6; i++) {
+            autoSess.messages.push({ role: 'tool', tool: 'read_raw', content: '很长的历史楼层原文内容。'.repeat(160) });
+        }
+        let toolStep = 0;
+        const turnRes = await runAgentTurn({
+            session: autoSess,
+            userText: '帮我继续查完所有问题',
+            maxRounds: 2,
+            contextBudgetTokens: 2000,
+            autoCompact: true,
+            autoCompactThreshold: 0.5,
+            keepRecentMessages: 2,
+            tools: { run: async () => ({ ok: true, text: `工具返回#${++toolStep}` }) },
+            callModel: async (msgs) => {
+                if (msgs[0]?.content?.includes('上下文压缩器')) {
+                    return '早期 6 轮原文核查已归纳为摘要，继续检查下一项。';
+                }
+                return '{"tool":"list_pages","args":{}}';
+            }
+        });
+        assert.equal(turnRes.hitMaxRounds, true, '达到自定义 2 步上限时应返回 hitMaxRounds=true');
+        assert.ok(turnRes.compactedCount >= 1, '超过 50% 阈值时应在工具循环内自动触发压缩');
+
+        // 中止信号测试
+        const ac = new AbortController();
+        ac.abort();
+        const abortRes = await runAgentTurn({
+            session: createAgentSession('中止测试'),
+            userText: '开始查',
+            signal: ac.signal,
+            tools: { run: async () => ({ ok: true, text: '' }) },
+            callModel: async () => '不应执行'
+        });
+        assert.equal(abortRes.aborted, true, '触发 AbortController 时应安全停止并标记 aborted=true');
+
+        console.log('[v1.3.0-Agent] context meter + auto/manual compact + custom maxRounds + abort tests passed');
     }
 
     vaultManager.dispose();

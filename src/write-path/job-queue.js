@@ -21,7 +21,8 @@ import {
 } from './extractor.js';
 import { mergeChangeset, purgeFloorRangeFromFiles } from './merger.js';
 import { compactVaultFiles, listLegacyArchivePaths, mergeArchivesIntoMainPages } from './compactor.js';
-import { planArcGroups, compileArcGroup } from './arc-compiler.js';
+import { planArcGroups, compileArcGroup, buildArcLoopAuditMessages, parseArcLoopAuditResult } from './arc-compiler.js';
+import { LOOPS_LEDGER_PATH, applyLoopAuditDecisions, loadOrBootstrapLedger, serializeLedger, syncLedgerToMarkdownFiles } from '../engine/loop-ledger.js';
 import { listSynthesisCandidates, synthesizeCharacterProfile } from './profile-synthesizer.js';
 import { evaluateReviewGate, runCombinedLint } from './rp-lint.js';
 import { parsePageMarkdown, serializePageMarkdown } from '../engine/markdown-ast.js';
@@ -632,20 +633,40 @@ export class CompileJobQueue {
             };
         }
 
+        // 落盘前并发冲突护栏：若编译期间用户在同聊天手动编辑了词条（HEAD 已移动），自动走三方行级合并保留人工修改
+        let finalFilesToCommit = merged.nextFiles;
+        let effectiveParentId = head.commitId;
+        let effectiveStaging = staging;
+        const liveHead = await this.vcs.getHeadCommit();
+        if (liveHead && liveHead.vaultId === head.vaultId && liveHead.commitId !== head.commitId) {
+            const liveFiles = await this.vcs.readTreeFiles(liveHead.tree);
+            const reconciled = { ...liveFiles };
+            const allKeys = new Set([...Object.keys(liveFiles), ...Object.keys(merged.nextFiles)]);
+            for (const k of allKeys) {
+                if (merged.nextFiles[k] === currentFiles[k]) continue;
+                reconciled[k] = threeWayMergeFile(currentFiles[k], liveFiles[k], merged.nextFiles[k]);
+            }
+            finalFilesToCommit = reconciled;
+            effectiveParentId = liveHead.commitId;
+            staging.dispose();
+            effectiveStaging = null;
+            this._pushLog(`[${batchId}] 检测到编译期间有手动编辑，已自动三方合并保留你的修改`);
+        }
+
         // 无高风险 & 0 ERROR & 仍在同一聊天：自动晋升 StagingVault -> MainVault，生成新 Commit 与二进制快照
         const boundaryAnchor = computeFloorBoundaryAnchor(messages, compiledThrough);
         const commit = await this.vcs.createCommit({
             vaultId: head.vaultId,
-            parentId: head.commitId,
+            parentId: effectiveParentId,
             chatId: targetChatId,
-            filesMap: merged.nextFiles,
+            filesMap: finalFilesToCommit,
             floorRange: [startFloor, endFloor],
             compiledThrough,
             source,
             summary: `${batchId}：${(changeset.episode_summary || '增量编译入库').slice(0, 70)}`,
             changeset,
             boundaryAnchor,
-            stagingVault: staging,
+            stagingVault: effectiveStaging,
             activate: true
         });
 
@@ -994,10 +1015,52 @@ export class CompileJobQueue {
                     })
                 });
                 nextFiles[built.relPath] = built.markdown;
-                report.push({ relPath: built.relPath, startFloor: group.startFloor, endFloor: group.endFloor, episodes: group.episodes.length });
+                report.push({ relPath: built.relPath, startFloor: group.startFloor, endFloor: group.endFloor, episodes: group.episodes.length, summary: built.summary });
                 this.activeTaskProgress = Math.round(((gi + 1) / plan.readyGroups.length) * 100);
                 this._pushLog(`[整卷归档] F${group.startFloor}–F${group.endFloor} 已生成`);
             }
+            // 搭车整卷归档做一次低频宏观待办清理：对照本卷摘要批量核销或作废翻篇旧账，异常绝不阻断结卷
+            let arcCleanedLoops = 0;
+            try {
+                const ledger = loadOrBootstrapLedger(nextFiles);
+                const pendingLoops = (ledger.items || []).filter((x) => x.status === 'open' || x.status === 'progressed' || x.status === 'dormant');
+                if (pendingLoops.length > 0) {
+                    const combinedSummary = report.map((r) => `【F${r.startFloor}–F${r.endFloor}】\n${r.summary || ''}`).join('\n\n');
+                    const stContext = this.stContextProvider ? this.stContextProvider() : null;
+                    const auditMsgs = buildArcLoopAuditMessages({
+                        arcSummary: combinedSummary,
+                        arcRange: [report[0].startFloor, report[report.length - 1].endFloor],
+                        openLoops: pendingLoops,
+                        settings,
+                        stContext
+                    });
+                    const rawAudit = await chatCompletion({
+                        profile: extractProfile,
+                        apiKey,
+                        messages: auditMsgs,
+                        responseFormatJson: true,
+                        connectionMode: settings.api.connectionMode,
+                        stContext,
+                        useStProxy: settings.api.useStProxy,
+                        fetchImpl: this.fetchImpl
+                    });
+                    const auditDecisions = parseArcLoopAuditResult(rawAudit);
+                    if (auditDecisions.length > 0) {
+                        const applied = applyLoopAuditDecisions(ledger, auditDecisions, {
+                            floorRange: [report[0].startFloor, report[report.length - 1].endFloor]
+                        });
+                        arcCleanedLoops = applied.filter((x) => x.action === 'resolved' || x.action === 'expired').length;
+                        if (applied.length > 0) {
+                            nextFiles[LOOPS_LEDGER_PATH] = serializeLedger(ledger);
+                            syncLedgerToMarkdownFiles(ledger, nextFiles);
+                            this._pushLog(`[整卷归档] 宏观待办审计完成：清理 ${arcCleanedLoops} 条已完结/作废旧项`);
+                        }
+                    }
+                }
+            } catch (auditErr) {
+                this._pushLog(`[整卷归档] 宏观待办审计跳过（不影响结卷）：${auditErr?.message || auditErr}`);
+            }
+
             const commit = await this.vcs.createCommit({
                 vaultId: head.vaultId,
                 parentId: head.commitId,
@@ -1005,7 +1068,7 @@ export class CompileJobQueue {
                 floorRange: [report[0].startFloor, report[report.length - 1].endFloor],
                 compiledThrough: Number(head.compiledThrough || 0),
                 source: 'arc',
-                summary: `整卷归档：${report.map((r) => `F${r.startFloor}–F${r.endFloor}`).join('、')}`,
+                summary: `整卷归档：${report.map((r) => `F${r.startFloor}–F${r.endFloor}`).join('、')}${arcCleanedLoops ? `（清理 ${arcCleanedLoops} 条旧待办）` : ''}`,
                 activate: true
             });
             if (typeof this._onCommitPersisted === 'function') {

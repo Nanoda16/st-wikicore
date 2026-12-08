@@ -1447,15 +1447,22 @@ dialog.wc-item-modal .wc-title {
     padding-top: 10px;
 }
 
+.wc-section > .wc-disclosure:first-child {
+    border-top: none;
+    padding-top: 0;
+}
+
 .wc-disclosure > summary {
     cursor: pointer;
-    font-size: 13px;
-    font-weight: 500;
-    color: var(--wc-ink-muted);
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--wc-ink);
     list-style: none;
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
     min-height: 32px;
     user-select: none;
 }
@@ -1467,7 +1474,9 @@ dialog.wc-item-modal .wc-title {
 .wc-disclosure > summary::after {
     content: "展开";
     font-size: 12px;
-    opacity: 0.7;
+    font-weight: 500;
+    color: var(--wc-ink-muted);
+    flex-shrink: 0;
 }
 
 .wc-disclosure[open] > summary::after {
@@ -1479,6 +1488,128 @@ dialog.wc-item-modal .wc-title {
     display: flex;
     flex-direction: column;
     gap: 12px;
+}
+
+.wc-guide-status-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+}
+
+@media (max-width: 640px) {
+    .wc-guide-status-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}
+
+.wc-guide-status-item {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 5px;
+    padding: 10px;
+    border: 1px solid var(--wc-border);
+    border-radius: var(--wc-radius-sm);
+    background: var(--wc-surface-alt);
+}
+
+.wc-guide-status-item strong {
+    font-size: 13px;
+    line-height: 1.35;
+}
+
+.wc-guide-lead {
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.7;
+    color: var(--wc-ink-muted);
+}
+
+.wc-guide-steps {
+    margin: 0;
+    padding-left: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    font-size: 13px;
+    line-height: 1.7;
+}
+
+.wc-guide-cards {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.wc-guide-card {
+    padding: 10px 12px;
+    border-left: 2px solid var(--wc-border-strong);
+    background: var(--wc-surface-alt);
+    border-radius: 0 var(--wc-radius-sm) var(--wc-radius-sm) 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.wc-guide-card strong {
+    font-size: 13px;
+}
+
+.wc-guide-card p {
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.65;
+    color: var(--wc-ink-muted);
+}
+
+.wc-guide-faq-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    font-size: 13px;
+    line-height: 1.65;
+}
+
+.wc-agent-ctx-meter {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 3px;
+    color: var(--wc-ink-muted);
+}
+
+.wc-agent-ctx-bar {
+    width: 112px;
+    height: 4px;
+    border-radius: 99px;
+    background: var(--wc-border);
+    overflow: hidden;
+}
+
+.wc-agent-ctx-fill {
+    height: 100%;
+    border-radius: 99px;
+    background: var(--wc-ink);
+    transition: width 180ms ease;
+}
+
+.wc-agent-ctx-fill.is-warn {
+    background: #d97706;
+}
+
+.wc-agent-ctx-fill.is-danger {
+    background: #dc2626;
+}
+
+.wc-agent-settings-drawer {
+    margin-top: 8px;
+    padding: 10px 12px;
+    border: 1px solid var(--wc-border);
+    border-radius: var(--wc-radius-sm);
+    background: var(--wc-surface-alt);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
 }
 
 .wc-maint-list {

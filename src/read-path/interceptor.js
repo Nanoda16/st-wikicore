@@ -341,6 +341,7 @@ export class ReadPipeline {
             });
             decisionInfo = {
                 mode: decisionCfg.mode,
+                protocol: routeRes.protocol || decisionCfg.protocol || 'openai_chat',
                 triggered: Boolean(routeRes.triggered),
                 fromCache: Boolean(routeRes.fromCache),
                 degraded: Boolean(routeRes.degraded),
@@ -348,13 +349,18 @@ export class ReadPipeline {
                 gateReasons: gateRes.reasons || [],
                 model: routeRes.model || '',
                 pickPageIds: routeRes.pickPageIds || [],
+                pickScores: routeRes.pickScores || {},
                 expandTerms: routeRes.expandTerms || [],
                 rawFloors: routeRes.rawFloors || [],
                 error: routeRes.error || ''
             };
             // 本地代码掌握最终排序与预算权：pick 进入 Tier 2，expand 立刻回喂本地 WASM 二次检索
             for (const pid of routeRes.pickPageIds || []) {
-                addCandidate(pid, 2, '决策模型指名', 0.88);
+                const prob = Number(routeRes.pickScores?.[pid] || 0);
+                const label = routeRes.protocol === 'gemini_decisions' && prob > 0
+                    ? `Gemini Decisions(${(prob * 100).toFixed(0)}%)`
+                    : '决策模型指名';
+                addCandidate(pid, 2, label, prob > 0 ? Math.max(0.85, prob) : 0.88);
             }
             for (const term of routeRes.expandTerms || []) {
                 const expRes = main.search(term, Math.max(3, topK), { exclude_categories: ['_meta'] });

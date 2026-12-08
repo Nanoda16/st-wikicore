@@ -140,11 +140,15 @@ export function resolveAutoHideKeepFloors(settings) {
     return Number.isFinite(fallback) && fallback >= 0 ? fallback : 4;
 }
 
-/** 归类 API Profile 用途：'embedding' | 'chat'（兼容未显式写 kind 的历史配置）。 */
+/** 归类 API Profile 用途：'embedding' | 'decision' | 'chat'（兼容未显式写 kind 的历史配置）。 */
 export function classifyApiProfile(profile, activeProfiles = {}) {
     if (!profile) return 'chat';
     if (profile.kind === 'embedding') return 'embedding';
+    if (profile.kind === 'decision' || profile.protocol === 'gemini_decisions') return 'decision';
     if (profile.kind === 'chat') return 'chat';
+    if (/(?:^|[\/_-])gemini-decision/i.test(String(profile.model || '')) || /\/decisions$/i.test(String(profile.baseUrl || ''))) {
+        return 'decision';
+    }
     if (
         activeProfiles?.embedding === profile.id
         && activeProfiles?.extract !== profile.id
@@ -333,9 +337,15 @@ export function createDefaultSettings() {
             }
         },
 
-        // 6. Wiki 维护助手（Agent）：权限 readonly=只读核查 | ask=改前问我 | auto=自动修改
+        // 6. Wiki 维护助手（Agent）：权限、步数上限、上下文预算与自动压缩、独立模型选择
         agent: {
-            permission: 'ask'
+            permission: 'ask', // 'readonly' | 'ask' | 'auto'
+            maxRounds: 32,
+            contextBudgetTokens: 32000,
+            autoCompact: true,
+            autoCompactThreshold: 0.8,
+            keepRecentMessages: 8,
+            profileId: '' // '' 跟随主力对话接口，也可单独指定模型
         },
 
         // 7. 审核风控策略

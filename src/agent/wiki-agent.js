@@ -4,9 +4,11 @@
 // 权限分三档（settings.agent.permission）：readonly / ask / auto，所有写入走独立 commit 可回滚。
 
 import { parsePageMarkdown, serializePageMarkdown, isPageLocked } from '../engine/markdown-ast.js';
+import { estimateTokens } from '../read-path/view-renderer.js';
 
 export const AGENT_PERMISSIONS = Object.freeze(['readonly', 'ask', 'auto']);
-export const AGENT_MAX_TOOL_ROUNDS = 16;
+export const AGENT_MAX_TOOL_ROUNDS = 32;
+export const AGENT_DEFAULT_CONTEXT_BUDGET = 32000;
 const TOOL_RESULT_BUDGET = 7000;
 const PAGE_READ_BUDGET = 7000;
 
@@ -384,41 +386,210 @@ return { error: `未知写入工具：${tool}`};
 }
 
 /**
-* 跑一轮用户消息：组装上下文 → 模型/工具多轮循环 → 返回 {reply, activities}。
-* callModel(messages) -> Promise<string> 由宿主注入（绑定副模型 profile）。
-* session.messages 是可变数组，本函数会往里追加 user/assistant/tool 记录。
+* 跑一轮用户消息：组装上下文 → 可选自动压缩 → 模型/工具多轮循环 → 返回 {reply, activities, hitMaxRounds, aborted, compactedCount}。
+* callModel(messages, { signal }) -> Promise<string> 由宿主注入。
 */
-export async function runAgentTurn({ session, userText, callModel, tools, onActivity = null, maxRounds = AGENT_MAX_TOOL_ROUNDS}) {
-session.messages.push({ role: 'user', content: String(userText || ''), ts: Date.now()});
-const activities = [];
-const note = (text) => {
-activities.push(text);
-if (onActivity) { try { onActivity(text);} catch { /* UI 回调不影响主流程 */}}
-};
-for (let round = 0; round < maxRounds; round++) {
-const messages = buildAgentMessages(session);
-const raw = await callModel(messages);
-const call = parseAgentToolCall(raw);
-if (!call) {
-const reply = String(raw || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim() || '（助手没有返回内容）';
-session.messages.push({ role: 'assistant', content: reply, ts: Date.now()});
-return { reply, activities};
+export async function runAgentTurn({
+    session,
+    userText,
+    callModel,
+    tools,
+    onActivity = null,
+    maxRounds = AGENT_MAX_TOOL_ROUNDS,
+    contextBudgetTokens = AGENT_DEFAULT_CONTEXT_BUDGET,
+    autoCompact = false,
+    autoCompactThreshold = 0.8,
+    keepRecentMessages = 8,
+    signal = null
+}) {
+    session.messages.push({ role: 'user', content: String(userText || ''), ts: Date.now() });
+    const activities = [];
+    const safeMaxRounds = Math.max(1, Math.min(120, Math.floor(Number(maxRounds) || AGENT_MAX_TOOL_ROUNDS)));
+    let compactedCount = 0;
+    const note = (text) => {
+        activities.push(text);
+        if (onActivity) { try { onActivity(text); } catch { /* UI 回调不影响主流程 */ } }
+    };
+
+    for (let round = 0; round < safeMaxRounds; round++) {
+        if (signal?.aborted) {
+            const reply = '已按你的要求停止本轮核查，前面查到的内容已保留在当前会话中。';
+            session.messages.push({ role: 'assistant', content: reply, ts: Date.now() });
+            return { reply, activities, hitMaxRounds: false, aborted: true, compactedCount };
+        }
+
+        // 达到阈值时自动压缩早期上下文，防止多轮 read_page/read_raw 撑爆窗口
+        if (autoCompact && contextBudgetTokens > 0) {
+            const stat = estimateAgentContext(session, contextBudgetTokens);
+            if (stat.tokens >= Math.round(contextBudgetTokens * autoCompactThreshold) && session.messages.length > keepRecentMessages + 2) {
+                note(`上下文已达 ${stat.percent}%（${stat.tokens} tok），正在自动压缩早期记录…`);
+                const cRes = await compactAgentSession({
+                    session,
+                    callModel,
+                    keepRecent: keepRecentMessages,
+                    signal
+                });
+                if (cRes.compacted) {
+                    compactedCount++;
+                    note(`已自动压缩上下文：${cRes.beforeTokens} → ${cRes.afterTokens} tok`);
+                }
+            }
+        }
+
+        const messages = buildAgentMessages(session);
+        note(`第 ${round + 1}/${safeMaxRounds} 步 · 思考下一步动作…`);
+        const raw = await callModel(messages, { signal });
+        const call = parseAgentToolCall(raw);
+        if (!call) {
+            const reply = String(raw || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim() || '（助手没有返回内容）';
+            session.messages.push({ role: 'assistant', content: reply, ts: Date.now() });
+            return { reply, activities, hitMaxRounds: false, aborted: false, compactedCount };
+        }
+        note(`第 ${round + 1}/${safeMaxRounds} 步 · 调用工具 ${call.tool}`);
+        const result = await tools.run(call.tool, call.args || {});
+        session.messages.push({
+            role: 'tool',
+            content: result.text,
+            tool: call.tool,
+            callJson: JSON.stringify({ tool: call.tool, args: call.args || {} }),
+            pending: result.pending || null,
+            ts: Date.now()
+        });
+        note(result.ok
+            ? `第 ${round + 1}/${safeMaxRounds} 步 · 工具 ${call.tool} 完成`
+            : `第 ${round + 1}/${safeMaxRounds} 步 · 工具 ${call.tool} 未成功：${result.text.slice(0, 60)}`);
+    }
+
+    const reply = `已达到单轮工具上限（${safeMaxRounds} 步），暂时停下来等你确认。前面查到的内容都已保存在会话里，点「接着继续」可无缝续跑，或去右上角「助手设置」调大单轮步数上限。`;
+    session.messages.push({ role: 'assistant', content: reply, ts: Date.now() });
+    return { reply, activities, hitMaxRounds: true, aborted: false, compactedCount };
 }
-note(`调用工具 ${call.tool}`);
-const result = await tools.run(call.tool, call.args || {});
-session.messages.push({
-role: 'tool',
-content: result.text,
-tool: call.tool,
-callJson: JSON.stringify({ tool: call.tool, args: call.args || {} }),
-pending: result.pending || null,
-ts: Date.now()
-});
-note(result.ok? `工具 ${call.tool} 完成`: `工具 ${call.tool} 未成功：${result.text.slice(0, 60)}`);
+
+/** 估算当前 Agent 会话的字符数、Token 数与预算占比。 */
+export function estimateAgentContext(session, budgetTokens = AGENT_DEFAULT_CONTEXT_BUDGET) {
+    const chars = agentContextChars(session);
+    let tokens = estimateTokens(AGENT_SYSTEM_PROMPT);
+    let toolCount = 0;
+    const msgs = session?.messages || [];
+    for (const m of msgs) {
+        if (m.role === 'tool') {
+            toolCount++;
+            tokens += estimateTokens(m.callJson || '') + estimateTokens(m.content || '') + 8;
+        } else {
+            tokens += estimateTokens(m.content || '') + 6;
+        }
+    }
+    const safeBudget = Math.max(2000, Number(budgetTokens) || AGENT_DEFAULT_CONTEXT_BUDGET);
+    const percent = Math.min(999, Math.round((tokens / safeBudget) * 100));
+    return {
+        chars,
+        tokens,
+        budgetTokens: safeBudget,
+        percent,
+        messageCount: msgs.length,
+        toolCount
+    };
 }
-const reply = '这一轮查/改的步骤有点多，我先停下来。已经查到的内容都在会话里了，你可以让我接着继续。';
-session.messages.push({ role: 'assistant', content: reply, ts: Date.now()});
-return { reply, activities};
+
+function buildLocalFallbackSummary(olderMessages = []) {
+    const lines = [];
+    for (const m of olderMessages) {
+        if (m.role === 'user') {
+            lines.push(`- 用户指令：${String(m.content || '').replace(/\s+/g, ' ').trim().slice(0, 140)}`);
+        } else if (m.role === 'assistant') {
+            lines.push(`- 助手结论：${String(m.content || '').replace(/\s+/g, ' ').trim().slice(0, 160)}`);
+        } else if (m.role === 'tool') {
+            const head = String(m.content || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+            lines.push(`- 工具 ${m.tool || 'tool'}：${head}`);
+        }
+    }
+    return `【上下文压缩摘要（本地脱水）】\n以下为更早 ${olderMessages.length} 条核查记录的精简备忘：\n${lines.slice(-24).join('\n')}`;
+}
+
+/**
+* 压缩维护助手早期会话上下文：保留最近 keepRecent 条消息原样不动，
+* 将更早的冗长工具返回与对话压成 1 条紧凑工作摘要（优先调模型提炼，失败或无模型时走本地确定性脱水）。
+*/
+export async function compactAgentSession({
+    session,
+    callModel = null,
+    keepRecent = 8,
+    signal = null
+} = {}) {
+    if (!session || !Array.isArray(session.messages)) {
+        return { compacted: false, reason: '会话为空', beforeTokens: 0, afterTokens: 0 };
+    }
+    const beforeStat = estimateAgentContext(session);
+    const keep = Math.max(2, Math.floor(Number(keepRecent) || 8));
+
+    if (session.messages.length <= keep) {
+        let trimmed = false;
+        for (let i = 0; i < session.messages.length - 1; i++) {
+            const m = session.messages[i];
+            if (m.role === 'tool' && String(m.content || '').length > 600) {
+                const origLen = String(m.content).length;
+                m.content = `${String(m.content).slice(0, 500)}\n…（早期工具输出已压缩，原文共 ${origLen} 字）`;
+                trimmed = true;
+            }
+        }
+        const afterStat = estimateAgentContext(session);
+        return {
+            compacted: trimmed,
+            mode: 'trim-tools',
+            beforeTokens: beforeStat.tokens,
+            afterTokens: afterStat.tokens,
+            removedCount: 0
+        };
+    }
+
+    const cutIdx = session.messages.length - keep;
+    const older = session.messages.slice(0, cutIdx);
+    const recent = session.messages.slice(cutIdx);
+
+    let summaryText = '';
+    let mode = 'local';
+    if (typeof callModel === 'function') {
+        try {
+            const digest = older.map((m) => {
+                if (m.role === 'tool') {
+                    return `[工具 ${m.tool}] ${String(m.content || '').slice(0, 480)}`;
+                }
+                return `[${m.role}] ${String(m.content || '').slice(0, 600)}`;
+            }).join('\n').slice(0, 12000);
+            const compactPrompt = [
+                {
+                    role: 'system',
+                    content: '你是维护助手的上下文压缩器。请把以下早期核查与工具调用记录压缩成 300–500 字的紧凑中文工作备忘，务必保留：1. 用户的核心核查目标；2. 已经查明的事实与楼层依据 [Fxxx]；3. 已经修改落盘或待确认的页面与改动点；4. 尚未查完的剩余清单。只输出精简备忘正文，不加客套。'
+                },
+                { role: 'user', content: digest }
+            ];
+            const rawSum = await callModel(compactPrompt, { signal });
+            const cleanSum = String(rawSum || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+            if (cleanSum.length >= 20) {
+                summaryText = `【上下文压缩摘要】\n${cleanSum}`;
+                mode = 'llm';
+            }
+        } catch {
+            // 模型压缩失败时自动降级为本地确定性脱水，绝不阻断流程
+        }
+    }
+
+    if (!summaryText) {
+        summaryText = buildLocalFallbackSummary(older);
+    }
+
+    session.messages = [
+        { role: 'assistant', content: summaryText, compacted: true, ts: Date.now() },
+        ...recent
+    ];
+    const afterStat = estimateAgentContext(session);
+    return {
+        compacted: true,
+        mode,
+        beforeTokens: beforeStat.tokens,
+        afterTokens: afterStat.tokens,
+        removedCount: older.length
+    };
 }
 
 /** 组装发给模型的 messages：系统提示 + 会话历史（还原 assistant 工具调用并严格保持 user/assistant 交替）。 */

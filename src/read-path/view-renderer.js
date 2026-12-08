@@ -311,12 +311,13 @@ export function selectFactsForInjection(bullets, {
     const mainScored = mainList.map((b, idx) => scoreBullet(b, idx, mainList.length, false));
     const arcScored = arcList.map((b, idx) => scoreBullet(b, idx, arcList.length, true));
 
-    // 盘点/历史回溯查询自适应扩容：高相关条目多于常规上限时动态释放更多名额
+    // 盘点/历史回溯查询自适应扩容：高相关条目多于常规上限时动态释放更多名额，绝不反向截断用户设定的大上限
     const strongHitThreshold = 2.6;
     const strongHitsCount = mainScored.filter((x) => x.primaryTopicScore >= strongHitThreshold).length
         + arcScored.filter((x) => x.primaryTopicScore >= strongHitThreshold).length;
+    const retroCap = Math.max(24, maxFacts * 2);
     const effectiveMaxFacts = retrospective && strongHitsCount > maxFacts
-        ? Math.min(24, Math.max(maxFacts * 2, Math.min(strongHitsCount + 2, 22)))
+        ? Math.min(retroCap, Math.max(maxFacts * 2, strongHitsCount + 2))
         : maxFacts;
 
     // 1. 从归档页捞取高相关古早事实（必须明确命中本轮关键词，避免平时塞进无关旧账）
@@ -517,12 +518,14 @@ export function assembleInjectionBlocks({
         : '';
     const pinnedTokens = estimateTokens(pinnedText);
 
-    // 2. 动态召回块（按预算截断）
+    // 2. 动态召回块（按预算截断，并记录被截断/挤掉的条目便于透视镜诊断）
     const includedEntries = [];
+    const droppedEntries = [];
     let usedRecallTokens = estimateTokens(instruction) + 24;
     const recallBodyParts = [];
 
-    for (const entry of recalledEntries) {
+    for (let i = 0; i < recalledEntries.length; i++) {
+        const entry = recalledEntries[i];
         const rendered = entry.renderedText;
         if (!rendered) continue;
         const tok = estimateTokens(rendered);
@@ -531,13 +534,31 @@ export function assembleInjectionBlocks({
             if (remaining >= 120) {
                 const clipped = truncateByTokens(rendered, remaining);
                 recallBodyParts.push(clipped);
-                includedEntries.push({ ...entry, tokens: estimateTokens(clipped), truncated: true });
+                includedEntries.push({
+                    ...entry,
+                    tokens: estimateTokens(clipped),
+                    truncated: true,
+                    truncatedBy: 'recallBudget'
+                });
                 usedRecallTokens += estimateTokens(clipped);
+            } else {
+                droppedEntries.push({ ...entry, tokens: tok, droppedBy: 'recallBudget' });
+            }
+            for (let j = i + 1; j < recalledEntries.length; j++) {
+                const rest = recalledEntries[j];
+                if (rest?.renderedText) {
+                    droppedEntries.push({ ...rest, tokens: estimateTokens(rest.renderedText), droppedBy: 'recallBudget' });
+                }
             }
             break;
         }
         recallBodyParts.push(rendered);
-        includedEntries.push({ ...entry, tokens: tok, truncated: false });
+        includedEntries.push({
+            ...entry,
+            tokens: tok,
+            truncated: Boolean(entry.charBudgetTruncated),
+            truncatedBy: entry.charBudgetTruncated ? 'charTokenBudget' : ''
+        });
         usedRecallTokens += tok;
     }
 
@@ -557,6 +578,7 @@ export function assembleInjectionBlocks({
         recallText,
         recallTokens,
         includedEntries,
+        droppedEntries,
         totalTokens: pinnedTokens + recallTokens
     };
 }

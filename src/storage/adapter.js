@@ -7,11 +7,12 @@ export const TABLES = Object.freeze([
     'commits',
     'snapshots',
     'jobs_reviews',
-    'agent_sessions'
+    'agent_sessions',
+    'embeddings'
 ]);
 
 const DB_NAME = 'st_wikicore_v1';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 
 function u8ToBase64(u8) {
     if (typeof Buffer !== 'undefined') {

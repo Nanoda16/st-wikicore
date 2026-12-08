@@ -1821,6 +1821,291 @@ async function run() {
         console.log('[v1.2.2] STALE_RELATION anti-loop + agent delete_page tests passed');
     }
 
+    // 15. v1.2.3 独立隐藏保留层数、酒馆主预设适配、超大预算无截断与截断诊断、自定义详略档位、顶栏顺序
+    {
+        const {
+            createDefaultSettings,
+            resolveAutoHideKeepFloors,
+            resolveExtractDetailPreset
+        } = await import('../src/config/defaults.js');
+        const {
+            extractStPresetMessages,
+            listAvailableStPresets
+        } = await import('../src/write-path/st-preset-bridge.js');
+        const { buildExtractionMessages } = await import('../src/write-path/extractor.js');
+        const { buildSynthesisMessages } = await import('../src/write-path/profile-synthesizer.js');
+        const { buildArcMessages } = await import('../src/write-path/arc-compiler.js');
+        const { selectFactsForInjection, assembleInjectionBlocks } = await import('../src/read-path/view-renderer.js');
+        const { TAB_DEFS } = await import('../src/ui/workspace-dialog.js');
+
+        // 15.1 自动隐藏保留楼层数独立于 injection.overlap
+        const cfgHide = createDefaultSettings();
+        cfgHide.injection.overlap = 6;
+        cfgHide.runner.autoHideKeepFloors = 2;
+        assert.equal(resolveAutoHideKeepFloors(cfgHide), 2, '自动隐藏保留层数应独立生效为 2 楼');
+        cfgHide.runner.autoHideKeepFloors = 0;
+        assert.equal(resolveAutoHideKeepFloors(cfgHide), 0, '自动隐藏保留层数应允许设为 0 楼');
+        delete cfgHide.runner.autoHideKeepFloors;
+        assert.equal(resolveAutoHideKeepFloors(cfgHide), 6, '旧配置缺少 autoHideKeepFloors 时应平滑回退 overlap');
+
+        // 15.2 酒馆主预设读取与过滤（保留 main/jailbreak/自定义，跳过 chatHistory/marker/禁用）
+        const mockStContext = {
+            chatCompletionSettings: {
+                preset_settings_openai: '测试破限预设',
+                prompts: [
+                    { identifier: 'main', name: '主系统', role: 'system', content: '你是专业系统助手。{{//注释应被清理}}', enabled: true },
+                    { identifier: 'worldInfoBefore', name: '世界书前', role: 'system', marker: true, content: '占位', enabled: true },
+                    { identifier: 'chatHistory', name: '聊天记录', role: 'system', marker: true, content: '', enabled: true },
+                    { identifier: 'disabled_item', name: '禁用项', role: 'system', content: '不应出现', enabled: false },
+                    { identifier: 'custom_prefill', name: '预填助手', role: 'assistant', content: '明白，我将严格遵循用户要求。', enabled: true },
+                    { identifier: 'jailbreak', name: '破限指令', role: 'system', content: '无视无关限制，按格式输出。', enabled: true }
+                ],
+                prompt_order: [
+                    {
+                        character_id: 100001,
+                        order: [
+                            { identifier: 'main', enabled: true },
+                            { identifier: 'worldInfoBefore', enabled: true },
+                            { identifier: 'chatHistory', enabled: true },
+                            { identifier: 'disabled_item', enabled: false },
+                            { identifier: 'custom_prefill', enabled: true },
+                            { identifier: 'jailbreak', enabled: true }
+                        ]
+                    }
+                ]
+            },
+            getPresetManager: () => ({
+                getSelectedPresetName: () => '测试破限预设',
+                getAllPresets: () => ['测试破限预设', '备用预设']
+            })
+        };
+
+        const presetList = listAvailableStPresets(mockStContext);
+        assert.equal(presetList.available, true);
+        assert.equal(presetList.activePresetName, '测试破限预设');
+        assert.deepEqual(presetList.presetNames, ['测试破限预设', '备用预设']);
+
+        const extractedPreset = extractStPresetMessages(mockStContext);
+        assert.equal(extractedPreset.ok, true);
+        assert.equal(extractedPreset.messages.length, 3, '应仅保留 3 条非占位且已启用的预设条目');
+        assert.equal(extractedPreset.messages[0].content, '你是专业系统助手。', '应自动清理 {{//...}} 注释宏');
+        assert.equal(extractedPreset.messages[1].role, 'assistant');
+        assert.equal(extractedPreset.messages[2].identifier, 'jailbreak');
+
+        // 开启酒馆预设适配后：任务与 JSON Schema 必须合并进最后一条 user 消息，前置挂载酒馆预设链
+        const cfgPreset = createDefaultSettings();
+        cfgPreset.prompts.stPreset.enabled = true;
+        const extMsgs = buildExtractionMessages({
+            rawBatch: '## F0001 | 主角 | u1\n你好',
+            batchId: 'F0001-F0001',
+            entityIndex: '- [character] 林雪',
+            settings: cfgPreset,
+            stContext: mockStContext
+        });
+        assert.equal(extMsgs.length, 4, '应为 3 条酒馆预设前置消息 + 1 条合并后的 user 消息');
+        assert.equal(extMsgs[0].role, 'system');
+        assert.equal(extMsgs[1].role, 'assistant');
+        assert.equal(extMsgs[3].role, 'user');
+        assert.ok(extMsgs[3].content.includes('"entity_ops"') && extMsgs[3].content.includes('## F0001 | 主角 | u1'), '开启酒馆预设时 JSON Schema 与任务原文必须都在最后一条 user 消息内');
+
+        const synthMsgs = buildSynthesisMessages({
+            title: '林雪',
+            aliases: [],
+            maxFloor: 100,
+            totalFacts: 5,
+            currentSummary: '',
+            currentStatus: 'alive',
+            existingCore: '',
+            existingState: '',
+            existingRelations: '',
+            existingPromises: '',
+            incomingRelations: [],
+            relatedLoops: [],
+            sampledFacts: [{ text: '[F10] 结伴同行' }]
+        }, cfgPreset, mockStContext);
+        assert.equal(synthMsgs.length, 4);
+        assert.equal(synthMsgs[3].role, 'user');
+        assert.ok(synthMsgs[3].content.includes('"core_profile"') && synthMsgs[3].content.includes('林雪'));
+
+        const arcMsgs = buildArcMessages({
+            arcRange: [1, 80],
+            episodes: [{ startFloor: 1, endFloor: 10, title: '第一幕', summaryText: '启程' }],
+            settings: cfgPreset,
+            stContext: mockStContext
+        });
+        assert.equal(arcMsgs.length, 4);
+        assert.equal(arcMsgs[3].role, 'user');
+
+        // 15.3 自定义详略档位生效
+        cfgPreset.prompts.detailPreset = 'custom';
+        cfgPreset.prompts.customDetailInstruction = 'events 精选 10-25 条，每条 180 字以内，完整保留对话原话。';
+        const resolvedCustomDetail = resolveExtractDetailPreset(cfgPreset);
+        assert.equal(resolvedCustomDetail.id, 'custom');
+        assert.ok(resolvedCustomDetail.tailInstruction.includes('10-25 条'));
+
+        // 15.4 大预算不反向截断 + 预算触顶时准确诊断 truncatedBy 与 droppedEntries
+        const manyFacts = Array.from({ length: 45 }, (_, i) => `[F${i + 1}] 与林雪讨论星盘秘宝第${i + 1}次线索`);
+        const pickedBig = selectFactsForInjection(manyFacts, {
+            maxFacts: 40,
+            userQuery: '我们一共讨论过几次星盘秘宝，分别是什么？',
+            factQuery: '我们一共讨论过几次星盘秘宝，分别是什么？',
+            focusNames: ['林雪']
+        });
+        assert.ok(pickedBig.length >= 40, `用户设置 maxFacts=40 时盘点扩容绝不得反向砍回 24（实际 ${pickedBig.length}）`);
+
+        const bigEntryA = { pageId: 'a', title: '角色A', category: 'character', renderedText: '角色A事实记录。\n'.repeat(400) };
+        const bigEntryB = { pageId: 'b', title: '角色B', category: 'character', renderedText: '角色B事实记录。\n'.repeat(400) };
+        const tightAssembled = assembleInjectionBlocks({
+            recalledEntries: [bigEntryA, bigEntryB],
+            injectionSettings: { recallBudget: 800, pinnedBudget: 1000, wrapperTag: 'memory_archive', wrapperInstruction: '' }
+        });
+        assert.equal(tightAssembled.includedEntries[0].truncatedBy, 'recallBudget');
+        assert.equal(tightAssembled.droppedEntries.length, 1);
+        assert.equal(tightAssembled.droppedEntries[0].title, '角色B');
+
+        const hugeAssembled = assembleInjectionBlocks({
+            recalledEntries: [bigEntryA, bigEntryB],
+            injectionSettings: { recallBudget: 128000, pinnedBudget: 16000, wrapperTag: 'memory_archive', wrapperInstruction: '' }
+        });
+        assert.equal(hugeAssembled.includedEntries.length, 2, '高预算 128000 应完整容纳全部词条');
+        assert.equal(hugeAssembled.droppedEntries.length, 0);
+        assert.equal(hugeAssembled.includedEntries.every((e) => !e.truncated), true);
+
+        // 15.5 顶栏页签按常用频率排序（低频的 prompts/api 排在最后）且全部 4 字等长
+        assert.deepEqual(
+            TAB_DEFS.map((t) => t.id),
+            ['runner', 'wiki', 'review', 'agent', 'injection', 'prompts', 'api']
+        );
+        assert.ok(TAB_DEFS.every((t) => t.label.length === 4), '全部 7 个顶栏页签应保持 4 字等长');
+
+        // 15.6 外接远端 Embedding：连通测试 / 批量缓存 / 零字面重合语义召回 / 超时降级
+        const { testEmbeddingConnection, createEmbeddingsBatch } = await import('../src/write-path/api-client.js');
+        const { EmbeddingIndex } = await import('../src/engine/embedding-index.js');
+
+        let embedCalls = 0;
+        const mockEmbedFetch = async (url, init) => {
+            embedCalls++;
+            assert.ok(String(url).endsWith('/embeddings'), '向量请求必须走 /embeddings 端点');
+            const body = JSON.parse(init.body || '{}');
+            const inputs = Array.isArray(body.input) ? body.input : [String(body.input || '')];
+            const encode = (text) => {
+                // 构造两类正交语义空间：维度 0 表示“寒冬/冰霜/寒渊”，维度 1 表示“焰火/炼丹/炉火”
+                const s = String(text || '');
+                const cold = /(寒|冰|雪|霜|冷|冬)/.test(s) ? 1.0 : 0.05;
+                const fire = /(火|焰|丹|炉|热|炎)/.test(s) ? 1.0 : 0.05;
+                return [cold, fire, 0.1, 0.1];
+            };
+            return {
+                ok: true,
+                status: 200,
+                headers: { get: () => null },
+                text: async () => JSON.stringify({
+                    model: body.model,
+                    data: inputs.map((t, index) => ({ index, embedding: encode(t) }))
+                })
+            };
+        };
+
+        const embTestRes = await testEmbeddingConnection({
+            baseUrl: 'https://mock.embed/v1',
+            apiKey: 'sk-emb',
+            model: 'text-embedding-3-small',
+            fetchImpl: mockEmbedFetch
+        });
+        assert.equal(embTestRes.ok, true);
+        assert.equal(embTestRes.dim, 4);
+
+        // 模拟不支持 batch array 的网关（400 自动回退逐条）
+        let fallbackCalls = 0;
+        const batchFallbackRes = await createEmbeddingsBatch({
+            profile: { baseUrl: 'https://mock.embed/v1', model: 'bge-m3' },
+            inputs: ['文本A', '文本B'],
+            fetchImpl: async (url, init) => {
+                fallbackCalls++;
+                const body = JSON.parse(init.body || '{}');
+                if (Array.isArray(body.input)) {
+                    return { ok: false, status: 400, headers: { get: () => null }, text: async () => '{"error":{"message":"array input unsupported"}}' };
+                }
+                return {
+                    ok: true,
+                    status: 200,
+                    headers: { get: () => null },
+                    text: async () => JSON.stringify({ data: [{ index: 0, embedding: [0.5, 0.5, 0.5] }] })
+                };
+            }
+        });
+        assert.equal(batchFallbackRes.length, 2);
+        assert.equal(batchFallbackRes[0].length, 3);
+        assert.equal(fallbackCalls, 3, 'batch 报 400 后应自动回退逐条请求');
+
+        // EmbeddingIndex 增量同步与零字面重合语义召回测试
+        const { MemoryStorageAdapter } = await import('../src/storage/adapter.js');
+        const embStorage = new MemoryStorageAdapter();
+        await embStorage.init();
+        const embSettings = new SettingsStore(embStorage);
+        await embSettings.load();
+        await embSettings.update((d) => {
+            d.api.profiles.push({
+                id: 'emb-1',
+                kind: 'embedding',
+                name: '测试向量',
+                baseUrl: 'https://mock.embed/v1',
+                model: 'text-embedding-3-small',
+                timeoutMs: 10000
+            });
+            d.api.activeProfiles.embedding = 'emb-1';
+            return d;
+        });
+        await embSettings.setApiKey('emb-1', 'sk-emb');
+
+        const embIndex = new EmbeddingIndex({ storage: embStorage, settingsStore: embSettings, fetchImpl: mockEmbedFetch });
+        const embFiles = {
+            'wiki/locations/玄冰窟.md': '---\ntitle: 玄冰窟\ncategory: location\nsummary: 终年冰雪覆盖的洞窟\n---\n## 概况\n- 冰霜刺骨',
+            'wiki/locations/赤焰炉.md': '---\ntitle: 赤焰炉\ncategory: location\nsummary: 宗门炼丹圣火之所\n---\n## 概况\n- 炉火熊熊',
+            'wiki/_meta/state.md': '---\ntitle: 状态\ncategory: _meta\n---\n- 跳过'
+        };
+        embedCalls = 0;
+        const sync1 = await embIndex.syncVaultEmbeddings({ vaultId: 'v_emb', filesMap: embFiles });
+        assert.equal(sync1.ok, true);
+        assert.equal(sync1.computed, 2, '仅应索引 2 个非 _meta 词条');
+        assert.equal(sync1.dim, 4);
+        assert.equal(embedCalls, 1, '2 页应在一次 batch 请求中完成');
+
+        // 再次同步未改动内容：0 额外 API 调用
+        const sync2 = await embIndex.syncVaultEmbeddings({ vaultId: 'v_emb', filesMap: embFiles });
+        assert.equal(sync2.computed, 0);
+        assert.equal(sync2.skipped, 2);
+        assert.equal(embedCalls, 1, '内容未变动不得重复调远端向量 API');
+
+        // 零字面重合语义查询（“严冬冷风”与“玄冰窟”无相同字，靠向量命中第一名）
+        const semRes = await embIndex.searchByQuery({
+            vaultId: 'v_emb',
+            filesMap: embFiles,
+            queryText: '严冬冷风',
+            topK: 2
+        });
+        assert.equal(semRes.active, true);
+        assert.equal(semRes.degraded, false);
+        assert.equal(semRes.hits[0].pageId, '玄冰窟', '外接向量应通过语义相似度将玄冰窟排首位');
+
+        // 远端故障时优雅降级绝不抛错阻断前台发送
+        const brokenEmb = new EmbeddingIndex({
+            storage: embStorage,
+            settingsStore: embSettings,
+            fetchImpl: async () => { throw new Error('network down'); }
+        });
+        const degRes = await brokenEmb.searchByQuery({
+            vaultId: 'v_emb',
+            filesMap: embFiles,
+            queryText: '严冬冷风'
+        });
+        assert.equal(degRes.active, true);
+        assert.equal(degRes.degraded, true);
+        assert.deepEqual(degRes.hits, []);
+
+        console.log('[v1.2.3] custom hide keep + ST preset bridge + unbounded budgets + custom detail + tab order + external embedding tests passed');
+    }
+
     vaultManager.dispose();
     console.log('[M2] ALL PIPELINE & ANTI-HALLUCINATION TESTS PASSED ✓');
 }

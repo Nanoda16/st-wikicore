@@ -23,6 +23,7 @@ import {
 } from '../engine/markdown-ast.js';
 import { repairTruncatedJson } from './extractor.js';
 import { VALID_ENTITY_STATUSES, canonicalStateField } from './merger.js';
+import { composeMessagesWithStPreset } from './st-preset-bridge.js';
 
 export const PROFILE_SYNTH_SYSTEM_PROMPT = `你是长线角色扮演知识库的人物档案整理官。
 基于该角色的历史事实、近期互动、他人对TA的最新关系记录与未回收伏笔，重写该角色截至最新楼层的综合画像。
@@ -292,7 +293,7 @@ export function collectCharacterSynthesisContext(relPath, files = {}, { headFact
     };
 }
 
-export function buildSynthesisMessages(ctx, settings = null) {
+export function buildSynthesisMessages(ctx, settings = null, stContext = null) {
     const customRules = (settings?.prompts?.customRules || '').trim();
     const userParts = [
         `请综合整理人物【${ctx.title}】的最新档案。别名：${ctx.aliases.join('、') || '无'}；最新楼层：F${ctx.maxFloor}；相关事实共 ${ctx.totalFacts} 条。`,
@@ -308,10 +309,13 @@ export function buildSynthesisMessages(ctx, settings = null) {
         `基于截至 F${ctx.maxFloor} 的全部依据输出单个合法 JSON 对象。`
     ].filter(Boolean);
 
-    return [
-        { role: 'system', content: PROFILE_SYNTH_SYSTEM_PROMPT },
-        { role: 'user', content: userParts.join('\n\n') }
-    ];
+    return composeMessagesWithStPreset({
+        baseSystemContent: PROFILE_SYNTH_SYSTEM_PROMPT,
+        userTaskContent: userParts.join('\n\n'),
+        settings,
+        stContext,
+        stage: 'synthesis'
+    });
 }
 
 export function parseSynthesisResult(rawText, fallbackMaxFloor = 0) {
@@ -436,10 +440,10 @@ export function applySynthesisToPage(oldMarkdown, synth, { maxFloor = 0 } = {}) 
 }
 
 /** 刷新单个角色画像（callModel 由调用方注入，便于生产与单测解耦）。 */
-export async function synthesizeCharacterProfile({ relPath, files, settings, callModel }) {
+export async function synthesizeCharacterProfile({ relPath, files, settings, callModel, stContext = null }) {
     if (typeof callModel !== 'function') throw new Error('缺少副模型调用函数');
     const ctx = collectCharacterSynthesisContext(relPath, files);
-    const messages = buildSynthesisMessages(ctx, settings);
+    const messages = buildSynthesisMessages(ctx, settings, stContext);
     const rawText = await callModel({ messages, context: ctx });
     const synth = parseSynthesisResult(rawText, ctx.maxFloor);
     const applied = applySynthesisToPage(files[relPath], synth, { maxFloor: ctx.maxFloor });

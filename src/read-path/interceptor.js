@@ -65,10 +65,11 @@ export function computeSteppedWindow(chatMessages, {
 }
 
 export class ReadPipeline {
-    constructor({ vaultManager, vcs, settingsStore, onStage = null }) {
+    constructor({ vaultManager, vcs, settingsStore, embeddingIndex = null, onStage = null }) {
         this.vaultManager = vaultManager;
         this.vcs = vcs;
         this.settingsStore = settingsStore;
+        this.embeddingIndex = embeddingIndex;
         this.aliasMatcher = new AliasMatcher();
         this.lastInspection = null;
         this._stageListener = typeof onStage === 'function' ? onStage : null;
@@ -218,7 +219,33 @@ export class ReadPipeline {
             }
         }
 
-        // 按优先级阶梯（点名 > 在场 > 混合检索）+ 同层人物重要度（core > major > minor）排序并截取 topK
+        // 路 3.5：可选外接远端 Embedding 语义向量补位（仅当用户在接口页绑定了远端向量模型时触发，4.5s 超时静默降级）
+        let embeddingInfo = { active: false, degraded: false, hitCount: 0, model: '', dim: 0 };
+        if (this.embeddingIndex?.isEnabled() && combinedQuery && head?.vaultId) {
+            const vecWeight = Math.max(0.1, Number(inj.vectorWeight ?? 0.6));
+            const embRes = await this.embeddingIndex.searchByQuery({
+                vaultId: head.vaultId,
+                filesMap: files,
+                queryText: userQuery || combinedQuery,
+                topK: topK * 2
+            });
+            embeddingInfo = {
+                active: Boolean(embRes.active),
+                degraded: Boolean(embRes.degraded),
+                needsWarmup: Boolean(embRes.needsWarmup),
+                hitCount: embRes.hits?.length || 0,
+                model: embRes.model || '',
+                dim: embRes.dim || 0,
+                error: embRes.error || ''
+            };
+            for (const eh of embRes.hits || []) {
+                const hitMeta = main.getPage(eh.pageId);
+                if (!hitMeta?.found || hitMeta.category === '_meta') continue;
+                addCandidate(eh.pageId, 3, `外接向量(${eh.similarity.toFixed(2)})`, eh.similarity * vecWeight);
+            }
+        }
+
+        // 按优先级阶梯（点名 > 在场 > 混合检索/外接向量）+ 同层人物重要度（core > major > minor）排序并截取 topK
         this._emitStage(onStage, 'assemble', { candidateCount: candidateMap.size });
         const ordered = Array.from(candidateMap.values())
             .sort((a, b) => {
@@ -239,17 +266,18 @@ export class ReadPipeline {
         // 跨角色卡片事实去重集合：同时召回多位同行角色时，同一条事实只在首位角色卡片注入一次，
         // 后续角色自动把 maxFacts 名额留给自己的独有事件，避免重复消耗 Token。
         const injectedFactKeys = new Set();
-        const recallBudgetTotal = Math.max(1000, Number(inj.recallBudget ?? 6000));
+        const recallBudgetTotal = Math.max(200, Number(inj.recallBudget ?? 6000));
         const recalledEntries = ordered.map((cand) => {
             const rawMd = files[cand.relPath] || '';
             const archiveRel = cand.category === 'character' && cand.relPath.endsWith('.md')
                 ? cand.relPath.replace(/\.md$/, '-archive.md')
                 : '';
             const archiveMd = archiveRel ? (files[archiveRel] || '') : '';
-            // 本轮亲口点名角色在触发盘点/历史回溯提问时，弹性放宽单页预算（上限不超过总召回预算 70%），防止精心捞出的历史条目被腰斩
+            // 本轮亲口点名角色在触发盘点/历史回溯提问时，弹性放宽单页预算（绝不低于用户已设的单页预算），防止精心捞出的历史条目被腰斩
             const isDirectFocus = directHitIds.has(cand.pageId);
+            const baseCharBudget = cand.charTokenBudget || 1600;
             const tokenBudgetOverride = (cand.category === 'character' && isDirectFocus && retrospectiveQuery)
-                ? Math.min(Math.round(recallBudgetTotal * 0.7), Math.max(cand.charTokenBudget || 1600, 4200))
+                ? Math.max(baseCharBudget, Math.min(Math.round(recallBudgetTotal * 0.7), Math.max(baseCharBudget, 4200)))
                 : 0;
             const renderedText = renderPageForInjection(rawMd, {
                 secretMode: inj.secretMode || 'gm',
@@ -263,8 +291,11 @@ export class ReadPipeline {
                 excludeFactKeys: injectedFactKeys,
                 tokenBudgetOverride
             });
+            const charBudgetTruncated = renderedText.endsWith('…（已按预算截断）');
             return {
                 ...cand,
+                charTokenBudget: tokenBudgetOverride || cand.charTokenBudget,
+                charBudgetTruncated,
                 renderedText
             };
         });
@@ -319,11 +350,15 @@ export class ReadPipeline {
             },
             pinnedText: assembled.pinnedText,
             pinnedTokens: assembled.pinnedTokens,
+            pinnedBudget: Number(inj.pinnedBudget ?? 3500),
             recallText: assembled.recallText,
             recallTokens: assembled.recallTokens,
+            recallBudget: recallBudgetTotal,
             totalInjectionTokens: assembled.totalTokens,
             estimatedContextTokens: windowInfo.windowTokens + assembled.totalTokens,
             hits: assembled.includedEntries.map(({ renderedText, ...rest }) => rest),
+            droppedHits: (assembled.droppedEntries || []).map(({ renderedText, ...rest }) => rest),
+            embeddingInfo,
             finalPromptPreview: [assembled.pinnedText, assembled.recallText].filter(Boolean).join('\n\n')
         };
 

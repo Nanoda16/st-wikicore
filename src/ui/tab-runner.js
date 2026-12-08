@@ -12,6 +12,7 @@ import {
 } from '../migrate/cold-start.js';
 import { showToast } from './workspace-dialog.js';
 import { totalFloors } from '../engine/floors.js';
+import { resolveAutoHideKeepFloors } from '../config/defaults.js';
 
 function esc(s) {
     return String(s ?? '')
@@ -279,6 +280,7 @@ export function createRunnerTab(app) {
         const defaultStart = userRangeStart ?? autoStart;
         const defaultEnd = userRangeEnd ?? autoEnd;
 
+        const hideKeepFloors = resolveAutoHideKeepFloors(settings);
         const compileSection = document.createElement('section');
         compileSection.className = 'wc-section';
         compileSection.innerHTML = `
@@ -305,25 +307,35 @@ export function createRunnerTab(app) {
                 </label>
                 <button type="button" class="wc-btn wc-btn-primary wc-range-go" id="wc-run-range-btn" ${qState.isRunning || !hasApi ? 'disabled' : ''}>执行编译</button>
             </div>
-            <label class="wc-check-row" style="min-height:36px;">
-                <input type="checkbox" id="wc-auto-hide-compiled" ${settings.runner.autoHideCompiledFloors !== false ? 'checked' : ''} />
-                <span>总结入库后自动隐藏已编译楼层（保留最近 ${Number(settings.injection?.overlap ?? 4)} 楼原文缓冲）</span>
-            </label>
+            <div class="wc-hide-config-box">
+                <label class="wc-check-row" style="min-height:36px;">
+                    <input type="checkbox" id="wc-auto-hide-compiled" ${settings.runner.autoHideCompiledFloors !== false ? 'checked' : ''} />
+                    <span>总结入库后自动隐藏已编译楼层</span>
+                </label>
+                <div class="wc-hide-keep-row">
+                    <label class="wc-label" for="wc-auto-hide-keep" style="white-space:nowrap;">隐藏时保留最近</label>
+                    <input class="wc-input wc-num-input-sm" type="number" id="wc-auto-hide-keep" min="0" step="1" value="${hideKeepFloors}" />
+                    <span class="wc-muted" style="white-space:nowrap;">楼不隐藏</span>
+                    <div class="wc-ref-chips" role="group" aria-label="隐藏保留楼层参考">
+                        ${[0, 2, 4, 6, 8].map((n) => `<button type="button" class="wc-ref-chip${hideKeepFloors === n ? ' is-active' : ''}" data-hide-keep-ref="${n}">${n} 楼</button>`).join('')}
+                    </div>
+                </div>
+            </div>
             <details class="wc-disclosure" id="wc-adv-details" ${showAdvanced ? 'open' : ''}>
                 <summary>高级调度参数与冷启动</summary>
                 <div class="wc-disclosure-body">
                     <div class="wc-grid-3">
                         <label class="wc-field">
                             <span class="wc-label">单批跨度 N</span>
-                            <input class="wc-input" type="number" id="wc-batch-size" min="2" max="100" value="${settings.runner.batchSize}" />
+                            <input class="wc-input" type="number" id="wc-batch-size" min="2" value="${settings.runner.batchSize}" />
                         </label>
                         <label class="wc-field">
                             <span class="wc-label">防重 Roll 缓冲</span>
-                            <input class="wc-input" type="number" id="wc-buffer-size" min="0" max="20" value="${settings.runner.bufferSize}" />
+                            <input class="wc-input" type="number" id="wc-buffer-size" min="0" value="${settings.runner.bufferSize}" />
                         </label>
                         <label class="wc-field">
                             <span class="wc-label">结卷幕数阈值</span>
-                            <input class="wc-input" type="number" id="wc-arc-remind" min="2" max="30" value="${settings.runner.arcRemindEpisodes}" />
+                            <input class="wc-input" type="number" id="wc-arc-remind" min="2" value="${settings.runner.arcRemindEpisodes}" />
                         </label>
                     </div>
                     <div class="wc-row" style="justify-content:space-between;">
@@ -421,6 +433,22 @@ export function createRunnerTab(app) {
             await app.settingsStore.setPath('runner.autoHideCompiledFloors', e.target.checked);
             showToast(e.target.checked ? '已开启：总结入库后自动隐藏已编译楼层' : '已关闭：编译后不再自动隐藏楼层');
         });
+        const hideKeepInput = compileSection.querySelector('#wc-auto-hide-keep');
+        const saveHideKeep = async (rawVal) => {
+            const parsed = Math.floor(Number(rawVal));
+            if (!Number.isFinite(parsed)) return;
+            const safeVal = Math.max(0, parsed);
+            hideKeepInput.value = String(safeVal);
+            compileSection.querySelectorAll('[data-hide-keep-ref]').forEach((btn) => {
+                btn.classList.toggle('is-active', Number(btn.dataset.hideKeepRef) === safeVal);
+            });
+            await app.settingsStore.setPath('runner.autoHideKeepFloors', safeVal);
+            showToast(`隐藏楼层保留数已设为最近 ${safeVal} 楼`);
+        };
+        hideKeepInput.addEventListener('change', () => saveHideKeep(hideKeepInput.value));
+        compileSection.querySelectorAll('[data-hide-keep-ref]').forEach((btn) => {
+            btn.addEventListener('click', () => saveHideKeep(btn.dataset.hideKeepRef));
+        });
         compileSection.querySelector('#wc-hide-compiled-now').addEventListener('click', async () => {
             const res = await app.jobQueue.hideCompiledFloorsNow();
             if (!res.ok) {
@@ -428,9 +456,10 @@ export function createRunnerTab(app) {
                 return;
             }
             if (res.hiddenCount === 0) {
-                showToast('已编译且超出缓冲的楼层均已处于隐藏状态');
+                showToast('已编译且超出保留层数的楼层均已处于隐藏状态');
             } else {
-                showToast(`已隐藏 ${res.hiddenCount} 楼（保留最近 ${res.overlap} 楼原文缓冲）`);
+                const kept = res.keepFloors ?? res.overlap ?? 0;
+                showToast(`已隐藏 ${res.hiddenCount} 楼（保留最近 ${kept} 楼不隐藏）`);
             }
         });
         compileSection.querySelector('#wc-unhide-plugin-btn').addEventListener('click', async () => {

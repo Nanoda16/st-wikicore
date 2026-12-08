@@ -21,16 +21,19 @@ const LOCK_SVG = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" st
 const UNLOCK_SVG = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="3.5" y="7" width="9" height="6.5" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 4.6-1.3"/></svg>`;
 
 const CATEGORIES = [
-    { id: 'all', label: '全部' },
-    { id: '_meta', label: '全局快照' },
+    { id: 'entities', label: '核心实体' },
     { id: 'character', label: '人物' },
+    { id: '_meta', label: '全局快照' },
     { id: 'location', label: '地点' },
     { id: 'faction', label: '势力' },
     { id: 'item', label: '物品' },
     { id: 'lore', label: '设定' },
     { id: 'episode', label: '幕与卷' },
-    { id: 'raw', label: '原始楼层' }
+    { id: 'raw', label: '原始楼层' },
+    { id: 'all', label: '全部' }
 ];
+
+const ENTITY_CATEGORIES = new Set(['character', '_meta', 'location', 'faction', 'item', 'lore']);
 
 const CATEGORY_ORDER = {
     character: 1,
@@ -135,16 +138,62 @@ function renderPreviewHtml(markdown) {
 }
 
 export function createWikiEditorTab(app) {
-    let activeCategory = 'all';
+    let activeCategory = 'entities';
     let searchQuery = '';
     let selectedRelPath = '';
     let editorMode = 'card'; // 'card' | 'source' | 'preview'
+    let mobileView = 'list'; // 窄屏/手机端两级视图：'list' | 'detail'
+    let savedListScrollTop = 0;
+    const navHistory = []; // 双链/反链跳转历史，支持原路返回
     let batchMode = false;
     const checkedPaths = new Set();
     const expandedSections = new Set();
     let floorDialog = null;
     let itemDialog = null;
     let floorShowRaw = false;
+
+    function getScrollHost(container) {
+        return container?.closest?.('.wc-body') || container?.parentElement || null;
+    }
+
+    function isCompactViewport() {
+        return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+            ? window.matchMedia('(max-width: 860px)').matches
+            : false;
+    }
+
+    function openDetailPage(container, targetRelPath, { pushHistory = false } = {}) {
+        if (!targetRelPath) return;
+        const scrollHost = getScrollHost(container);
+        if (mobileView === 'list' && scrollHost) {
+            savedListScrollTop = scrollHost.scrollTop || 0;
+        }
+        if (pushHistory && selectedRelPath && selectedRelPath !== targetRelPath) {
+            navHistory.push(selectedRelPath);
+            if (navHistory.length > 20) navHistory.shift();
+        }
+        selectedRelPath = targetRelPath;
+        mobileView = 'detail';
+        renderWikiEditor(container).then(() => {
+            const host = getScrollHost(container);
+            if (host && (isCompactViewport() || pushHistory)) {
+                host.scrollTop = 0;
+            }
+        });
+    }
+
+    function backToList(container) {
+        mobileView = 'list';
+        navHistory.length = 0;
+        renderWikiEditor(container).then(() => {
+            const host = getScrollHost(container);
+            if (host) {
+                requestAnimationFrame(() => {
+                    host.scrollTop = savedListScrollTop;
+                });
+            }
+        });
+    }
 
     function bindBackdropClose(dlg) {
         dlg.addEventListener('click', (e) => {
@@ -337,7 +386,7 @@ export function createWikiEditorTab(app) {
         app.syncStatus();
     }
 
-    return async function renderWikiEditor(container, payload = null) {
+    async function renderWikiEditor(container, payload = null) {
         const head = await app.vcs.getHeadCommit();
         const files = head ? await app.vcs.readTreeFiles(head.tree) : {};
         const main = app.vaultManager.mainVault;
@@ -347,15 +396,47 @@ export function createWikiEditorTab(app) {
             const pageInfo = main?.getPage(payload.pageId);
             if (pageInfo?.found && files[pageInfo.rel_path]) {
                 selectedRelPath = pageInfo.rel_path;
+                mobileView = 'detail';
             }
         }
 
-        // 组装列表条目（支持搜索与分类过滤）
+        // 组装分类计数与列表条目（支持搜索与分类过滤）
+        const allWikiPages = main ? main.listPages() : [];
+        const rawKeys = Object.keys(files).filter((p) => p.startsWith('raw/')).sort();
+        const catCounts = {
+            entities: 0,
+            character: 0,
+            _meta: 0,
+            location: 0,
+            faction: 0,
+            item: 0,
+            lore: 0,
+            episode: 0,
+            raw: rawKeys.length,
+            all: allWikiPages.length
+        };
+        for (const p of allWikiPages) {
+            if (ENTITY_CATEGORIES.has(p.category)) catCounts.entities++;
+            if (p.category === 'episode' || p.category === 'arc') {
+                catCounts.episode++;
+            } else if (p.category in catCounts) {
+                catCounts[p.category]++;
+            }
+        }
+        if (activeCategory === 'entities' && catCounts.entities === 0 && catCounts.all > 0) {
+            activeCategory = 'all';
+        }
+
+        const matchesCategory = (cat) => {
+            if (activeCategory === 'all') return true;
+            if (activeCategory === 'entities') return ENTITY_CATEGORIES.has(cat);
+            if (activeCategory === 'episode') return cat === 'episode' || cat === 'arc';
+            return cat === activeCategory;
+        };
+
         let listItems = [];
         if (activeCategory === 'raw') {
-            listItems = Object.keys(files)
-                .filter((p) => p.startsWith('raw/'))
-                .sort()
+            listItems = rawKeys
                 .map((relPath) => ({
                     relPath,
                     pageId: relPath,
@@ -369,25 +450,20 @@ export function createWikiEditorTab(app) {
                 listItems = listItems.filter((i) => i.title.toLowerCase().includes(q) || files[i.relPath].toLowerCase().includes(q));
             }
         } else if (searchQuery.trim() && main) {
-            const sr = main.search(searchQuery.trim(), 20, {});
+            const sr = main.search(searchQuery.trim(), 30, {});
             listItems = (sr.hits || [])
-                .filter((h) => activeCategory === 'all' || (activeCategory === 'episode' ? (h.category === 'episode' || h.category === 'arc') : h.category === activeCategory))
+                .filter((h) => matchesCategory(h.category))
                 .map((h) => ({
                     relPath: h.rel_path,
                     pageId: h.page_id,
                     title: h.title,
                     category: h.category,
                     summary: h.summary,
-                    scoreLabel: `BM25 ${h.bm25_score.toFixed(1)} · 图 ${h.graph_boost.toFixed(3)}`
+                    scoreLabel: `BM25 ${h.bm25_score.toFixed(1)}`
                 }));
         } else {
-            const pages = main ? main.listPages() : [];
-            listItems = pages
-                .filter((p) => {
-                    if (activeCategory === 'all') return true;
-                    if (activeCategory === 'episode') return p.category === 'episode' || p.category === 'arc';
-                    return p.category === activeCategory;
-                })
+            listItems = allWikiPages
+                .filter((p) => matchesCategory(p.category))
                 .sort((a, b) => {
                     const oa = CATEGORY_ORDER[a.category] ?? 9;
                     const ob = CATEGORY_ORDER[b.category] ?? 9;
@@ -406,23 +482,37 @@ export function createWikiEditorTab(app) {
 
         if (!selectedRelPath || !(selectedRelPath in files)) {
             selectedRelPath = listItems[0]?.relPath || Object.keys(files).find((k) => k.startsWith('wiki/')) || '';
+            if (!selectedRelPath) mobileView = 'list';
         }
+
+        const activeCatLabel = CATEGORIES.find((c) => c.id === activeCategory)?.label || '全部';
+        const curListIdx = listItems.findIndex((i) => i.relPath === selectedRelPath);
+        const prevItem = curListIdx > 0 ? listItems[curListIdx - 1] : null;
+        const nextItem = curListIdx >= 0 && curListIdx + 1 < listItems.length ? listItems[curListIdx + 1] : null;
 
         container.innerHTML = '';
 
+        // 外层包裹：窄屏时按 list / detail 两级切换，彻底消除嵌套滚动与误触切换词条
+        const rootWrap = document.createElement('div');
+        rootWrap.className = 'wc-wiki-shell';
+        rootWrap.dataset.mobileView = (mobileView === 'detail' && selectedRelPath && !batchMode) ? 'detail' : 'list';
+
         // 顶部分类筛选 + 实时搜索 + 新建词条
         const topBar = document.createElement('div');
-        topBar.className = 'wc-section';
+        topBar.className = 'wc-section wc-wiki-topbar';
         topBar.innerHTML = `
             <div class="wc-row">
-                <input class="wc-input wc-grow" type="search" id="wc-wiki-search" placeholder="混合检索词条 / 别名 / 剧情关键词（直连 wikicore.wasm）" value="${esc(searchQuery)}" />
+                <input class="wc-input wc-grow" type="search" id="wc-wiki-search" placeholder="检索词条 / 别名 / 剧情关键词（直连 wikicore.wasm）" value="${esc(searchQuery)}" />
                 <button type="button" class="wc-btn wc-btn-primary" id="wc-new-page-btn">新建词条</button>
                 <button type="button" class="wc-btn" id="wc-batch-mode-btn" aria-pressed="${batchMode}">${batchMode ? '退出批量' : '批量管理'}</button>
                 <button type="button" class="wc-btn" id="wc-synth-profiles-btn">刷新画像</button>
                 <button type="button" class="wc-btn wc-btn-danger" id="wc-wipe-btn">全量清理</button>
             </div>
             <div class="wc-chip-bar" role="group" aria-label="词条分类筛选">
-                ${CATEGORIES.map((c) => `<button type="button" class="wc-chip" data-cat="${c.id}" aria-pressed="${activeCategory === c.id}">${c.label}</button>`).join('')}
+                ${CATEGORIES.map((c) => {
+                    const cnt = catCounts[c.id] ?? 0;
+                    return `<button type="button" class="wc-chip" data-cat="${c.id}" aria-pressed="${activeCategory === c.id}">${c.label} <span class="wc-chip-count">${cnt}</span></button>`;
+                }).join('')}
             </div>
         `;
         const searchInput = topBar.querySelector('#wc-wiki-search');
@@ -438,6 +528,8 @@ export function createWikiEditorTab(app) {
         topBar.querySelectorAll('[data-cat]').forEach((btn) => {
             btn.addEventListener('click', () => {
                 activeCategory = btn.dataset.cat;
+                mobileView = 'list';
+                savedListScrollTop = 0;
                 renderWikiEditor(container);
             });
         });
@@ -453,9 +545,8 @@ export function createWikiEditorTab(app) {
                 : createGenericEntityTemplate({ title: name.trim(), category: cleanCat, summary: '手动创建词条' });
             const nextFiles = { ...files, [rel]: md };
             await saveManualEdit(nextFiles, `新建词条：${name.trim()}`);
-            selectedRelPath = rel;
             showToast(`已创建词条：${name.trim()}`);
-            renderWikiEditor(container);
+            openDetailPage(container, rel);
         });
         topBar.querySelector('#wc-synth-profiles-btn').addEventListener('click', async () => {
             try {
@@ -474,6 +565,7 @@ export function createWikiEditorTab(app) {
         });
         topBar.querySelector('#wc-batch-mode-btn').addEventListener('click', () => {
             batchMode = !batchMode;
+            if (batchMode) mobileView = 'list';
             if (!batchMode) checkedPaths.clear();
             renderWikiEditor(container);
         });
@@ -497,11 +589,12 @@ export function createWikiEditorTab(app) {
             checkedPaths.clear();
             batchMode = false;
             selectedRelPath = '';
+            mobileView = 'list';
             await app.syncStatus();
             showToast('Wiki 已全量清理，编译进度已归零，可以从第 1 楼重新编译');
             renderWikiEditor(container);
         });
-        container.appendChild(topBar);
+        rootWrap.appendChild(topBar);
 
         // 批量管理工具条（仅批量模式显示）
         if (batchMode) {
@@ -540,33 +633,38 @@ export function createWikiEditorTab(app) {
                 showToast(`已批量删除 ${targets.length} 条`);
                 renderWikiEditor(container);
             });
-            container.appendChild(batchBar);
+            rootWrap.appendChild(batchBar);
         }
 
-        // 主双栏区域
+        // 主双栏区域（宽屏左右并排 + 左栏吸顶；窄屏自动两级切换：目录页 ⇄ 详情页）
         const layout = document.createElement('div');
         layout.className = 'wc-wiki-layout';
 
-        // 左栏：1px 细线词条列表
+        // 左栏：1px 细线词条列表（摘要单行省略，手机端无内部嵌套滚动条）
         const sidebar = document.createElement('aside');
         sidebar.className = 'wc-wiki-sidebar';
         sidebar.innerHTML = `
             <div class="wc-section-head">
-                <span class="wc-section-title">词条目录 (${listItems.length})</span>
+                <span class="wc-section-title">${esc(activeCatLabel)} (${listItems.length})</span>
+                ${!batchMode && selectedRelPath ? '<button type="button" class="wc-btn wc-btn-sm wc-mobile-only" id="wc-mobile-resume-detail">继续阅读当前页 ›</button>' : ''}
             </div>
-            <div class="wc-list" style="max-height:520px;overflow-y:auto;">
+            <div class="wc-list wc-wiki-dir-list">
                 ${listItems.map((item) => `
-                    <div class="wc-list-row wc-list-row-clickable ${item.relPath === selectedRelPath ? 'wc-list-row-active' : ''}" data-select-path="${esc(item.relPath)}">
+                    <div class="wc-list-row wc-list-row-clickable wc-wiki-dir-item ${item.relPath === selectedRelPath ? 'wc-list-row-active' : ''}" data-select-path="${esc(item.relPath)}">
                         ${batchMode ? `<input type="checkbox" data-batch-check="${esc(item.relPath)}" ${checkedPaths.has(item.relPath) ? 'checked' : ''} style="width:18px;height:18px;flex:none;" aria-label="选择 ${esc(item.title)}" />` : ''}
-                        <div class="wc-grow">
-                            <div style="font-weight:600;font-size:14px;">${esc(item.title)}</div>
-                            <div class="wc-muted" style="font-size:12px;">${esc(item.summary || item.relPath)}</div>
+                        <div class="wc-wiki-dir-main">
+                            <div class="wc-wiki-dir-title">${esc(item.title)}</div>
+                            <div class="wc-muted wc-wiki-dir-summary">${esc(item.summary || item.relPath)}</div>
                         </div>
-                        <span class="wc-tag">${esc(item.scoreLabel || item.category)}</span>
+                        <span class="wc-tag wc-wiki-dir-tag">${esc(item.scoreLabel || item.category)}</span>
+                        ${!batchMode ? '<span class="wc-wiki-dir-arrow wc-mobile-only" aria-hidden="true">›</span>' : ''}
                     </div>
-                `).join('') || '<div class="wc-muted" style="padding:12px 4px;">没有匹配的词条</div>'}
+                `).join('') || '<div class="wc-muted" style="padding:12px 4px;">当前分类下没有匹配的词条</div>'}
             </div>
         `;
+        sidebar.querySelector('#wc-mobile-resume-detail')?.addEventListener('click', () => {
+            openDetailPage(container, selectedRelPath);
+        });
         sidebar.querySelectorAll('[data-select-path]').forEach((row) => {
             row.addEventListener('click', () => {
                 if (batchMode) {
@@ -575,8 +673,7 @@ export function createWikiEditorTab(app) {
                     renderWikiEditor(container);
                     return;
                 }
-                selectedRelPath = row.dataset.selectPath;
-                renderWikiEditor(container);
+                openDetailPage(container, row.dataset.selectPath);
             });
         });
         layout.appendChild(sidebar);
@@ -588,7 +685,8 @@ export function createWikiEditorTab(app) {
         if (!selectedRelPath || !(selectedRelPath in files)) {
             pane.innerHTML = '<div class="wc-muted">请从左侧选择一个词条，或点击右上角“新建词条”。</div>';
             layout.appendChild(pane);
-            container.appendChild(layout);
+            rootWrap.appendChild(layout);
+            container.appendChild(rootWrap);
             return;
         }
 
@@ -598,6 +696,37 @@ export function createWikiEditorTab(app) {
         const pageLocked = parsed ? isPageLocked(parsed) : true;
         const isCharPage = Boolean(parsed && parsed.frontmatter.category === 'character' && !selectedRelPath.endsWith('-archive.md'));
         const pageMeta = !isRawFile && main ? main.getPage(normalizePageId(selectedRelPath)) : null;
+        const curPageTitle = parsed ? (parsed.frontmatter.title || selectedRelPath) : selectedRelPath;
+
+        // 窄屏吸顶返回导航栏 + 桌面端双链返回条
+        const detailNav = document.createElement('div');
+        detailNav.className = navHistory.length > 0 ? 'wc-wiki-detail-nav wc-wiki-detail-nav-always' : 'wc-wiki-detail-nav wc-mobile-only';
+        detailNav.innerHTML = `
+            <div class="wc-row-nowrap" style="gap:6px;min-width:0;flex:1 1 auto;">
+                <button type="button" class="wc-btn wc-btn-sm wc-mobile-only" id="wc-back-to-dir">← 返回目录 (${listItems.length})</button>
+                ${navHistory.length > 0 ? '<button type="button" class="wc-btn wc-btn-sm" id="wc-nav-back-prev">↩ 返回上一词条</button>' : ''}
+                <span class="wc-wiki-nav-title">${esc(curPageTitle)}</span>
+            </div>
+            <div class="wc-row-nowrap" style="gap:4px;flex-shrink:0;">
+                <button type="button" class="wc-btn wc-btn-sm" id="wc-nav-prev-item" ${prevItem ? '' : 'disabled'} aria-label="上一条词条">‹</button>
+                <button type="button" class="wc-btn wc-btn-sm" id="wc-nav-next-item" ${nextItem ? '' : 'disabled'} aria-label="下一条词条">›</button>
+            </div>
+        `;
+        detailNav.querySelector('#wc-back-to-dir')?.addEventListener('click', () => backToList(container));
+        detailNav.querySelector('#wc-nav-back-prev')?.addEventListener('click', () => {
+            const prev = navHistory.pop();
+            if (prev && prev in files) {
+                selectedRelPath = prev;
+                renderWikiEditor(container);
+            }
+        });
+        detailNav.querySelector('#wc-nav-prev-item')?.addEventListener('click', () => {
+            if (prevItem) openDetailPage(container, prevItem.relPath);
+        });
+        detailNav.querySelector('#wc-nav-next-item')?.addEventListener('click', () => {
+            if (nextItem) openDetailPage(container, nextItem.relPath);
+        });
+        pane.appendChild(detailNav);
 
         // 顶部操作栏
         const toolbar = document.createElement('div');
@@ -679,7 +808,8 @@ export function createWikiEditorTab(app) {
             rawBox.textContent = rawContent;
             pane.appendChild(rawBox);
             layout.appendChild(pane);
-            container.appendChild(layout);
+            rootWrap.appendChild(layout);
+            container.appendChild(rootWrap);
             return;
         }
 
@@ -941,6 +1071,7 @@ export function createWikiEditorTab(app) {
                 delete nextFiles[selectedRelPath];
                 await saveManualEdit(nextFiles, `删除词条：${fm.title}`);
                 selectedRelPath = '';
+                mobileView = 'list';
                 showToast('已删除词条');
                 renderWikiEditor(container);
             });
@@ -976,8 +1107,7 @@ export function createWikiEditorTab(app) {
                     const target = btn.dataset.jumpPage;
                     const targetMeta = main?.getPage(target);
                     if (targetMeta?.found && files[targetMeta.rel_path]) {
-                        selectedRelPath = targetMeta.rel_path;
-                        renderWikiEditor(container);
+                        openDetailPage(container, targetMeta.rel_path, { pushHistory: true });
                     } else {
                         showToast(`词条「${target}」尚未建立`);
                     }
@@ -1004,8 +1134,7 @@ export function createWikiEditorTab(app) {
                 btn.addEventListener('click', () => {
                     const m = main?.getPage(btn.dataset.bl);
                     if (m?.found && files[m.rel_path]) {
-                        selectedRelPath = m.rel_path;
-                        renderWikiEditor(container);
+                        openDetailPage(container, m.rel_path, { pushHistory: true });
                     }
                 });
             });
@@ -1013,6 +1142,9 @@ export function createWikiEditorTab(app) {
         }
 
         layout.appendChild(pane);
-        container.appendChild(layout);
-    };
+        rootWrap.appendChild(layout);
+        container.appendChild(rootWrap);
+    }
+
+    return renderWikiEditor;
 }

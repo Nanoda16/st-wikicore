@@ -8,9 +8,10 @@
 // - 已归档过的区间跳过（按 arc 页文件名区间判断）；想重编某卷时删掉对应 arc 页再跑即可。
 // - 归档是一笔独立 commit（见 CompileJobQueue.runArcCompilationPass），错了单独回滚，不伤正文。
 
-import { DEFAULT_PROMPTS} from '../config/defaults.js';
-import { parsePageMarkdown, serializePageMarkdown, formatSectionBullets} from '../engine/markdown-ast.js';
-import { padFloor} from './extractor.js';
+import { DEFAULT_PROMPTS } from '../config/defaults.js';
+import { parsePageMarkdown, serializePageMarkdown, formatSectionBullets } from '../engine/markdown-ast.js';
+import { padFloor } from './extractor.js';
+import { composeMessagesWithStPreset } from './st-preset-bridge.js';
 
 export const ARC_DIR = 'wiki/arcs';
 export const EPISODE_DIR = 'wiki/episodes';
@@ -119,7 +120,7 @@ totalEpisodes: episodes.length
 
 // 拼模板 ③ 的消息：{{custom_rules}} / {{arc_range}} / {{episodes_text}}。
 // 归档输出是散文（非 JSON），所以不加 response_format 约束。
-export function buildArcMessages({ arcRange, episodes, settings}) {
+export function buildArcMessages({ arcRange, episodes, settings, stContext = null }) {
 const tpl = settings?.prompts?.templates?.arc || DEFAULT_PROMPTS.arc;
 const customRules = (settings?.prompts?.customRules || '').trim() || '（无额外自定义约束）';
 const rangeText = `F${arcRange[0]}–F${arcRange[1]}（共 ${episodes.length} 幕）`;
@@ -130,7 +131,13 @@ const userContent = tpl
 .replaceAll('{{custom_rules}}', customRules)
 .replaceAll('{{arc_range}}', rangeText)
 .replaceAll('{{episodes_text}}', episodesText);
-return [{ role: 'user', content: userContent}];
+return composeMessagesWithStPreset({
+baseSystemContent: '',
+userTaskContent: userContent,
+settings,
+stContext,
+stage: 'arc'
+});
 }
 
 // 清洗归档模型回文：去 <think> 推理段与 ``` 围栏，取正文。
@@ -180,9 +187,9 @@ return `${link}（F${ep.startFloor}–F${ep.endFloor}）`;
 
 // 编一卷：拼消息 -> 调模型 -> 落页。callModel 由调用方注入
 // （生产走 chatCompletion；单测注入 stub），签名 ({ messages}) => rawText。
-export async function compileArcGroup({ group, settings, callModel}) {
+export async function compileArcGroup({ group, settings, callModel, stContext = null }) {
 if (typeof callModel!== 'function') throw new Error('缺少副模型调用函数');
-const messages = buildArcMessages({ arcRange: [group.startFloor, group.endFloor], episodes: group.episodes, settings});
+const messages = buildArcMessages({ arcRange: [group.startFloor, group.endFloor], episodes: group.episodes, settings, stContext });
 const rawText = await callModel({ messages});
 const summary = cleanArcText(rawText);
 if (!summary) throw new Error(`整卷归档 F${group.startFloor}–F${group.endFloor} 模型返回为空`);

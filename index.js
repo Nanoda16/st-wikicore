@@ -1,6 +1,7 @@
 // ST-WikiCore 扩展主入口：探测 SillyTavern / TauriTavern 宿主、初始化存储与 WASM、挂载 generate_interceptor 与工作台 UI
 
 import { SettingsStore } from './src/config/settings-store.js';
+import { EmbeddingIndex } from './src/engine/embedding-index.js';
 import { VaultManager } from './src/engine/vault-manager.js';
 import { ReadPipeline } from './src/read-path/interceptor.js';
 import { createStorageAdapter } from './src/storage/adapter.js';
@@ -86,13 +87,15 @@ export async function bootstrapWikiCoreApp({
         }
     };
 
-    // 3. 初始化只读检索管线与持久化断点编译队列
-    const readPipeline = new ReadPipeline({ vaultManager, vcs, settingsStore });
+    // 3. 初始化外接向量缓存、只读检索管线与持久化断点编译队列
+    const embeddingIndex = new EmbeddingIndex({ storage, settingsStore, fetchImpl });
+    const readPipeline = new ReadPipeline({ vaultManager, vcs, settingsStore, embeddingIndex });
     const jobQueue = new CompileJobQueue({
         storage,
         settingsStore,
         vcs,
         vaultManager,
+        embeddingIndex,
         fetchImpl,
         stContextProvider: getCtx
     });
@@ -111,6 +114,7 @@ export async function bootstrapWikiCoreApp({
         settingsStore,
         vaultManager,
         vcs,
+        embeddingIndex,
         readPipeline,
         jobQueue,
         fetchImpl,

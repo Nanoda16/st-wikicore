@@ -1,6 +1,6 @@
 // 持久化断点异步编译队列与待审队列管理（防切后台丢任务、支持暂停/继续/取消与 WakeLock）
 
-import { DEFAULT_PROMPTS } from '../config/defaults.js';
+import { DEFAULT_PROMPTS, resolveAutoHideKeepFloors } from '../config/defaults.js';
 import {
     totalFloors,
     applyAutoHideInHost,
@@ -84,11 +84,12 @@ const QUEUE_STATE_KEY = 'compile_queue_state_v1';
 const REVIEWS_KEY = 'pending_reviews_v1';
 
 export class CompileJobQueue {
-    constructor({ storage, settingsStore, vcs, vaultManager, fetchImpl = globalThis.fetch, stContextProvider = null }) {
+    constructor({ storage, settingsStore, vcs, vaultManager, embeddingIndex = null, fetchImpl = globalThis.fetch, stContextProvider = null }) {
         this.storage = storage;
         this.settingsStore = settingsStore;
         this.vcs = vcs;
         this.vaultManager = vaultManager;
+        this.embeddingIndex = embeddingIndex;
         this.fetchImpl = fetchImpl;
         this.stContextProvider = stContextProvider;
 
@@ -439,11 +440,13 @@ export class CompileJobQueue {
             this._pushLog(`[${batchId}] Step 1: 调用副模型抽取结构化变更 JSON（清洗后 ${cleanedBatchForLlm.length} 字符）`);
             const headFilesForBrief = await this.vcs.getActiveFiles().catch(() => null);
             const entityIndex = buildEntityBriefTable(this.vaultManager, 120, headFilesForBrief);
+            const stContext = this.stContextProvider ? this.stContextProvider() : null;
             const promptMessages = buildExtractionMessages({
                 rawBatch: cleanedBatchForLlm,
                 batchId,
                 entityIndex,
-                settings
+                settings,
+                stContext
             });
             const extractProfile = this.settingsStore.getProfileForTask('extract');
             const apiKey = await this.settingsStore.getApiKey(extractProfile?.id);
@@ -453,7 +456,7 @@ export class CompileJobQueue {
                 messages: promptMessages,
                 responseFormatJson: true,
                 connectionMode: settings.api.connectionMode,
-                stContext: this.stContextProvider ? this.stContextProvider() : null,
+                stContext,
                 useStProxy: settings.api.useStProxy,
                 fetchImpl: this.fetchImpl,
                 signal
@@ -588,6 +591,7 @@ export class CompileJobQueue {
                 await this._onCommitPersisted(commit);
             }
             await this._autoHideAfterCompile(commit, batchId, { targetVaultId, targetChatId });
+            this._syncEmbeddingsBackground(commit.vaultId, merged.nextFiles, batchId);
         }
         this._pushLog(`[${batchId}] 编译完成并自动入库（${elapsedMs}ms，变更 ${merged.fileDiffs.length} 个文件）`);
         return {
@@ -685,9 +689,28 @@ export class CompileJobQueue {
             targetVaultId: commit.vaultId,
             targetChatId: commit.chatId || this._getCurrentChatId()
         });
+        this._syncEmbeddingsBackground(commit.vaultId, finalFiles, rev.batchId);
         this._pushLog(`已审批合入 ${rev.batchId}`);
         this._emit('review-resolved');
         return commit;
+    }
+
+    // 编译/审批落盘后，若用户已绑定外接远端向量模型，则在后台静默增量补算新增/变更页面的向量索引
+    _syncEmbeddingsBackground(vaultId, filesMap, label = '') {
+        if (!this.embeddingIndex?.isEnabled() || !vaultId || !filesMap) return;
+        this.embeddingIndex.syncVaultEmbeddings({
+            vaultId,
+            filesMap,
+            maxToCompute: 24,
+            timeoutMs: 25000
+        }).then((res) => {
+            if (res?.ok && res.computed > 0) {
+                const prefix = label ? `[${label}] ` : '';
+                this._pushLog(`${prefix}外接向量增量同步完成：新增/更新 ${res.computed} 页（${res.dim} 维）`);
+            }
+        }).catch((err) => {
+            this._pushLog(`外接向量增量同步跳过：${err?.message || err}`);
+        });
     }
 
     // 编译/审批落盘后，按开关自动隐藏已总结且超出 overlap 缓冲的旧楼层（对应酒馆 /hide）并记账
@@ -701,25 +724,25 @@ export class CompileJobQueue {
         if (compiledThrough <= 0) return null;
         const stContext = this.stContextProvider ? this.stContextProvider() : null;
         if (!stContext || !Array.isArray(stContext.chat)) return null;
-        const overlap = Math.max(0, Number(settings?.injection?.overlap ?? 4));
+        const keepFloors = resolveAutoHideKeepFloors(settings);
         try {
-            const res = await applyAutoHideInHost(stContext, { compiledThrough, overlap });
+            const res = await applyAutoHideInHost(stContext, { compiledThrough, overlap: keepFloors });
             if (res.ok && res.hiddenCount > 0) {
                 if (commit?.commitId) {
                     await this.vcs.recordHiddenRanges(commit.commitId, res.ranges);
                 }
                 const rangeText = formatAutoHideRanges(res.ranges);
                 const prefix = label ? `[${label}] ` : '';
-                this._pushLog(`${prefix}已自动隐藏 ${res.hiddenCount} 楼（酒馆 ${rangeText}，保留最近 ${overlap} 楼原文缓冲）`);
+                this._pushLog(`${prefix}已自动隐藏 ${res.hiddenCount} 楼（酒馆 ${rangeText}，保留最近 ${keepFloors} 楼不隐藏）`);
             }
-            return res;
+            return { ...res, keepFloors, overlap: keepFloors };
         } catch (err) {
             this._pushLog(`自动隐藏已编译楼层跳过：${err?.message || err}`);
             return null;
         }
     }
 
-    // 手动一键按当前编译进度隐藏已总结楼层（保留最近 overlap 楼原文）
+    // 手动一键按当前编译进度隐藏已总结楼层（保留最近 autoHideKeepFloors 楼）
     async hideCompiledFloorsNow() {
         const head = await this.vcs.getHeadCommit();
         const compiledThrough = Number(head?.compiledThrough ?? 0);
@@ -730,24 +753,24 @@ export class CompileJobQueue {
         if (!stContext || !Array.isArray(stContext.chat)) {
             return { ok: false, hiddenCount: 0, ranges: [], reason: '未检测到酒馆聊天上下文' };
         }
-        const overlap = Math.max(0, Number(this.settingsStore.get()?.injection?.overlap ?? 4));
-        const res = await applyAutoHideInHost(stContext, { compiledThrough, overlap });
+        const keepFloors = resolveAutoHideKeepFloors(this.settingsStore.get());
+        const res = await applyAutoHideInHost(stContext, { compiledThrough, overlap: keepFloors });
         if (res.ok && res.hiddenCount > 0) {
             await this.vcs.recordHiddenRanges(head.commitId, res.ranges);
-            this._pushLog(`手动隐藏已编译楼层：共 ${res.hiddenCount} 楼（酒馆 ${formatAutoHideRanges(res.ranges)}，保留最近 ${overlap} 楼缓冲）`);
+            this._pushLog(`手动隐藏已编译楼层：共 ${res.hiddenCount} 楼（酒馆 ${formatAutoHideRanges(res.ranges)}，保留最近 ${keepFloors} 楼不隐藏）`);
         }
-        return { ...res, overlap };
+        return { ...res, keepFloors, overlap: keepFloors };
     }
 
-    // 时光机回滚到更早版本时，自动取消本插件超出新 compiledThrough-overlap 的差额隐藏，防止 Wiki 与原文两头盲区
+    // 时光机回滚到更早版本时，自动取消本插件超出新 compiledThrough-keepFloors 的差额隐藏，防止 Wiki 与原文两头盲区
     async unhideAfterRollback(targetCommit) {
         if (!targetCommit?.vaultId) return { ok: true, unhiddenCount: 0, ranges: [] };
         const stContext = this.stContextProvider ? this.stContextProvider() : null;
         if (!stContext || !Array.isArray(stContext.chat)) return { ok: false, unhiddenCount: 0, ranges: [] };
         const pluginHidden = await this.vcs.getVaultHiddenRanges(targetCommit.vaultId);
         if (!pluginHidden.length) return { ok: true, unhiddenCount: 0, ranges: [] };
-        const overlap = Math.max(0, Number(this.settingsStore.get()?.injection?.overlap ?? 4));
-        const keepHiddenBeforeIdx = Math.max(0, Number(targetCommit.compiledThrough || 0) - overlap);
+        const keepFloors = resolveAutoHideKeepFloors(this.settingsStore.get());
+        const keepHiddenBeforeIdx = Math.max(0, Number(targetCommit.compiledThrough || 0) - keepFloors);
         const deltaRanges = extractRangesFrom(pluginHidden, keepHiddenBeforeIdx);
         if (!deltaRanges.length) return { ok: true, unhiddenCount: 0, ranges: [] };
         const res = await applyUnhideRangesInHost(stContext, deltaRanges);
@@ -891,16 +914,18 @@ export class CompileJobQueue {
                 this.activeTaskLabel = `整卷归档 (${gi + 1}/${plan.readyGroups.length}) · F${group.startFloor}–F${group.endFloor}`;
                 this.activeTaskProgress = Math.round(((gi + 0.5) / plan.readyGroups.length) * 100);
                 this._pushLog(`[整卷归档] 正在提炼 F${group.startFloor}–F${group.endFloor}（${group.episodes.length} 幕）…`);
+                const stContext = this.stContextProvider ? this.stContextProvider() : null;
                 const built = await compileArcGroup({
                     group,
                     settings,
+                    stContext,
                     callModel: async ({ messages }) => chatCompletion({
                         profile: extractProfile,
                         apiKey,
                         messages,
                         responseFormatJson: false,
                         connectionMode: settings.api.connectionMode,
-                        stContext: this.stContextProvider ? this.stContextProvider() : null,
+                        stContext,
                         useStProxy: settings.api.useStProxy,
                         fetchImpl: this.fetchImpl
                     })
@@ -1013,6 +1038,7 @@ export class CompileJobQueue {
                     relPath: rp,
                     files: nextFiles,
                     settings,
+                    stContext: this.stContextProvider ? this.stContextProvider() : null,
                     callModel
                 });
                 if (!res.skippedLocked) {

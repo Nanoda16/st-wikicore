@@ -4,6 +4,7 @@ import { DEFAULT_PROMPTS, DEFAULT_STRIP_TAGS, LOCKED_EXTRACTION_SCHEMA, resolveE
 import { hash8 } from '../storage/mini-vcs.js';
 import { isCompilableMessage } from '../engine/floors.js';
 import { parsePageMarkdown, parseSectionBullets } from '../engine/markdown-ast.js';
+import { composeMessagesWithStPreset } from './st-preset-bridge.js';
 
 export const VALID_REALITIES = new Set([
     'fact',
@@ -149,11 +150,11 @@ export function buildEntityBriefTable(vaultManager, maxItems = 120, filesByRelPa
         .join('\n');
 }
 
-export function buildExtractionMessages({ rawBatch, batchId, entityIndex, settings }) {
+export function buildExtractionMessages({ rawBatch, batchId, entityIndex, settings, stContext = null }) {
     const tpl = settings?.prompts?.templates?.extract || DEFAULT_PROMPTS.extract;
     const customRules = (settings?.prompts?.customRules || '').trim() || '（无额外自定义约束）';
 
-    // 详略档位（电报体/叙事体/细节体）决定尾部篇幅指令；用户自定义模板与约束照常生效
+    // 详略档位（精简速记/均衡叙事/完整还原/自定义）决定尾部篇幅指令；用户自定义模板与约束照常生效
     const detailPreset = resolveExtractDetailPreset(settings);
     const userContent = tpl
         .replaceAll('{{custom_rules}}', customRules)
@@ -169,10 +170,13 @@ export function buildExtractionMessages({ rawBatch, batchId, entityIndex, settin
         LOCKED_EXTRACTION_SCHEMA
     ].join('\n\n');
 
-    return [
-        { role: 'system', content: systemContent },
-        { role: 'user', content: userContent }
-    ];
+    return composeMessagesWithStPreset({
+        baseSystemContent: systemContent,
+        userTaskContent: userContent,
+        settings,
+        stContext,
+        stage: 'extract'
+    });
 }
 
 function extractJsonObjectText(rawText) {

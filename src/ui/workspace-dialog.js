@@ -2,14 +2,25 @@
 
 const CLOSE_SVG = `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3.5 3.5L12.5 12.5M12.5 3.5L3.5 12.5"/></svg>`;
 
+// 极简黑白单色线性图标（14x14，遵循 Apple 黑白简约风）
+const TAB_ICONS = {
+    runner: `<svg class="wc-tab-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M6.6 5.6L10.8 8L6.6 10.4Z"/></svg>`,
+    wiki: `<svg class="wc-tab-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 3.5C4.5 3.5 6.8 4 8 5C9.2 4 11.5 3.5 13.5 3.5V12.5C11.5 12.5 9.2 13 8 14C6.8 13 4.5 12.5 2.5 12.5Z"/><path d="M8 5V14"/></svg>`,
+    review: `<svg class="wc-tab-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.2 8A4.8 4.8 0 1 0 4.6 4.6L2.8 6.2"/><path d="M2.8 3.6V6.2H5.4"/><path d="M8 5.2V8L10 9.4"/></svg>`,
+    agent: `<svg class="wc-tab-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2L9.4 6.6L13.8 8L9.4 9.4L8 13.8L6.6 9.4L2.2 8L6.6 6.6Z"/></svg>`,
+    injection: `<svg class="wc-tab-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.8 8C3.3 5 5.4 3.8 8 3.8C10.6 3.8 12.7 5 14.2 8C12.7 11 10.6 12.2 8 12.2C5.4 12.2 3.3 11 1.8 8Z"/><circle cx="8" cy="8" r="2"/></svg>`,
+    prompts: `<svg class="wc-tab-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="2.2" width="10" height="11.6" rx="1.8"/><path d="M5.5 5.6H10.5M5.5 8.2H10.5M5.5 10.8H8.5"/></svg>`,
+    api: `<svg class="wc-tab-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.2 9.8L9.8 6.2"/><path d="M7.2 4.6L8.8 3A2.4 2.4 0 0 1 12.2 6.4L10.6 8"/><path d="M8.8 11.4L7.2 13A2.4 2.4 0 0 1 3.8 9.6L5.4 8"/></svg>`
+};
+
 export const TAB_DEFS = [
-    { id: 'runner', label: '概览与调度' },
-    { id: 'wiki', label: 'Wiki 知识库' },
-    { id: 'api', label: 'API 连接' },
-    { id: 'prompts', label: '提示词与约束' },
-    { id: 'injection', label: '注入与透视' },
-    { id: 'review', label: '待审与时光机' },
-    { id: 'agent', label: '维护助手' }
+    { id: 'runner', label: '概览调度' },
+    { id: 'wiki', label: '百科词条' },
+    { id: 'review', label: '待审回滚' },
+    { id: 'agent', label: '维护助手' },
+    { id: 'injection', label: '注入透视' },
+    { id: 'prompts', label: '提示约束' },
+    { id: 'api', label: '接口连接' }
 ];
 
 export function showToast(message, tone = 'default') {
@@ -131,7 +142,13 @@ export class WorkspaceDialog {
             tab.tabIndex = index === 0 ? 0 : -1;
             if (index === 0) tab.setAttribute('focusgroupstart', '');
 
+            const iconWrap = document.createElement('span');
+            iconWrap.className = 'wc-tab-icon-wrap';
+            iconWrap.innerHTML = TAB_ICONS[def.id] || '';
+            tab.appendChild(iconWrap);
+
             const labelSpan = document.createElement('span');
+            labelSpan.className = 'wc-tab-label';
             labelSpan.textContent = def.label;
             tab.appendChild(labelSpan);
 

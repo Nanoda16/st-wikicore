@@ -270,8 +270,32 @@
                             { id: 'deepseek-chat' },
                             { id: 'gemini-2.5-flash' },
                             { id: 'gpt-4o-mini' },
-                            { id: 'qwen-plus' }
+                            { id: 'qwen-plus' },
+                            { id: 'text-embedding-3-small' },
+                            { id: 'BAAI/bge-m3' }
                         ]
+                    })
+                };
+            }
+            if (u.endsWith('/embeddings')) {
+                await new Promise((r) => setTimeout(r, 50));
+                const body = JSON.parse(init.body || '{}');
+                const inputs = Array.isArray(body.input) ? body.input : [String(body.input || '')];
+                const hashVec = (txt) => {
+                    const v = new Array(16).fill(0);
+                    const s = String(txt || '');
+                    for (let i = 0; i < s.length; i++) {
+                        v[s.charCodeAt(i) % 16] += 1;
+                    }
+                    const norm = Math.sqrt(v.reduce((a, x) => a + x * x, 0)) || 1;
+                    return v.map((x) => Number((x / norm).toFixed(5)));
+                };
+                return {
+                    ok: true,
+                    status: 200,
+                    text: async () => JSON.stringify({
+                        model: body.model || 'text-embedding-3-small',
+                        data: inputs.map((t, index) => ({ index, embedding: hashVec(t) }))
                     })
                 };
             }
@@ -385,6 +409,55 @@
             '## 当前状态\n- 已于药园遇袭身亡',
             '## 核心设定\n- 青云宗外门执事'
         ].join('\n');
+        const urlParams = new URLSearchParams(window.location.search);
+        if (urlParams.get('demo') === '100') {
+            const sampleChars = [
+                '苏晚晴', '顾长风', '沈清河', '叶流云', '白芷若', '陆沉舟', '萧无咎',
+                '柳青衣', '秦墨白', '楚寒星', '温如玉', '谢玄机', '姜明月', '裴景行'
+            ];
+            sampleChars.forEach((name, i) => {
+                baseFiles[`wiki/characters/${name}.md`] = [
+                    '---',
+                    `title: ${name}`,
+                    'category: character',
+                    `summary: 青云宗第${i + 3}位关键人物，长期参与北境与藏经阁线调查`,
+                    'status: alive',
+                    `tier: ${i < 2 ? 'core' : (i < 8 ? 'major' : 'minor')}`,
+                    `first_floor: ${10 + i * 5}`,
+                    `updated_through: ${680 + i * 3}`,
+                    '---',
+                    '## 核心设定',
+                    `- 出身名门，与[[林雪]]相识多年`,
+                    '## 当前状态',
+                    `- 所在地：[[青云峰]]`,
+                    `- 状态：正在核查血月教渗透线索`,
+                    '## 人际关系',
+                    `- [[林雪]]：同门密友（F${620 + i}）`,
+                    '## 已知事实',
+                    `- [F${20 + i * 4}] 在[[藏经阁]]与[[林雪]]商议宗门戒备事宜`,
+                    `- [F${300 + i * 5}] 协助主角排查药园疑案，记录了关键证词`
+                ].join('\n');
+            });
+            ['青云峰', '药园', '戒律堂', '百草谷', '寒潭秘境', '天机阁', '落星崖', '问剑台'].forEach((loc, i) => {
+                baseFiles[`wiki/locations/${loc}.md`] = `---\ntitle: ${loc}\ncategory: location\nsummary: 宗门重要地点第${i + 1}处，发生过多场核心剧情\n---\n## 地点概况\n- 位于[[青云峰]]一带，与[[林雪]]调查线紧密相关。\n`;
+            });
+            ['青云宗', '血月教', '天机盟', '散修联盟'].forEach((fac) => {
+                baseFiles[`wiki/factions/${fac}.md`] = `---\ntitle: ${fac}\ncategory: faction\nsummary: 牵动主线局势的重要势力\n---\n## 势力概况\n- 长期活跃于青云界。\n`;
+            });
+            ['残月玉佩', '青铜古钥', '寒霜剑', '布防图残卷', '玄铁令牌'].forEach((item) => {
+                baseFiles[`wiki/items/${item}.md`] = `---\ntitle: ${item}\ncategory: item\nsummary: 推动多条悬念线的核心信物或法宝\n---\n## 物品说明\n- 曾由[[林雪]]与主角经手。\n`;
+            });
+            ['血月密令', '灵脉潮汐', '戒律堂规', '剑意共鸣', '宗门大比'].forEach((lore) => {
+                baseFiles[`wiki/lore/${lore}.md`] = `---\ntitle: ${lore}\ncategory: lore\nsummary: 长线剧情中的核心世界观规则\n---\n## 设定要点\n- 影响后续多卷剧情走向。\n`;
+            });
+            for (let ep = 1; ep <= 70; ep++) {
+                const sf = (ep - 1) * 10 + 11;
+                const ef = ep * 10 + 10;
+                const pad = (n) => String(n).padStart(4, '0');
+                baseFiles[`wiki/episodes/ep-${pad(sf)}-${pad(ef)}.md`] = `---\ntitle: 第${ep}幕 F${sf}–F${ef}\ncategory: episode\nsummary: F${sf}至F${ef}剧情推进记录，涉及[[林雪]]与宗门调查\nfirst_floor: ${sf}\nupdated_through: ${ef}\n---\n## 客观剧情摘要\n- 本幕推进了青云峰与血月教暗线。\n`;
+            }
+        }
+
         await app.vcs.createCommit({
             vaultId: initCommit.vaultId,
             parentId: initCommit.commitId,
@@ -407,6 +480,11 @@
             '就绪 · 已加载单线程 wikicore.wasm 与 30 楼测试剧本（已编译至 F10）';
 
         document.getElementById('pg-open-btn').addEventListener('click', () => app.workspace.open());
+
+        const initTab = urlParams.get('tab');
+        if (initTab) {
+            app.workspace.open(initTab);
+        }
 
         let simTimers = [];
         const clearSimTimers = () => {

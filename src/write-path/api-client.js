@@ -275,11 +275,49 @@ export async function chatCompletion({
     throw lastErr || new Error('未知 API 调用错误');
 }
 
+export async function testEmbeddingConnection({ baseUrl, apiKey = '', model, useStProxy = false, timeoutMs = 25000, fetchImpl = globalThis.fetch }) {
+    const base = normalizeBaseUrl(baseUrl);
+    if (!base) throw new Error('请先填写 API Base URL');
+    if (!model) throw new Error('请先选择或填写向量模型 ID');
+
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const headers = { 'Content-Type': 'application/json' };
+    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+    const { json } = await dispatchHttp({
+        url: `${base}/embeddings`,
+        method: 'POST',
+        headers,
+        body: {
+            model,
+            input: 'ping'
+        },
+        useStProxy,
+        timeoutMs,
+        fetchImpl
+    });
+
+    const latencyMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
+    const vec = json?.data?.[0]?.embedding;
+    if (!Array.isArray(vec) || vec.length === 0) {
+        throw new Error('接口已返回 200，但未在 data[0].embedding 中找到合法向量数组');
+    }
+
+    return {
+        ok: true,
+        latencyMs,
+        dim: vec.length,
+        modelUsed: json?.model || model
+    };
+}
+
 export async function createEmbedding({
     profile,
     apiKey = '',
     input,
     useStProxy = false,
+    timeoutMs = 0,
+    signal = null,
     fetchImpl = globalThis.fetch
 }) {
     const base = normalizeBaseUrl(profile?.baseUrl);
@@ -294,10 +332,68 @@ export async function createEmbedding({
         headers,
         body: { model: profile.model, input },
         useStProxy,
-        timeoutMs: Number(profile.timeoutMs ?? 30000),
+        timeoutMs: timeoutMs > 0 ? timeoutMs : Number(profile.timeoutMs ?? 20000),
+        signal,
         fetchImpl
     });
 
     const vec = json?.data?.[0]?.embedding;
-    return Array.isArray(vec) ? new Float32Array(vec) : null;
+    return Array.isArray(vec) && vec.length > 0 ? new Float32Array(vec) : null;
+}
+
+export async function createEmbeddingsBatch({
+    profile,
+    apiKey = '',
+    inputs = [],
+    useStProxy = false,
+    timeoutMs = 0,
+    signal = null,
+    fetchImpl = globalThis.fetch
+}) {
+    const list = Array.isArray(inputs) ? inputs.map((x) => String(x || '')) : [];
+    if (list.length === 0) return [];
+    if (list.length === 1) {
+        const single = await createEmbedding({ profile, apiKey, input: list[0], useStProxy, timeoutMs, signal, fetchImpl });
+        return [single];
+    }
+
+    const base = normalizeBaseUrl(profile?.baseUrl);
+    if (!base || !profile?.model) return list.map(() => null);
+
+    const headers = { 'Content-Type': 'application/json' };
+    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+    const effTimeout = timeoutMs > 0 ? timeoutMs : Number(profile.timeoutMs ?? 30000);
+
+    try {
+        const { json } = await dispatchHttp({
+            url: `${base}/embeddings`,
+            method: 'POST',
+            headers,
+            body: { model: profile.model, input: list },
+            useStProxy,
+            timeoutMs: effTimeout,
+            signal,
+            fetchImpl
+        });
+        const items = Array.isArray(json?.data) ? json.data : [];
+        const out = new Array(list.length).fill(null);
+        for (let i = 0; i < items.length; i++) {
+            const item = items[i];
+            const idx = typeof item?.index === 'number' ? item.index : i;
+            if (idx >= 0 && idx < out.length && Array.isArray(item?.embedding) && item.embedding.length > 0) {
+                out[idx] = new Float32Array(item.embedding);
+            }
+        }
+        return out;
+    } catch (err) {
+        // 部分兼容网关不支持数组 batch input，遇到 400/422 时优雅回退为逐条请求
+        if (err?.status === 400 || err?.status === 422) {
+            const out = [];
+            for (const text of list) {
+                out.push(await createEmbedding({ profile, apiKey, input: text, useStProxy, timeoutMs: effTimeout, signal, fetchImpl }));
+            }
+            return out;
+        }
+        throw err;
+    }
 }

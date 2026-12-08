@@ -73,32 +73,68 @@ export const LOCKED_EXTRACTION_SCHEMA = `{
   ]
 }`;
 
-// 抽取详略预设：详细程度主要由提示词决定，这里给三档现成配置（外加用户自定义约束/模板的空间）。
+// 抽取详略预设：详细程度主要由提示词决定，这里给三档现成参考配置，也支持自定义详略要求。
 // 档位只改变「每批选多少条事件、每条写多长、幕摘要写多长」的指令，不改动锁定 JSON Schema 的字段与枚举。
 export const EXTRACT_DETAIL_PRESETS = {
     telegraph: {
         id: 'telegraph',
-        label: '电报体 · 简洁',
-        desc: '每条一句话说清谁做了什么，最省 token、跑批最快。',
+        label: '精简速记（电报体）',
+        shortLabel: '精简速记',
+        badge: '每批 3–12 条 · 每条 ≤60 字 · 幕摘要 300–500 字',
+        desc: '只记「谁做了什么、结果如何」，去掉修饰与对白细节。最省副模型输出、跑批最快。',
+        example: '例：[F12] [[林雪]]在藏经阁发现残月玉佩失窃，怀疑内鬼所为，与主角约定三日内暗中彻查。',
         tailInstruction: 'events 精选 3–12 条，每条 60 字以内，只写关键行动与结果。episode_summary 300–500 字。'
     },
     rich: {
         id: 'rich',
-        label: '叙事体 · 稍丰富',
-        desc: '保留关键动作、重要物件与标志性原话，速度与细节均衡。',
+        label: '均衡叙事（推荐长线）',
+        shortLabel: '均衡叙事',
+        badge: '每批 5–16 条 · 每条 ≤120 字 · 幕摘要 500–800 字',
+        desc: '记清起因、转折、关键物件与标志性原话，兼顾速度与回忆还原度，适合大多数长线剧情。',
+        example: '例：[F12] [[林雪]]检查藏经阁禁室时发现残月玉佩被调包，留下半枚青铜印痕。她低声叮嘱主角“此事绝不可声张”，两人约定三日内查明真凶。',
         tailInstruction: 'events 精选 5–16 条，每条 120 字以内，保留关键动作、物件、地点变化与标志性原话。episode_summary 500–800 字，写清起因、转折与结果。'
     },
     detailed: {
         id: 'detailed',
-        label: '细节体 · 详细',
-        desc: '尽量保留对白原话、神态语气与人物小互动，最贴近原文。',
+        label: '完整还原（细节体）',
+        shortLabel: '完整还原',
+        badge: '每批 6–20 条 · 每条 ≤200 字 · 幕摘要 800–1200 字',
+        desc: '尽量保留关键对白原话、神态情绪与人物间小互动，最贴近原文氛围；副模型耗时与字数消耗更高。',
+        example: '例：[F12] 戌时藏经阁内，[[林雪]]指尖触到锦盒空槽时脸色微变，确认残月玉佩已被调包为仿品，盒底残留青铜印痕。她拉住主角衣袖压低声音道“此事莫让长老知晓”，两人击掌约定三日内暗查库房值守名录。',
         tailInstruction: 'events 精选 6–20 条，每条不超过 200 字，完整保留因果、重要原话、神态动作与人物间小互动。episode_summary 800–1200 字，按时间顺序叙述细节。'
+    },
+    custom: {
+        id: 'custom',
+        label: '自定义详略要求',
+        shortLabel: '自定义',
+        badge: '由你直接填写篇幅与保留重点',
+        desc: '自由规定每批抽取多少条、每条写多长，以及想重点保留的对白、心理或细节规则。',
+        example: '例如：events 精选 8–20 条，每条 150 字以内，重点保留主角与关键角色之间的台词原话与承诺。',
+        tailInstruction: ''
     }
 };
 
 export function resolveExtractDetailPreset(settings) {
     const id = settings?.prompts?.detailPreset;
+    if (id === 'custom') {
+        const customText = String(settings?.prompts?.customDetailInstruction || '').trim();
+        return {
+            ...EXTRACT_DETAIL_PRESETS.custom,
+            tailInstruction: customText || EXTRACT_DETAIL_PRESETS.rich.tailInstruction
+        };
+    }
     return EXTRACT_DETAIL_PRESETS[id] || EXTRACT_DETAIL_PRESETS.telegraph;
+}
+
+/** 统一解析自动隐藏楼层时保留的最近原文层数（优先独立配置 runner.autoHideKeepFloors，老存档兼容回退 injection.overlap）。 */
+export function resolveAutoHideKeepFloors(settings) {
+    const raw = settings?.runner?.autoHideKeepFloors;
+    if (raw !== undefined && raw !== null && raw !== '') {
+        const n = Math.floor(Number(raw));
+        if (Number.isFinite(n) && n >= 0) return n;
+    }
+    const fallback = Math.floor(Number(settings?.injection?.overlap ?? 4));
+    return Number.isFinite(fallback) && fallback >= 0 ? fallback : 4;
 }
 
 export const DEFAULT_STRIP_TAGS = [
@@ -178,6 +214,7 @@ export function createDefaultSettings() {
             bufferSize: 4,
             arcRemindEpisodes: 8,
             autoHideCompiledFloors: true,
+            autoHideKeepFloors: 4,
             wakeLock: false
         },
 
@@ -211,7 +248,17 @@ export function createDefaultSettings() {
         prompts: {
             genrePreset: 'xianxia',
             detailPreset: 'telegraph',
+            customDetailInstruction: '',
             customRules: GENRE_PRESETS.xianxia.customRules,
+            stPreset: {
+                enabled: false,
+                presetName: '', // '' 表示自动跟随当前酒馆激活的主预设
+                applyTo: {
+                    extract: true,
+                    synthesis: true,
+                    arc: true
+                }
+            },
             templates: {
                 extract: DEFAULT_PROMPTS.extract,
                 polish: DEFAULT_PROMPTS.polish,

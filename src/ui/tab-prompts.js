@@ -1,6 +1,14 @@
-// 页签 4：提示词与约束规则（题材预设一键填充、自定义编译约束、分阶段 Prompt 编辑器 + 只读 JSON Schema 护栏、黑名单与强制正名映射表）
+// 页签：提示词与约束规则（接入酒馆主预设适配模式、题材预设与自定义约束、可视化详略档位与示例、分阶段 Prompt 编辑器、标签过滤与词典干预）
 
-import { DEFAULT_PROMPTS, DEFAULT_STRIP_TAGS, EXTRACT_DETAIL_PRESETS, GENRE_PRESETS, LOCKED_EXTRACTION_SCHEMA } from '../config/defaults.js';
+import {
+    DEFAULT_PROMPTS,
+    DEFAULT_STRIP_TAGS,
+    EXTRACT_DETAIL_PRESETS,
+    GENRE_PRESETS,
+    LOCKED_EXTRACTION_SCHEMA,
+    resolveExtractDetailPreset
+} from '../config/defaults.js';
+import { extractStPresetMessages, listAvailableStPresets } from '../write-path/st-preset-bridge.js';
 import { showToast } from './workspace-dialog.js';
 
 function esc(s) {
@@ -13,20 +21,165 @@ function esc(s) {
 
 const TEMPLATE_META = [
     { id: 'extract', label: '① 事件与变更抽取', vars: '{{custom_rules}}, {{entity_index}}, {{batch_id}}, {{raw_batch}}' },
-    { id: 'polish', label: '② 状态小节润色（未启用 · 预留）', vars: '{{custom_rules}}, {{entity_name}}, {{facts_to_fold}}' },
-    { id: 'arc', label: '③ 整卷归档提炼（运行页「结卷归档」触发）', vars: '{{custom_rules}}, {{arc_range}}, {{episodes_text}}' }
+    { id: 'polish', label: '② 状态小节润色（预留）', vars: '{{custom_rules}}, {{entity_name}}, {{facts_to_fold}}' },
+    { id: 'arc', label: '③ 整卷归档提炼（结卷触发）', vars: '{{custom_rules}}, {{arc_range}}, {{episodes_text}}' }
 ];
 
 export function createPromptsTab(app) {
     let activeTpl = 'extract';
+    let showPresetPreview = false;
 
     return async function renderPrompts(container) {
         const settings = app.settingsStore.get();
         const p = settings.prompts;
+        const stPreset = {
+            enabled: false,
+            presetName: '',
+            applyTo: { extract: true, synthesis: true, arc: true },
+            ...(p.stPreset || {})
+        };
+        stPreset.applyTo = {
+            extract: true,
+            synthesis: true,
+            arc: true,
+            ...(p.stPreset?.applyTo || {})
+        };
 
         container.innerHTML = '';
 
-        // 1. 题材预设与自定义全局编译约束
+        // 0. 接入酒馆主预设适配模式（前置挂载酒馆预设提示词，将编译任务与 JSON 格式放入 User 消息栏）
+        const stContext = typeof app.getStContext === 'function' ? app.getStContext() : null;
+        const presetInfo = listAvailableStPresets(stContext);
+        const extractedPreview = showPresetPreview
+            ? extractStPresetMessages(stContext, { presetName: stPreset.presetName || '' })
+            : null;
+
+        const stPresetSec = document.createElement('section');
+        stPresetSec.className = 'wc-section';
+        stPresetSec.innerHTML = `
+            <div class="wc-section-head">
+                <h3 class="wc-section-title">酒馆主预设适配（将任务与 JSON 格式放入用户输入栏）</h3>
+                <button type="button" class="wc-btn wc-btn-sm" id="wc-preview-st-preset">${showPresetPreview ? '收起预设预览' : '预览读到的预设'}</button>
+            </div>
+            <label class="wc-check-row" style="min-height:36px;">
+                <input type="checkbox" id="wc-st-preset-toggle" ${stPreset.enabled ? 'checked' : ''} />
+                <span>开启酒馆预设适配：发送副模型时前置挂载酒馆主预设提示词，并把编译任务与 JSON 输出格式全部放入最后一条 User 消息</span>
+            </label>
+            <div class="wc-muted" style="line-height:1.6;">
+                适合使用各类酒馆破限预设、防截断预设或自定义系统预设的玩家。开启后会自动跳过主聊天历史、世界书与角色卡占位符，只带入预设中的有效系统/破限条目；关闭时则使用纯内置的 System + User 精简结构。
+            </div>
+            <div class="wc-grid-2" style="margin-top:8px;">
+                <label class="wc-field">
+                    <span class="wc-label">选用酒馆预设</span>
+                    <select class="wc-select" id="wc-st-preset-select" ${!stPreset.enabled ? 'disabled' : ''}>
+                        <option value="" ${!stPreset.presetName ? 'selected' : ''}>自动跟随当前激活的酒馆主预设${presetInfo.activePresetName ? `（当前：${esc(presetInfo.activePresetName)}）` : ''}</option>
+                        ${presetInfo.presetNames.map((name) => `<option value="${esc(name)}" ${stPreset.presetName === name ? 'selected' : ''}>${esc(name)}</option>`).join('')}
+                    </select>
+                </label>
+                <div class="wc-field">
+                    <span class="wc-label">生效阶段</span>
+                    <div class="wc-row" style="gap:12px;min-height:38px;">
+                        <label class="wc-check-row" style="min-height:32px;">
+                            <input type="checkbox" data-preset-stage="extract" ${stPreset.applyTo.extract ? 'checked' : ''} ${!stPreset.enabled ? 'disabled' : ''} />
+                            <span>批次抽取</span>
+                        </label>
+                        <label class="wc-check-row" style="min-height:32px;">
+                            <input type="checkbox" data-preset-stage="synthesis" ${stPreset.applyTo.synthesis ? 'checked' : ''} ${!stPreset.enabled ? 'disabled' : ''} />
+                            <span>画像刷新</span>
+                        </label>
+                        <label class="wc-check-row" style="min-height:32px;">
+                            <input type="checkbox" data-preset-stage="arc" ${stPreset.applyTo.arc ? 'checked' : ''} ${!stPreset.enabled ? 'disabled' : ''} />
+                            <span>整卷归档</span>
+                        </label>
+                    </div>
+                </div>
+            </div>
+            ${!presetInfo.available ? '<div class="wc-muted" style="font-size:12px;">当前环境未探测到酒馆 Chat Completion 预设列表（在酒馆对话页中打开本插件时将自动读取）。</div>' : ''}
+            ${showPresetPreview ? `
+                <div class="wc-log-box" style="max-height:200px;margin-top:8px;">${
+                    extractedPreview?.ok
+                        ? esc(`已从「${extractedPreview.presetName}」读取 ${extractedPreview.messages.length} 条有效预设消息（已自动跳过 ${extractedPreview.skippedCount} 条占位符/空条目）：\n\n` +
+                            extractedPreview.messages.map((m, idx) => `${idx + 1}. [${m.role}] ${m.name}\n${m.content.slice(0, 140)}${m.content.length > 140 ? '…' : ''}`).join('\n\n') +
+                            '\n\n最后附加：[user] ST-WikiCore 任务指令 + 锁定 JSON Schema + 待编译原文')
+                        : esc(`未能读取到有效预设条目：${extractedPreview?.reason || '未知原因'}。实际运行时仍会将任务与 JSON 格式放入 User 消息兜底发送。`)
+                }</div>
+            ` : ''}
+        `;
+
+        stPresetSec.querySelector('#wc-st-preset-toggle').addEventListener('change', async (e) => {
+            await app.settingsStore.setPath('prompts.stPreset.enabled', e.target.checked);
+            showToast(e.target.checked ? '已开启酒馆主预设适配模式' : '已切换回纯内置模板模式');
+            renderPrompts(container);
+        });
+        stPresetSec.querySelector('#wc-st-preset-select').addEventListener('change', async (e) => {
+            await app.settingsStore.setPath('prompts.stPreset.presetName', e.target.value);
+            showToast(e.target.value ? `已指定预设：${e.target.value}` : '已设为自动跟随当前激活主预设');
+            if (showPresetPreview) renderPrompts(container);
+        });
+        stPresetSec.querySelectorAll('[data-preset-stage]').forEach((cb) => {
+            cb.addEventListener('change', async () => {
+                await app.settingsStore.setPath(`prompts.stPreset.applyTo.${cb.dataset.presetStage}`, cb.checked);
+            });
+        });
+        stPresetSec.querySelector('#wc-preview-st-preset').addEventListener('click', () => {
+            showPresetPreview = !showPresetPreview;
+            renderPrompts(container);
+        });
+        container.appendChild(stPresetSec);
+
+        // 1. 抽取详略档位（卡片化展示篇幅指标与同事件对照示例 + 支持自定义手写要求）
+        const activeDetailId = EXTRACT_DETAIL_PRESETS[p.detailPreset] ? p.detailPreset : 'telegraph';
+        const resolvedDetail = resolveExtractDetailPreset(settings);
+        const detailSec = document.createElement('section');
+        detailSec.className = 'wc-section';
+        detailSec.innerHTML = `
+            <div class="wc-section-head">
+                <h3 class="wc-section-title">抽取详略程度（单批事件写多细）</h3>
+            </div>
+            <div class="wc-muted" style="margin-bottom:8px;">决定副模型把聊天整理成百科条目时的篇幅与细节保留度；下面给出同一段剧情在不同档位下的实际效果对比，也可以选「自定义详略要求」自己规定字数与重点。</div>
+            <div class="wc-detail-grid" role="radiogroup" aria-label="抽取详略档位">
+                ${Object.values(EXTRACT_DETAIL_PRESETS).map((d) => {
+                    const checked = activeDetailId === d.id;
+                    return `
+                        <label class="wc-detail-card${checked ? ' is-selected' : ''}">
+                            <div class="wc-detail-card-head">
+                                <input type="radio" name="wc-detail-preset" value="${d.id}" ${checked ? 'checked' : ''} />
+                                <strong>${esc(d.label)}</strong>
+                            </div>
+                            <div class="wc-detail-badge">${esc(d.badge)}</div>
+                            <div class="wc-muted" style="font-size:12px;line-height:1.55;">${esc(d.desc)}</div>
+                            <div class="wc-detail-example">${esc(d.example)}</div>
+                        </label>
+                    `;
+                }).join('')}
+            </div>
+            ${activeDetailId === 'custom' ? `
+                <label class="wc-field" style="margin-top:10px;">
+                    <span class="wc-label">自定义详略要求（直接拼在每次抽取请求末尾）</span>
+                    <textarea class="wc-textarea" id="wc-custom-detail-inst" rows="3" placeholder="例如：events 精选 8–20 条，每条 150 字以内，完整保留人物重要对白原话与约定细节。episode_summary 600–900 字。">${esc(p.customDetailInstruction || '')}</textarea>
+                </label>
+                <div class="wc-row">
+                    <button type="button" class="wc-btn wc-btn-primary" id="wc-save-custom-detail">保存自定义详略</button>
+                </div>
+            ` : `
+                <div class="wc-muted" style="margin-top:8px;font-size:12px;">当前附带指令：<span class="wc-mono">${esc(resolvedDetail.tailInstruction)}</span></div>
+            `}
+        `;
+        detailSec.querySelectorAll('[name="wc-detail-preset"]').forEach((radio) => {
+            radio.addEventListener('change', async () => {
+                await app.settingsStore.setPath('prompts.detailPreset', radio.value);
+                showToast(`已切换详略档位：${EXTRACT_DETAIL_PRESETS[radio.value]?.label || radio.value}（下一批起生效）`);
+                renderPrompts(container);
+            });
+        });
+        detailSec.querySelector('#wc-save-custom-detail')?.addEventListener('click', async () => {
+            const val = detailSec.querySelector('#wc-custom-detail-inst').value.trim();
+            await app.settingsStore.setPath('prompts.customDetailInstruction', val);
+            showToast('自定义详略要求已保存', 'ok');
+        });
+        container.appendChild(detailSec);
+
+        // 2. 题材预设与自定义全局编译约束
         const rulesSec = document.createElement('section');
         rulesSec.className = 'wc-section';
         rulesSec.innerHTML = `
@@ -66,30 +219,7 @@ export function createPromptsTab(app) {
         });
         container.appendChild(rulesSec);
 
-        // 1.5 抽取详略预设（详细程度由提示词决定：给三档现成的，也保留下方自定义约束/模板的完全自由）
-        const detailSec = document.createElement('section');
-        detailSec.className = 'wc-section';
-        detailSec.innerHTML = `
-            <div class="wc-section-head">
-                <h3 class="wc-section-title">抽取详略预设（事实写多细）</h3>
-            </div>
-            <div class="wc-muted" style="margin-bottom:8px;">决定每批事件写成多细。想再个性化：上面的「本局专属编译纪律」和下面的分阶段模板都还能自由改，会和所选档位一起生效。</div>
-            ${Object.values(EXTRACT_DETAIL_PRESETS).map((d) => `
-                <label class="wc-row" style="align-items:flex-start;gap:8px;padding:6px 0;cursor:pointer;">
-                    <input type="radio" name="wc-detail-preset" value="${d.id}" ${(p.detailPreset || 'telegraph') === d.id ? 'checked' : ''} style="width:18px;height:18px;margin-top:2px;" />
-                    <span><strong>${esc(d.label)}</strong><br /><span class="wc-muted">${esc(d.desc)}</span></span>
-                </label>
-            `).join('')}
-        `;
-        detailSec.querySelectorAll('[name="wc-detail-preset"]').forEach((radio) => {
-            radio.addEventListener('change', async () => {
-                await app.settingsStore.setPath('prompts.detailPreset', radio.value);
-                showToast(`已切换详略档位：${EXTRACT_DETAIL_PRESETS[radio.value]?.label || radio.value}（下一批起生效）`);
-            });
-        });
-        container.appendChild(detailSec);
-
-        // 2. 分阶段 Prompt 模板编辑器 + 底部只读 JSON Schema 协议护栏
+        // 3. 分阶段 Prompt 模板编辑器 + 底部只读 JSON Schema 协议护栏
         const curTplMeta = TEMPLATE_META.find((t) => t.id === activeTpl) || TEMPLATE_META[0];
         const tplSec = document.createElement('section');
         tplSec.className = 'wc-section';
@@ -102,14 +232,14 @@ export function createPromptsTab(app) {
                 ${TEMPLATE_META.map((t) => `<button type="button" class="wc-seg-btn" data-tpl="${t.id}" aria-pressed="${activeTpl === t.id}">${t.label}</button>`).join('')}
             </div>
             <div class="wc-muted wc-mono">可用变量：${esc(curTplMeta.vars)}</div>
-            ${activeTpl === 'polish' ? '<div class="wc-muted" style="margin:4px 0;">提示：此模板目前没有任何流程会调用（预留功能），改它暂时不会影响编译效果。</div>' : ''}
+            ${activeTpl === 'polish' ? '<div class="wc-muted" style="margin:4px 0;">提示：此模板目前为预留功能，改它暂时不会影响编译效果。</div>' : ''}
             <textarea class="wc-textarea wc-textarea-mono" id="wc-tpl-editor" style="min-height:190px;">${esc(p.templates?.[activeTpl] || DEFAULT_PROMPTS[activeTpl])}</textarea>
             <div class="wc-row">
                 <button type="button" class="wc-btn wc-btn-primary" id="wc-save-tpl">保存当前阶段模板</button>
             </div>
             ${activeTpl === 'extract' ? `
                 <div class="wc-field">
-                    <span class="wc-label">底层锁定 JSON Schema 协议护栏（只读，保障代码合并器稳定解析）</span>
+                    <span class="wc-label">底层锁定 JSON Schema 协议护栏（只读，保障代码合并器稳定解析${stPreset.enabled ? '；已开启酒馆预设适配，将自动随任务一起放入 User 消息' : ''}）</span>
                     <textarea class="wc-textarea wc-textarea-mono" readonly style="min-height:140px;opacity:0.78;">${esc(LOCKED_EXTRACTION_SCHEMA)}</textarea>
                 </div>
             ` : ''}
@@ -132,7 +262,7 @@ export function createPromptsTab(app) {
         });
         container.appendChild(tplSec);
 
-        // 3. 自定义闭合标签过滤（过滤思维链、状态变量更新、预设自带小总结等，避免进入副模型与 Wiki）
+        // 4. 自定义闭合标签过滤
         const stripSec = document.createElement('section');
         stripSec.className = 'wc-section';
         const stripTags = Array.isArray(p.stripTags) ? p.stripTags : DEFAULT_STRIP_TAGS;
@@ -182,7 +312,7 @@ export function createPromptsTab(app) {
         });
         container.appendChild(stripSec);
 
-        // 4. 词典干预表（黑名单 + 强制正名映射表 @container 响应式）
+        // 5. 词典干预表（黑名单 + 强制正名映射表）
         const dictSec = document.createElement('section');
         dictSec.className = 'wc-section';
         const blacklist = p.blacklist || [];

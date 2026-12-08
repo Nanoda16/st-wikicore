@@ -271,13 +271,14 @@ dialog.wc-workspace::backdrop {
 }
 
 /* ===========================
- * 无障碍页签栏（Tabs）
+ * 无障碍页签栏（Tabs · 等宽均分 + 黑白简笔画小图标）
  * =========================== */
 .wc-tablist {
-    display: flex;
+    display: grid;
+    grid-template-columns: repeat(7, minmax(0, 1fr));
     align-items: stretch;
-    gap: 4px;
-    padding: 0 14px;
+    gap: 2px;
+    padding: 0 10px;
     border-bottom: 1px solid var(--wc-border);
     background: var(--wc-surface);
     overflow-x: auto;
@@ -294,18 +295,55 @@ dialog.wc-workspace::backdrop {
     position: relative;
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    justify-content: center;
+    gap: 5px;
     min-height: 44px;
-    padding: 0 14px;
+    min-width: 0;
+    padding: 0 8px;
     border: none;
     background: transparent;
     color: var(--wc-ink-muted);
     font-family: var(--wc-font);
-    font-size: 14px;
+    font-size: 13.5px;
     font-weight: 500;
     white-space: nowrap;
     cursor: pointer;
     flex-shrink: 0;
+    transition: color 140ms var(--wc-ease);
+}
+
+.wc-tab-icon-wrap {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    opacity: 0.72;
+    transition: opacity 140ms var(--wc-ease);
+}
+
+.wc-tab:hover .wc-tab-icon-wrap,
+.wc-tab[aria-selected="true"] .wc-tab-icon-wrap {
+    opacity: 1;
+}
+
+.wc-tab-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+@media (max-width: 760px) {
+    .wc-tablist {
+        display: flex;
+        gap: 2px;
+        padding: 0 8px;
+    }
+
+    .wc-tab {
+        flex: 0 0 106px;
+        width: 106px;
+        padding: 0 6px;
+        font-size: 13px;
+    }
 }
 
 .wc-tab:hover {
@@ -345,6 +383,12 @@ dialog.wc-workspace::backdrop {
     color: var(--wc-warn);
     font-size: 11px;
     font-weight: 600;
+}
+
+.wc-tab-count[hidden],
+dialog.wc-workspace [hidden]:not([hidden="until-found"]),
+.wc-root [hidden]:not([hidden="until-found"]) {
+    display: none !important;
 }
 
 /* 主内容滚区（严禁在 [role="tabpanel"] 本身写 padding/border/background） */
@@ -1001,22 +1045,25 @@ dialog.wc-workspace input[type="range"].wc-range:focus-visible::-webkit-slider-t
 }
 
 /* ===========================
- * 页签 2：双栏 Wiki 编辑器布局
+ * 页签 2：双栏 Wiki 编辑器布局（桌面左栏吸顶双栏 / 窄屏两级目录⇄详情切换）
  * =========================== */
+.wc-wiki-shell {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    min-width: 0;
+}
+
 .wc-wiki-layout {
     display: grid;
-    grid-template-columns: 290px minmax(0, 1fr);
+    grid-template-columns: 300px minmax(0, 1fr);
     gap: 16px;
     align-items: start;
 }
 
-@media (max-width: 860px) {
-    .wc-wiki-layout {
-        grid-template-columns: minmax(0, 1fr);
-    }
-}
-
 .wc-wiki-sidebar {
+    position: sticky;
+    top: 0;
     border: 1px solid var(--wc-border);
     border-radius: 14px;
     background: var(--wc-surface);
@@ -1025,6 +1072,122 @@ dialog.wc-workspace input[type="range"].wc-range:focus-visible::-webkit-slider-t
     flex-direction: column;
     gap: 10px;
     min-width: 0;
+    max-height: calc(100dvh - 210px);
+}
+
+.wc-wiki-dir-list {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    flex: 1 1 auto;
+    min-height: 0;
+}
+
+.wc-wiki-dir-item {
+    align-items: center;
+    gap: 8px;
+}
+
+.wc-wiki-dir-main {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.wc-wiki-dir-title {
+    font-weight: 600;
+    font-size: 14px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.wc-wiki-dir-summary {
+    font-size: 12px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.wc-wiki-dir-tag {
+    flex-shrink: 0;
+}
+
+.wc-wiki-dir-arrow {
+    color: var(--wc-ink-muted);
+    font-size: 16px;
+    line-height: 1;
+    flex-shrink: 0;
+}
+
+.wc-chip-count {
+    font-family: var(--wc-mono);
+    font-size: 11px;
+    opacity: 0.72;
+    margin-left: 2px;
+}
+
+.wc-wiki-detail-nav {
+    position: sticky;
+    top: 0;
+    z-index: 6;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 10px;
+    margin: -4px -4px 4px;
+    border: 1px solid var(--wc-border);
+    border-radius: 10px;
+    background: var(--wc-bg);
+}
+
+.wc-wiki-nav-title {
+    font-size: 13px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+}
+
+.wc-mobile-only {
+    display: none !important;
+}
+
+@media (max-width: 860px) {
+    .wc-mobile-only {
+        display: inline-flex !important;
+    }
+
+    .wc-wiki-detail-nav.wc-mobile-only {
+        display: flex !important;
+    }
+
+    .wc-wiki-layout {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .wc-wiki-sidebar {
+        position: static;
+        max-height: none;
+    }
+
+    /* 手机端取消内部嵌套滚动，统一走外层单滚动条，彻底杜绝滑不动和误触 */
+    .wc-wiki-dir-list {
+        overflow-y: visible;
+        max-height: none;
+    }
+
+    .wc-wiki-shell[data-mobile-view="list"] .wc-wiki-editor-pane {
+        display: none;
+    }
+
+    .wc-wiki-shell[data-mobile-view="detail"] .wc-wiki-topbar,
+    .wc-wiki-shell[data-mobile-view="detail"] .wc-wiki-sidebar {
+        display: none;
+    }
 }
 
 .wc-wiki-editor-pane {
@@ -1787,5 +1950,196 @@ dialog.wc-workspace .wc-agent-perm-select {
     .wc-send-step[data-status="done"]:not(:last-child),
     .wc-send-step[data-status="done"]:not(:last-child) + .wc-send-arrow {
         display: none;
+    }
+}
+
+
+/* ===========================
+ * 数字输入与快捷参考配置并行控件
+ * =========================== */
+.wc-num-ref-field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.wc-num-ref-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+}
+
+dialog.wc-workspace .wc-num-input,
+.wc-root .wc-num-input {
+    width: 118px;
+    min-width: 96px;
+    flex: 0 0 auto;
+    font-family: var(--wc-mono);
+    font-variant-numeric: tabular-nums;
+}
+
+dialog.wc-workspace .wc-num-input-sm,
+.wc-root .wc-num-input-sm {
+    width: 78px;
+    min-width: 68px;
+    flex: 0 0 auto;
+    font-family: var(--wc-mono);
+    font-variant-numeric: tabular-nums;
+    text-align: center;
+}
+
+.wc-ref-chips {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px;
+    flex: 1 1 auto;
+}
+
+dialog.wc-workspace .wc-ref-chip,
+.wc-root .wc-ref-chip {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 28px;
+    padding: 0 9px;
+    border-radius: 7px;
+    border: 1px solid var(--wc-border);
+    background: var(--wc-surface);
+    color: var(--wc-ink-muted);
+    font-family: var(--wc-mono);
+    font-size: 12px;
+    line-height: 1;
+    cursor: pointer;
+    transition: background-color 140ms var(--wc-ease), color 140ms var(--wc-ease), border-color 140ms var(--wc-ease);
+}
+
+dialog.wc-workspace .wc-ref-chip:hover,
+.wc-root .wc-ref-chip:hover {
+    background: var(--wc-hover);
+    color: var(--wc-ink);
+    border-color: var(--wc-border-strong);
+}
+
+dialog.wc-workspace .wc-ref-chip.is-active,
+.wc-root .wc-ref-chip.is-active {
+    background: var(--wc-btn-bg);
+    color: var(--wc-btn-ink);
+    border-color: var(--wc-btn-bg);
+    font-weight: 600;
+}
+
+/* 自动隐藏楼层保留设置块 */
+.wc-hide-config-box {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 10px;
+    border: 1px solid var(--wc-border);
+    border-radius: 10px;
+    background: var(--wc-surface);
+}
+
+.wc-hide-keep-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding-left: 2px;
+}
+
+/* 抽取详略卡片对照区 */
+.wc-detail-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+}
+
+.wc-detail-card {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 12px;
+    border: 1px solid var(--wc-border);
+    border-radius: 12px;
+    background: var(--wc-surface);
+    cursor: pointer;
+    transition: border-color 160ms var(--wc-ease), background-color 160ms var(--wc-ease);
+}
+
+.wc-detail-card:hover {
+    border-color: var(--wc-border-strong);
+}
+
+.wc-detail-card.is-selected {
+    border-color: var(--wc-ink);
+    background: var(--wc-surface-elevated);
+    box-shadow: inset 0 0 0 1px var(--wc-ink);
+}
+
+.wc-detail-card-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 14px;
+    color: var(--wc-ink);
+}
+
+.wc-detail-card-head input[type="radio"] {
+    width: 17px;
+    height: 17px;
+    margin: 0;
+    flex-shrink: 0;
+    accent-color: var(--wc-ink);
+}
+
+.wc-detail-badge {
+    display: inline-block;
+    align-self: flex-start;
+    padding: 2px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--wc-border);
+    background: var(--wc-bg);
+    color: var(--wc-ink);
+    font-family: var(--wc-mono);
+    font-size: 11.5px;
+    line-height: 1.45;
+}
+
+.wc-detail-example {
+    margin-top: 2px;
+    padding: 7px 9px;
+    border-radius: 8px;
+    background: var(--wc-bg);
+    border: 1px dashed var(--wc-border);
+    color: var(--wc-ink-muted);
+    font-size: 12px;
+    line-height: 1.55;
+}
+
+/* 提示横幅（透视镜截断诊断） */
+.wc-callout {
+    padding: 9px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--wc-border);
+    font-size: 12.5px;
+    line-height: 1.6;
+}
+
+.wc-callout-warn {
+    border-color: var(--wc-warn);
+    background: var(--wc-warn-bg);
+    color: var(--wc-ink);
+}
+
+@media (max-width: 680px) {
+    .wc-detail-grid {
+        grid-template-columns: 1fr;
+    }
+
+    dialog.wc-workspace .wc-num-input,
+    .wc-root .wc-num-input {
+        width: 108px;
     }
 }

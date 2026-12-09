@@ -207,7 +207,7 @@ export function createGuideTab(app) {
                             <strong>增强 2：前台决策路由模型，专治「上次你答应我的那个东西」</strong>
                             <p>当你不点名、只用代词和暗喻翻旧账时，向量模型也猜不出「那个」是谁，这时就轮到决策模型结合最近两楼上下文来推理。现在支持两种玩法：</p>
                             <p><strong>玩法 A · 普通轻量对话 LLM：</strong>在「接口连接」展开「前台决策路由模型」，选「普通对话 LLM」，推荐绑定速度快、理解稳的轻量模型，例如 <span class="wc-mono">gemini-3.5-flash-lite</span> 或 <span class="wc-mono">deepseek-chat</span>。它会直接锁定词条并把暗喻改写成关键词回喂本地引擎再搜一遍。避坑提示：别选 7B/9B 极小模型，也别选默认带长思考链的 <span class="wc-mono">gemini-3.5-flash</span>。</p>
-                            <p><strong>玩法 B · Gemini Decisions 专化接口：</strong>如果你有 Google AI Studio 的 Gemini Key 或自建兼容端点，切到「Gemini Decisions 专化接口」，填好 Key 和 <span class="wc-mono">gemini-decision-1</span>。它 0 输出 token、绝不报 JSON 格式错，约 1~1.5 秒就能给全库最多 120 个实体并行打相关性概率分。</p>
+                            <p><strong>玩法 B · 专化决策接口（支持 OpenRouter 免费模型与 Google）：</strong>切到「专化决策接口」，推荐直接点「OpenRouter 免费决策」预设，填入你的 OpenRouter Key 后点「拉取决策模型」，就能抓出免费专化模型：追求极限准确首选 <span class="wc-mono">perplexity/pplx-decider-v1.3:free</span>（实测极隐晦回忆也能稳中，约 2~3 秒），追求极速选 <span class="wc-mono">perplexity/pplx-decider-flash-v1.3:free</span>（120 实体并行约 0.6 秒）；也同样支持 Google AI Studio 的 <span class="wc-mono">gemini-decision-1</span> 与自建 OpenJev 端点。0 输出 token、绝不报 JSON 格式错。</p>
                             <p><strong>怎么开启最省心：</strong>绑好模型后去「注入透视」把决策路由切到「智能按需」。日常绝大多数正常聊天都会零延迟跳过，只有出现隐晦回忆追问时才请它出马；同一句话连刷重抽直接复用缓存，不重复等也不多花钱。</p>
                         </div>
                     </div>

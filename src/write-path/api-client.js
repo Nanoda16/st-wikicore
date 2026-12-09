@@ -400,19 +400,110 @@ export async function createEmbeddingsBatch({
     }
 }
 
-/** 规范化 Google Gemini Decisions API 端点地址，默认指向 https://generativelanguage.googleapis.com/v1beta/decisions。 */
-export function normalizeGeminiDecisionsUrl(rawUrl = '') {
+/** 识别专化决策接口所属协议厂商（google 使用 input + x-goog-api-key；openrouter / systemone 使用 state + Bearer）。 */
+export function detectDecisionsVendor(rawUrl = '', model = '') {
+    const u = String(rawUrl || '').trim().toLowerCase();
+    const m = String(model || '').trim().toLowerCase();
+    if (u.includes('openrouter.ai') || u.includes('/api/alpha/decisions')) return 'openrouter';
+    if (u.includes('typesafe.ai') || u.includes('/systemone')) return 'systemone';
+    if (u.includes('googleapis.com') || u.includes('/v1beta/decisions')) return 'google';
+    if (m.includes('pplx-decider') || m.includes('lingdt-decision') || m.includes(':free') || m.includes('jev') || m.includes('liquid/d1')) {
+        return u.includes('/systemone') ? 'systemone' : 'openrouter';
+    }
+    return 'google';
+}
+
+/** 规范化专化 Decisions API 端点地址（兼容 Google /v1beta/decisions、OpenRouter /api/alpha/decisions 与 TypeSafe/OpenJev /v1/systemone）。 */
+export function normalizeGeminiDecisionsUrl(rawUrl = '', { vendor = '' } = {}) {
     let url = String(rawUrl || '').trim();
-    if (!url) return 'https://generativelanguage.googleapis.com/v1beta/decisions';
+    const v = vendor || detectDecisionsVendor(url);
+    if (!url) {
+        if (v === 'openrouter') return 'https://openrouter.ai/api/alpha/decisions';
+        if (v === 'systemone') return 'https://api.typesafe.ai/v1/systemone';
+        return 'https://generativelanguage.googleapis.com/v1beta/decisions';
+    }
     url = url.replace(/\/+$/, '');
-    if (/\/decisions$/i.test(url)) return url;
+    if (/\/decisions$/i.test(url) || /\/systemone$/i.test(url)) return url;
+    if (/openrouter\.ai/i.test(url)) {
+        const origin = url.replace(/\/api(?:\/(?:v1|alpha))?$/i, '');
+        return `${origin}/api/alpha/decisions`;
+    }
+    if (/typesafe\.ai/i.test(url)) {
+        return /\/v1$/i.test(url) ? `${url}/systemone` : `${url}/v1/systemone`;
+    }
     if (/\/v1beta$/i.test(url) || /\/v1alpha$/i.test(url) || /\/v1$/i.test(url)) {
         return `${url}/decisions`;
     }
     return `${url}/v1beta/decisions`;
 }
 
-/** 调用 Google Gemini Decisions API (/v1beta/decisions)：单次前向评估多道 noul / choice / score 问题，0 输出 token。 */
+export const normalizeDecisionsUrl = normalizeGeminiDecisionsUrl;
+
+/** 拉取专化决策模型列表（OpenRouter 自动走 ?output_modalities=decisions 并将 :free 免费模型置顶）。 */
+export async function fetchDecisionModels({
+    baseUrl = '',
+    apiKey = '',
+    useStProxy = false,
+    timeoutMs = 15000,
+    fetchImpl = globalThis.fetch
+} = {}) {
+    const raw = String(baseUrl || '').trim().replace(/\/+$/, '');
+    const vendor = detectDecisionsVendor(raw);
+    let modelsUrl = '';
+    if (vendor === 'openrouter' || /openrouter\.ai/i.test(raw)) {
+        const origin = raw ? raw.replace(/\/api(?:\/.*)?$/i, '') : 'https://openrouter.ai';
+        modelsUrl = `${origin}/api/v1/models?output_modalities=decisions`;
+    } else if (/googleapis\.com/i.test(raw)) {
+        return [
+            { id: 'gemini-decision-1', name: 'Google Gemini Decision 1', isFree: false, contextLength: 262144 }
+        ];
+    } else {
+        const origin = raw.replace(/\/(?:v1beta|v1alpha|v1|api\/alpha)\/(?:decisions|systemone)$/i, '');
+        modelsUrl = /\/v1$/i.test(origin) ? `${origin}/models` : `${origin}/v1/models`;
+    }
+
+    const headers = { Accept: 'application/json' };
+    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+    const { json } = await dispatchHttp({
+        url: modelsUrl,
+        method: 'GET',
+        headers,
+        useStProxy,
+        timeoutMs,
+        fetchImpl
+    });
+
+    const rawList = Array.isArray(json?.data) ? json.data : (Array.isArray(json?.models) ? json.models : []);
+    const mapped = rawList
+        .map((m) => {
+            const id = String(m?.id || m?.name || '').trim();
+            if (!id) return null;
+            const outMods = Array.isArray(m?.architecture?.output_modalities) ? m.architecture.output_modalities : [];
+            const isDecisionMod = outMods.includes('decisions') || /decision|decider|jev|kev|clef|d1/i.test(id);
+            const promptPrice = Number(m?.pricing?.prompt);
+            const reqPrice = Number(m?.pricing?.request || 0);
+            const isFree = id.endsWith(':free') || (Number.isFinite(promptPrice) && promptPrice === 0 && reqPrice === 0);
+            return {
+                id,
+                name: String(m?.name || id),
+                isFree,
+                isDecisionMod,
+                contextLength: Number(m?.context_length || 0)
+            };
+        })
+        .filter(Boolean);
+
+    const decisionOnly = mapped.filter((m) => m.isDecisionMod);
+    const finalList = decisionOnly.length > 0 ? decisionOnly : mapped;
+    finalList.sort((a, b) => {
+        if (a.isFree !== b.isFree) return a.isFree ? -1 : 1;
+        return a.id.localeCompare(b.id);
+    });
+    return finalList;
+}
+
+/** 调用专化 Decisions API（兼容 Google /v1beta/decisions、OpenRouter /api/alpha/decisions 与 TypeSafe/OpenJev /v1/systemone），0 输出 token。 */
 export async function callGeminiDecisions({
     baseUrl = '',
     apiKey = '',
@@ -420,44 +511,56 @@ export async function callGeminiDecisions({
     input = '',
     questions = {},
     useStProxy = false,
-    timeoutMs = 2800,
+    timeoutMs = 4500,
     signal = null,
     fetchImpl = globalThis.fetch
 }) {
-    const endpoint = normalizeGeminiDecisionsUrl(baseUrl);
+    const vendor = detectDecisionsVendor(baseUrl, model);
+    const endpoint = normalizeGeminiDecisionsUrl(baseUrl, { vendor });
     const headers = { 'Content-Type': 'application/json' };
-    if (apiKey) {
+    if (vendor === 'openrouter' || vendor === 'systemone') {
+        if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+        if (vendor === 'openrouter') {
+            headers['X-Title'] = 'ST-WikiCore';
+        }
+    } else if (apiKey) {
         headers['x-goog-api-key'] = apiKey;
         // 自定义兼容端点可能同时依赖 Bearer 头鉴权；官方 googleapis 仅需 x-goog-api-key
         if (!/googleapis\.com/i.test(endpoint)) {
             headers.Authorization = `Bearer ${apiKey}`;
         }
     }
+
+    const defaultModel = vendor === 'openrouter' ? 'perplexity/pplx-decider-v1.3:free' : 'gemini-decision-1';
+    const effModel = String(model || defaultModel).trim() || defaultModel;
+    const body = (vendor === 'openrouter' || vendor === 'systemone')
+        ? { model: effModel, state: String(input || ''), questions }
+        : { model: effModel, input: String(input || ''), questions };
+
     const { json } = await dispatchHttp({
         url: endpoint,
         method: 'POST',
         headers,
-        body: {
-            model: String(model || 'gemini-decision-1').trim() || 'gemini-decision-1',
-            input: String(input || ''),
-            questions
-        },
+        body,
         useStProxy,
-        timeoutMs: Math.max(800, Number(timeoutMs || 2800)),
+        timeoutMs: Math.max(800, Number(timeoutMs || 4500)),
         signal,
         fetchImpl
     });
 
     if (!json || typeof json.answers !== 'object') {
-        throw new Error('Gemini Decisions API 返回格式异常，缺少 answers 字段');
+        throw new Error('Decisions API 返回格式异常，缺少 answers 字段');
     }
     return {
         answers: json.answers,
-        usage: json.usage || null
+        usage: json.usage || null,
+        vendor
     };
 }
 
-/** 测试 Gemini Decisions API 连通性（仅发 1 道 noul 题，0 输出 token）。 */
+export const callDecisionsApi = callGeminiDecisions;
+
+/** 测试专化 Decisions API 连通性（仅发 1 道 noul 题，0 输出 token）。 */
 export async function testGeminiDecisionsConnection({
     baseUrl = '',
     apiKey = '',
@@ -483,15 +586,19 @@ export async function testGeminiDecisionsConnection({
         fetchImpl
     });
     const latencyMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
-    const prob = Number(res.answers?.ping?.noul);
+    const rawPing = res.answers?.ping;
+    const prob = Number(typeof rawPing === 'number' ? rawPing : (rawPing?.noul ?? rawPing?.probability ?? rawPing?.yes));
     if (!Number.isFinite(prob)) {
-        throw new Error('Gemini Decisions API 未返回有效的 noul 概率值');
+        throw new Error('Decisions API 未返回有效的 noul 概率值');
     }
     return {
         ok: true,
         latencyMs,
         probability: prob,
-        confidence: Number(res.answers?.ping?.confidence || 0),
+        confidence: Number(rawPing?.confidence || 0),
+        vendor: res.vendor || 'google',
         modelUsed: String(model || 'gemini-decision-1')
     };
 }
+
+export const testDecisionsConnection = testGeminiDecisionsConnection;

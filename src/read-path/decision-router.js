@@ -210,8 +210,13 @@ export function parseDecisionOutput(rawText, { codeToPageId = new Map(), titleTo
 
 export function resolveDecisionProtocol(profile = null) {
     if (!profile) return 'openai_chat';
-    if (profile.protocol === 'gemini_decisions' || profile.kind === 'decision') return 'gemini_decisions';
-    if (/gemini-decision/i.test(String(profile.model || '')) || /\/decisions$/i.test(String(profile.baseUrl || ''))) {
+    if (profile.protocol === 'gemini_decisions' || profile.protocol === 'decisions' || profile.kind === 'decision') {
+        return 'gemini_decisions';
+    }
+    const model = String(profile.model || '');
+    const baseUrl = String(profile.baseUrl || '');
+    if (/gemini-decision|pplx-decider|lingdt-decision|typesafe\/jev|liquid\/d1/i.test(model)
+        || /\/decisions$|\/systemone$/i.test(baseUrl)) {
         return 'gemini_decisions';
     }
     return 'openai_chat';
@@ -307,10 +312,15 @@ export function parseGeminiDecisionsAnswers(answers = {}, {
     maxPicks = 4,
     maxRawFloors = 2
 } = {}) {
+    const extractNoulProb = (ans) => {
+        if (typeof ans === 'number') return ans;
+        if (!ans || typeof ans !== 'object') return NaN;
+        return Number(ans.noul ?? ans.probability ?? ans.yes);
+    };
     const scoredEntities = [];
     for (const [qKey, pageId] of keyToPageId.entries()) {
         const ans = answers?.[qKey];
-        const prob = Number(ans?.noul);
+        const prob = extractNoulProb(ans);
         if (Number.isFinite(prob) && prob >= entityThreshold) {
             scoredEntities.push({ pageId, prob, confidence: Number(ans?.confidence || 0) });
         }
@@ -322,7 +332,7 @@ export function parseGeminiDecisionsAnswers(answers = {}, {
     const scoredRaw = [];
     for (const fl of rawFloorList || []) {
         const ans = answers?.[`raw_${fl}`];
-        const prob = Number(ans?.noul);
+        const prob = extractNoulProb(ans);
         if (Number.isFinite(prob) && prob >= rawThreshold) {
             scoredRaw.push({ floor: fl, prob });
         }

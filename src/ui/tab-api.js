@@ -4,6 +4,8 @@ import { classifyApiProfile } from '../config/defaults.js';
 import { resolveDecisionProtocol } from '../read-path/decision-router.js';
 import { generateId } from '../storage/mini-vcs.js';
 import {
+    detectDecisionsVendor,
+    fetchDecisionModels,
     fetchModels,
     normalizeGeminiDecisionsUrl,
     testConnection,
@@ -35,6 +37,7 @@ export function createApiTab(app) {
     let openDecisionPanel = false;
     let openAdvancedPanel = false;
     let decisionUiTab = ''; // '' 自动跟随当前绑定 | 'llm' | 'gemini_decisions'
+    let decFetchedModels = []; // [{ id, name, isFree, contextLength }]
 
     return async function renderApi(container) {
         const settings = app.settingsStore.get();
@@ -474,27 +477,33 @@ export function createApiTab(app) {
         });
         container.appendChild(embSec);
 
-        // ==================== 3. 可选增强 2：前台决策路由模型（LLM & Gemini Decisions 双协议） ====================
+        // ==================== 3. 可选增强 2：前台决策路由模型（LLM & 专化 Decisions 双协议） ====================
         const decSec = document.createElement('section');
         decSec.className = 'wc-section';
         const decBadge = boundDecProfile
             ? (boundDecProtocol === 'gemini_decisions'
-                ? `Gemini Decisions · ${boundDecProfile.model || 'gemini-decision-1'}`
+                ? `专化决策 · ${boundDecProfile.model || 'gemini-decision-1'}`
                 : `LLM · ${boundDecProfile.model || boundDecProfile.name}`)
             : '未绑定（默认关闭）';
+        const curDecUrl = geminiDecProfile?.baseUrl || 'https://openrouter.ai/api/alpha/decisions';
+        const curDecVendor = detectDecisionsVendor(curDecUrl, geminiDecProfile?.model || '');
+        const curDecModel = geminiDecProfile?.model || (curDecVendor === 'openrouter' ? 'perplexity/pplx-decider-v1.3:free' : 'gemini-decision-1');
+        const decModelList = decFetchedModels.length > 0
+            ? decFetchedModels
+            : (Array.isArray(geminiDecProfile?.cachedModels) ? geminiDecProfile.cachedModels.map((id) => ({ id, name: id, isFree: String(id).endsWith(':free') })) : []);
         decSec.innerHTML = `
             <details class="wc-disclosure" id="wc-dec-details" ${openDecisionPanel ? 'open' : ''}>
                 <summary>
-                    <span>可选增强：前台决策路由模型（支持普通 LLM 与 Gemini Decisions）</span>
+                    <span>可选增强：前台决策路由模型（普通 LLM / 专化 Decisions 接口）</span>
                     <span class="wc-tag ${boundDecProfile ? 'wc-tag-ok' : ''}" style="margin-left:auto;">${esc(decBadge)}</span>
                 </summary>
                 <div class="wc-disclosure-body">
                     <div class="wc-segmented" role="group" aria-label="决策路由协议类型">
                         <button type="button" class="wc-seg-btn" data-dec-proto="llm" aria-pressed="${decisionUiTab === 'llm'}">普通对话 LLM（OpenAI 兼容）</button>
-                        <button type="button" class="wc-seg-btn" data-dec-proto="gemini_decisions" aria-pressed="${decisionUiTab === 'gemini_decisions'}">Gemini Decisions 专化接口（0 输出 token）</button>
+                        <button type="button" class="wc-seg-btn" data-dec-proto="gemini_decisions" aria-pressed="${decisionUiTab === 'gemini_decisions'}">专化决策接口（OpenRouter 免费 / Google）</button>
                     </div>
                     ${decisionUiTab === 'llm' ? `
-                        <div class="wc-muted" style="font-size:12px;">直接选用上方已配好的轻量快模型（如 gemini-2.5-flash / deepseek-chat），负责改写隐喻检索词回喂本地引擎。</div>
+                        <div class="wc-muted" style="font-size:12px;">直接选用上方已配好的轻量快模型（如 gemini-3.5-flash-lite / deepseek-chat），负责识别暗喻并改写检索词回喂本地引擎。</div>
                         <label class="wc-field">
                             <span class="wc-label">绑定对话接口作为决策路由</span>
                             <select class="wc-select" id="wc-bind-decision-llm">
@@ -503,29 +512,45 @@ export function createApiTab(app) {
                             </select>
                         </label>
                     ` : `
-                        <div class="wc-muted" style="font-size:12px;">原生调用 Google <span class="wc-mono">/v1beta/decisions</span>，一次并发给候选词条打相关性概率分，约 0.2 秒出结果、零 JSON 报错。</div>
+                        <div class="wc-muted" style="font-size:12px;">原生调用专化 Decisions 协议（0 输出 token，并行返回相关性概率，零 JSON 幻觉）。自动适配 OpenRouter（state + Bearer）、Google AI Studio（input + x-goog-api-key）与 TypeSafe/OpenJev（/v1/systemone）。</div>
+                        <div class="wc-row" style="gap:6px;flex-wrap:wrap;">
+                            <span class="wc-muted" style="font-size:12px;">快捷预设：</span>
+                            <button type="button" class="wc-btn wc-btn-sm ${curDecVendor === 'openrouter' ? 'wc-btn-primary' : ''}" data-dec-preset="openrouter">OpenRouter 免费决策</button>
+                            <button type="button" class="wc-btn wc-btn-sm ${curDecVendor === 'google' ? 'wc-btn-primary' : ''}" data-dec-preset="google">Google AI Studio</button>
+                            <button type="button" class="wc-btn wc-btn-sm ${curDecVendor === 'systemone' ? 'wc-btn-primary' : ''}" data-dec-preset="systemone">TypeSafe / OpenJev</button>
+                        </div>
                         <div class="wc-grid-2">
                             <label class="wc-field">
                                 <span class="wc-label">Decisions 接口地址</span>
-                                <input class="wc-input" id="wc-dec-url" type="url" value="${esc(geminiDecProfile?.baseUrl || 'https://generativelanguage.googleapis.com/v1beta/decisions')}" placeholder="https://generativelanguage.googleapis.com/v1beta/decisions" />
+                                <input class="wc-input" id="wc-dec-url" type="url" value="${esc(curDecUrl)}" placeholder="https://openrouter.ai/api/alpha/decisions" />
                             </label>
                             <label class="wc-field">
-                                <span class="wc-label">Gemini API Key</span>
+                                <span class="wc-label">API Key（OpenRouter / Gemini / 自定义）</span>
                                 <div class="wc-row-nowrap">
-                                    <input class="wc-input wc-grow" id="wc-dec-key" type="${showDecKey ? 'text' : 'password'}" value="${esc(currentDecKey)}" placeholder="AIza..." autocomplete="off" />
+                                    <input class="wc-input wc-grow" id="wc-dec-key" type="${showDecKey ? 'text' : 'password'}" value="${esc(currentDecKey)}" placeholder="${curDecVendor === 'google' ? 'AIza...' : 'sk-or-v1-...'}" autocomplete="off" />
                                     <button type="button" class="wc-btn wc-btn-sm" id="wc-toggle-dec-key">${showDecKey ? '隐藏' : '显示'}</button>
                                 </div>
                             </label>
                         </div>
                         <div class="wc-field">
-                            <span class="wc-label">专化模型 ID</span>
+                            <span class="wc-label">专化决策模型 ID（OpenRouter 可点右侧直接抓取免费决策模型）</span>
                             <div class="wc-row">
-                                <input class="wc-input wc-grow" id="wc-dec-model" value="${esc(geminiDecProfile?.model || 'gemini-decision-1')}" placeholder="gemini-decision-1" />
+                                <input class="wc-input wc-grow" id="wc-dec-model" value="${esc(curDecModel)}" placeholder="perplexity/pplx-decider-v1.3:free" />
+                                <button type="button" class="wc-btn" id="wc-dec-fetch-models">拉取决策模型</button>
                                 <button type="button" class="wc-btn" id="wc-dec-test-conn">测试连通</button>
                                 <button type="button" class="wc-btn wc-btn-primary" id="wc-save-dec-gemini">保存并绑定为决策路由</button>
                                 ${boundDecProtocol === 'gemini_decisions' ? '<button type="button" class="wc-btn" id="wc-unbind-dec">解除绑定</button>' : ''}
                             </div>
                         </div>
+                        ${decModelList.length > 0 ? `
+                            <label class="wc-field">
+                                <span class="wc-label">从已拉取的决策模型中选择（共 ${decModelList.length} 个，免费模型已置顶）</span>
+                                <select class="wc-select" id="wc-dec-model-select">
+                                    <option value="">-- 点击选用模型 --</option>
+                                    ${decModelList.map((m) => `<option value="${esc(m.id)}" ${m.id === curDecModel ? 'selected' : ''}>${m.isFree ? '[免费] ' : ''}${esc(m.id)}${m.contextLength ? ` (${Math.round(m.contextLength / 1024)}K)` : ''}</option>`).join('')}
+                                </select>
+                            </label>
+                        ` : ''}
                         ${decTestStatus ? `
                             <div class="wc-banner" data-tone="${esc(decTestStatus.tone)}">
                                 <span>${esc(decTestStatus.text)}</span>
@@ -556,36 +581,94 @@ export function createApiTab(app) {
             renderApi(container);
         });
 
-        const saveGeminiDecProfile = async (bindNow = true) => {
-            const baseUrl = normalizeGeminiDecisionsUrl(decSec.querySelector('#wc-dec-url').value.trim());
-            const key = decSec.querySelector('#wc-dec-key').value.trim();
-            const model = decSec.querySelector('#wc-dec-model').value.trim() || 'gemini-decision-1';
+        const saveGeminiDecProfile = async (bindNow = true, overrides = null) => {
+            const rawUrl = overrides?.baseUrl ?? decSec.querySelector('#wc-dec-url')?.value?.trim() ?? '';
+            const rawModel = overrides?.model ?? decSec.querySelector('#wc-dec-model')?.value?.trim() ?? '';
+            const vendor = detectDecisionsVendor(rawUrl, rawModel);
+            const baseUrl = normalizeGeminiDecisionsUrl(rawUrl, { vendor });
+            const key = overrides?.key !== undefined ? overrides.key : (decSec.querySelector('#wc-dec-key')?.value?.trim() ?? '');
+            const defaultModel = vendor === 'openrouter'
+                ? 'perplexity/pplx-decider-v1.3:free'
+                : (vendor === 'systemone' ? 'jev-latest' : 'gemini-decision-1');
+            const model = rawModel || defaultModel;
+            const profileName = vendor === 'openrouter'
+                ? 'OpenRouter 专化决策'
+                : (vendor === 'systemone' ? 'SystemOne 专化决策' : 'Gemini Decisions 专化');
             let targetId = geminiDecProfile?.id || generateId('dec');
+            const cachedModels = decFetchedModels.length > 0
+                ? decFetchedModels.map((m) => m.id)
+                : (geminiDecProfile?.cachedModels || []);
             await app.settingsStore.update((draft) => {
                 const existing = draft.api.profiles.find((p) => p.id === targetId);
+                const payload = { kind: 'decision', protocol: 'gemini_decisions', name: profileName, baseUrl, model, cachedModels, timeoutMs: 4500 };
                 if (existing) {
-                    Object.assign(existing, { kind: 'decision', protocol: 'gemini_decisions', name: 'Gemini Decisions 专化', baseUrl, model, timeoutMs: 2800 });
+                    Object.assign(existing, payload);
                 } else {
-                    draft.api.profiles.push({
-                        id: targetId,
-                        kind: 'decision',
-                        protocol: 'gemini_decisions',
-                        name: 'Gemini Decisions 专化',
-                        baseUrl,
-                        model,
-                        timeoutMs: 2800
-                    });
+                    draft.api.profiles.push({ id: targetId, ...payload });
                 }
                 if (bindNow) draft.api.activeProfiles.decision = targetId;
                 return draft;
             });
             await app.settingsStore.setApiKey(targetId, key);
-            return { targetId, baseUrl, key, model };
+            return { targetId, baseUrl, key, model, vendor };
         };
 
+        decSec.querySelectorAll('[data-dec-preset]').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+                const preset = btn.dataset.decPreset;
+                const urlInput = decSec.querySelector('#wc-dec-url');
+                const modelInput = decSec.querySelector('#wc-dec-model');
+                if (preset === 'openrouter') {
+                    if (urlInput) urlInput.value = 'https://openrouter.ai/api/alpha/decisions';
+                    if (modelInput) modelInput.value = 'perplexity/pplx-decider-v1.3:free';
+                } else if (preset === 'google') {
+                    if (urlInput) urlInput.value = 'https://generativelanguage.googleapis.com/v1beta/decisions';
+                    if (modelInput) modelInput.value = 'gemini-decision-1';
+                } else if (preset === 'systemone') {
+                    if (urlInput) urlInput.value = 'https://api.typesafe.ai/v1/systemone';
+                    if (modelInput) modelInput.value = 'jev-latest';
+                }
+                decFetchedModels = [];
+                decTestStatus = null;
+                await saveGeminiDecProfile(false);
+                renderApi(container);
+            });
+        });
+
+        decSec.querySelector('#wc-dec-model-select')?.addEventListener('change', (e) => {
+            const val = e.target.value;
+            const input = decSec.querySelector('#wc-dec-model');
+            if (val && input) input.value = val;
+        });
+
+        decSec.querySelector('#wc-dec-fetch-models')?.addEventListener('click', async (ev) => {
+            const btn = ev.currentTarget;
+            const saved = await saveGeminiDecProfile(false);
+            btn.disabled = true;
+            const prevText = btn.textContent;
+            btn.textContent = '拉取中…';
+            try {
+                const list = await fetchDecisionModels({
+                    baseUrl: saved.baseUrl,
+                    apiKey: saved.key,
+                    useStProxy: app.settingsStore.get().api.useStProxy,
+                    fetchImpl: app.fetchImpl
+                });
+                decFetchedModels = list;
+                await saveGeminiDecProfile(false);
+                const freeCount = list.filter((m) => m.isFree).length;
+                showToast(`已拉取 ${list.length} 个决策模型${freeCount > 0 ? `（含 ${freeCount} 个免费模型已置顶）` : ''}`, 'ok');
+                renderApi(container);
+            } catch (err) {
+                showToast(`拉取决策模型失败：${err.message}`, 'danger');
+                btn.disabled = false;
+                btn.textContent = prevText;
+            }
+        });
+
         decSec.querySelector('#wc-save-dec-gemini')?.addEventListener('click', async () => {
-            await saveGeminiDecProfile(true);
-            showToast('已保存并绑定 Gemini Decisions 专化接口', 'ok');
+            const saved = await saveGeminiDecProfile(true);
+            showToast(`已保存并绑定专化决策接口（${saved.model}）`, 'ok');
             renderApi(container);
         });
         decSec.querySelector('#wc-unbind-dec')?.addEventListener('click', async () => {
@@ -595,8 +678,8 @@ export function createApiTab(app) {
         });
         decSec.querySelector('#wc-dec-test-conn')?.addEventListener('click', async () => {
             const saved = await saveGeminiDecProfile(false);
-            if (!saved.key && /googleapis\.com/i.test(saved.baseUrl)) {
-                showToast('请先填写 Gemini API Key', 'danger');
+            if (!saved.key && (/googleapis\.com/i.test(saved.baseUrl) || /openrouter\.ai/i.test(saved.baseUrl))) {
+                showToast('请先填写对应平台的 API Key', 'danger');
                 return;
             }
             decTestStatus = null;
@@ -608,7 +691,7 @@ export function createApiTab(app) {
                     useStProxy: app.settingsStore.get().api.useStProxy,
                     fetchImpl: app.fetchImpl
                 });
-                const okText = `Gemini Decisions 连通成功 · ${res.latencyMs}ms · noul=${res.probability.toFixed(2)}（0 输出 token）`;
+                const okText = `专化决策连通成功（${res.vendor}）· ${res.latencyMs}ms · noul=${res.probability.toFixed(2)}（0 输出 token）`;
                 decTestStatus = { tone: 'ok', text: okText };
                 showToast(okText, 'ok');
                 renderApi(container);

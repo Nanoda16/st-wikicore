@@ -304,7 +304,7 @@ export function createInjectionTab(app) {
                 ` : ''}
                 ${viewInspect?.decisionInfo?.triggered ? `
                     <div class="wc-muted" style="font-size:12px;">
-                        决策路由（${viewInspect.decisionInfo.protocol === 'gemini_decisions' ? 'Gemini Decisions' : 'LLM'}）：${viewInspect.decisionInfo.degraded
+                        决策路由（${viewInspect.decisionInfo.protocol === 'gemini_decisions' ? '专化决策' : 'LLM'}）：${viewInspect.decisionInfo.degraded
                             ? `已降级（${esc(viewInspect.decisionInfo.error || '超时')} · ${viewInspect.decisionInfo.elapsedMs.toFixed(0)}ms）`
                             : `${esc(viewInspect.decisionInfo.model || '')}${viewInspect.decisionInfo.fromCache ? ' · 命中缓存' : ''} · ${viewInspect.decisionInfo.elapsedMs.toFixed(0)}ms${viewInspect.decisionInfo.expandTerms?.length ? ` · 改写[${esc(viewInspect.decisionInfo.expandTerms.join('/'))}]` : ''}${viewInspect.decisionInfo.pickPageIds?.length ? ` · 选中 ${viewInspect.decisionInfo.pickPageIds.length} 项` : ''}`}
                     </div>

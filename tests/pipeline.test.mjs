@@ -3335,6 +3335,72 @@ async function run() {
         console.log('[v1.3.0-SmartPrune] section-aware smart pruning + _meta auto-heal tests passed');
     }
 
+    // 25. 多厂商专化决策接口兼容：OpenRouter /api/alpha/decisions (state + Bearer + ?output_modalities=decisions) 与 TypeSafe/OpenJev /v1/systemone
+    {
+        const {
+            detectDecisionsVendor,
+            normalizeDecisionsUrl,
+            callDecisionsApi,
+            fetchDecisionModels
+        } = await import('../src/write-path/api-client.js');
+
+        assert.equal(detectDecisionsVendor('https://openrouter.ai/api/alpha/decisions'), 'openrouter');
+        assert.equal(detectDecisionsVendor('https://api.typesafe.ai/v1/systemone'), 'systemone');
+        assert.equal(detectDecisionsVendor('https://generativelanguage.googleapis.com/v1beta/decisions'), 'google');
+
+        assert.equal(normalizeDecisionsUrl('https://openrouter.ai'), 'https://openrouter.ai/api/alpha/decisions');
+        assert.equal(normalizeDecisionsUrl('https://openrouter.ai/api/v1'), 'https://openrouter.ai/api/alpha/decisions');
+        assert.equal(normalizeDecisionsUrl('https://api.typesafe.ai'), 'https://api.typesafe.ai/v1/systemone');
+        assert.equal(normalizeDecisionsUrl('http://localhost:8080/v1/systemone'), 'http://localhost:8080/v1/systemone');
+
+        // 校验 OpenRouter 请求发的是 state + Authorization: Bearer，绝不误发 input 或 x-goog-api-key
+        let capturedOr = null;
+        const orRes = await callDecisionsApi({
+            baseUrl: 'https://openrouter.ai/api/v1',
+            apiKey: 'sk-or-test-key',
+            model: 'perplexity/pplx-decider-v1.3:free',
+            input: '测试上下文状态',
+            questions: { q1: { type: 'noul', instructions: '是否相关？' } },
+            fetchImpl: async (url, init) => {
+                capturedOr = { url, headers: init.headers, body: JSON.parse(init.body) };
+                return new Response(JSON.stringify({
+                    answers: { q1: { type: 'noul', noul: 0.91 } },
+                    usage: { prompt_tokens: 40, completion_tokens: 0 }
+                }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+            }
+        });
+        assert.equal(capturedOr.url, 'https://openrouter.ai/api/alpha/decisions');
+        assert.equal(capturedOr.headers.Authorization, 'Bearer sk-or-test-key');
+        assert.equal(capturedOr.headers['x-goog-api-key'], undefined);
+        assert.equal(capturedOr.body.state, '测试上下文状态', 'OpenRouter 决策接口必须使用 state 字段');
+        assert.equal(capturedOr.body.input, undefined);
+        assert.equal(orRes.answers.q1.noul, 0.91);
+        assert.equal(orRes.vendor, 'openrouter');
+
+        // 校验 OpenRouter 拉取决策模型走 ?output_modalities=decisions 且将 :free 免费模型置顶
+        let fetchedModelsUrl = '';
+        const decModels = await fetchDecisionModels({
+            baseUrl: 'https://openrouter.ai/api/alpha/decisions',
+            fetchImpl: async (url) => {
+                fetchedModelsUrl = url;
+                return new Response(JSON.stringify({
+                    data: [
+                        { id: 'google/gemini-decision-1', name: 'Gemini', pricing: { prompt: '0.0000001' }, architecture: { output_modalities: ['decisions'] }, context_length: 262144 },
+                        { id: 'perplexity/pplx-decider-v1.3:free', name: 'PPLX Free', pricing: { prompt: '0' }, architecture: { output_modalities: ['decisions'] }, context_length: 262144 },
+                        { id: 'antdigital/lingdt-decision-fast-1.0:free', name: 'LingDT Free', pricing: { prompt: '0' }, architecture: { output_modalities: ['decisions'] }, context_length: 32768 }
+                    ]
+                }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+            }
+        });
+        assert.equal(fetchedModelsUrl, 'https://openrouter.ai/api/v1/models?output_modalities=decisions');
+        assert.equal(decModels.length, 3);
+        assert.equal(decModels[0].isFree, true, '免费决策模型应排在最前');
+        assert.equal(decModels[1].isFree, true);
+        assert.equal(decModels[2].isFree, false);
+
+        console.log('[v1.3.1-Decisions] OpenRouter/SystemOne decisions protocol + free model discovery tests passed');
+    }
+
     vaultManager.dispose();
     console.log('[M2] ALL PIPELINE & ANTI-HALLUCINATION TESTS PASSED ✓');
 }

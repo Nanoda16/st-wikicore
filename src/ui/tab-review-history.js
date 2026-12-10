@@ -740,6 +740,13 @@ export function createReviewHistoryTab(app) {
                 if (preview.preservedRawCount > 0) {
                     lines.push(`已识别为仅 Wiki 导出包，自动保留当前库中的 ${preview.preservedRawCount} 份 raw/ 聊天原文（不会丢失溯源）。`);
                 }
+                if (preview.preservedMetaPaths?.length > 0) {
+                    lines.push(`导入包缺少 ${preview.preservedMetaPaths.length} 个核心元文件，将自动保留当前库的 _meta 骨架，不会被移除。`);
+                }
+                const prevFloor = Number(preview.head?.compiledThrough || 0);
+                if (preview.restoredCompiledThrough > 0 && preview.restoredCompiledThrough !== prevFloor) {
+                    lines.push(`已编译进度将同步恢复为 F${preview.restoredCompiledThrough}。`);
+                }
                 if (preview.diff.removed.length > 0) {
                     const sampleRemoved = preview.diff.removed.slice(0, 6).join('\n  - ');
                     lines.push(`将被移除的文件（${preview.diff.removed.length} 个）：\n  - ${sampleRemoved}${preview.diff.removed.length > 6 ? '\n  - …' : ''}`);
@@ -749,7 +756,11 @@ export function createReviewHistoryTab(app) {
                 const res = await importObsidianZip(buf, app.vcs, app.vaultManager, { preserveExistingRaw: 'auto' });
                 await app.persistMetadataPointer(app.vcs.buildMetadataPointer(res.commit));
                 app.syncStatus();
-                showToast(`导入成功：+${res.diff.added.length} / ~${res.diff.modified.length} / -${res.diff.removed.length}${res.preservedRawCount ? `（已保留 ${res.preservedRawCount} 份 raw）` : ''}`);
+                const toastNotes = [];
+                if (res.preservedRawCount) toastNotes.push(`保留 ${res.preservedRawCount} 份 raw`);
+                if (res.preservedMetaPaths?.length) toastNotes.push(`保留 ${res.preservedMetaPaths.length} 份 _meta`);
+                if (res.restoredCompiledThrough > 0) toastNotes.push(`进度 F${res.restoredCompiledThrough}`);
+                showToast(`导入成功：+${res.diff.added.length} / ~${res.diff.modified.length} / -${res.diff.removed.length}${toastNotes.length ? `（${toastNotes.join('，')}）` : ''}`);
                 renderReviewHistory(container);
             } catch (err) {
                 showToast(`导入失败：${err.message}`, 'danger');

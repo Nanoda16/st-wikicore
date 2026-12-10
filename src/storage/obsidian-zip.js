@@ -145,8 +145,42 @@ function unpackZipForImport(zipBytes) {
     return { incomingFiles, incomingRawCount, incomingWikiCount, manifest, importMode };
 }
 
-// 导入前预演计算：识别是否「仅 Wiki 包」、默认自动保留当前 HEAD 的 raw/ 原文层，并返回精准 diff 供确认弹窗展示
-export async function previewObsidianZipImport(zipBytes, vcs, { preserveExistingRaw = 'auto' } = {}) {
+const CORE_META_PATHS = [
+    'wiki/_meta/canon.md',
+    'wiki/_meta/state.md',
+    'wiki/_meta/timeline.md',
+    'wiki/_meta/foreshadowing.md'
+];
+
+function inferMaxFloorFromFiles(filesMap = {}) {
+    let maxFloor = 0;
+    for (const relPath of Object.keys(filesMap || {})) {
+        const mRaw = relPath.match(/^raw\/chats\/f(\d+)-(\d+)\.md$/i);
+        if (mRaw) {
+            maxFloor = Math.max(maxFloor, Number(mRaw[2]) || 0);
+            continue;
+        }
+        const mEp = relPath.match(/^wiki\/episodes\/ep-(\d+)-(\d+)\.md$/i);
+        if (mEp) {
+            maxFloor = Math.max(maxFloor, Number(mEp[2]) || 0);
+        }
+    }
+    return maxFloor;
+}
+
+function resolveImportedCompiledThrough({ manifest = null, finalFiles = {}, head = null, importMode = 'full', preservedRawCount = 0 } = {}) {
+    const manifestFloor = Math.max(0, Math.floor(Number(manifest?.compiledThrough) || 0));
+    const inferredFloor = inferMaxFloorFromFiles(finalFiles);
+    const headFloor = Math.max(0, Math.floor(Number(head?.compiledThrough) || 0));
+    const zipFloor = Math.max(manifestFloor, inferredFloor);
+    if (importMode === 'wiki-only' && preservedRawCount > 0) {
+        return Math.max(headFloor, zipFloor);
+    }
+    return zipFloor > 0 ? zipFloor : headFloor;
+}
+
+// 导入前预演计算：识别是否「仅 Wiki 包」、默认自动保留当前 HEAD 的 raw/ 原文层与缺失的核心 _meta 文件，并恢复游标与精准 diff
+export async function previewObsidianZipImport(zipBytes, vcs, { preserveExistingRaw = 'auto', preserveMissingMeta = true } = {}) {
     const { incomingFiles, incomingRawCount, incomingWikiCount, manifest, importMode } = unpackZipForImport(zipBytes);
     const head = await vcs.getHeadCommit();
     const oldTree = head?.tree || {};
@@ -155,16 +189,30 @@ export async function previewObsidianZipImport(zipBytes, vcs, { preserveExisting
     const shouldPreserveRaw = preserveExistingRaw === true
         || (preserveExistingRaw === 'auto' && incomingRawCount === 0);
 
+    const existingRawPaths = (shouldPreserveRaw && head)
+        ? Object.keys(oldTree).filter((p) => p.startsWith('raw/') && !(p in finalFiles))
+        : [];
+    const missingMetaPaths = (preserveMissingMeta && head)
+        ? CORE_META_PATHS.filter((p) => (p in oldTree) && !(p in finalFiles))
+        : [];
+
     let preservedRawCount = 0;
-    if (shouldPreserveRaw && head) {
-        const existingRawPaths = Object.keys(oldTree).filter((p) => p.startsWith('raw/') && !(p in finalFiles));
-        if (existingRawPaths.length > 0) {
-            const oldFiles = await vcs.readTreeFiles(head.tree);
-            for (const rp of existingRawPaths) {
-                if (typeof oldFiles[rp] === 'string') {
-                    finalFiles[rp] = oldFiles[rp];
-                    preservedRawCount += 1;
-                }
+    const preservedMetaPaths = [];
+    const pathsToPreserve = [...existingRawPaths, ...missingMetaPaths];
+    if (pathsToPreserve.length > 0 && head) {
+        const oldFiles = typeof vcs.readTreePaths === 'function'
+            ? await vcs.readTreePaths(head.tree, pathsToPreserve)
+            : await vcs.readTreeFiles(head.tree);
+        for (const rp of existingRawPaths) {
+            if (typeof oldFiles[rp] === 'string') {
+                finalFiles[rp] = oldFiles[rp];
+                preservedRawCount += 1;
+            }
+        }
+        for (const mp of missingMetaPaths) {
+            if (typeof oldFiles[mp] === 'string') {
+                finalFiles[mp] = oldFiles[mp];
+                preservedMetaPaths.push(mp);
             }
         }
     }
@@ -181,6 +229,14 @@ export async function previewObsidianZipImport(zipBytes, vcs, { preserveExisting
         }
     }
 
+    const restoredCompiledThrough = resolveImportedCompiledThrough({
+        manifest,
+        finalFiles,
+        head,
+        importMode,
+        preservedRawCount
+    });
+
     return {
         head,
         finalFiles,
@@ -189,14 +245,16 @@ export async function previewObsidianZipImport(zipBytes, vcs, { preserveExisting
         importMode,
         incomingWikiCount,
         incomingRawCount,
-        preservedRawCount
+        preservedRawCount,
+        preservedMetaPaths,
+        restoredCompiledThrough
     };
 }
 
-// 解包 Obsidian .zip，识别新增/修改/删除文件（仅 Wiki 包默认自动保留 HEAD 现有 raw/ 原文），走 StagingVault 体检并生成 import Commit
-export async function importObsidianZip(zipBytes, vcs, vaultManager, { preserveExistingRaw = 'auto' } = {}) {
-    const preview = await previewObsidianZipImport(zipBytes, vcs, { preserveExistingRaw });
-    const { head, finalFiles, diff, preservedRawCount, importMode } = preview;
+// 解包 Obsidian .zip，识别新增/修改/删除文件（仅 Wiki 包默认自动保留 HEAD 现有 raw/ 原文与缺失核心 _meta），走 StagingVault 体检并生成 import Commit
+export async function importObsidianZip(zipBytes, vcs, vaultManager, { preserveExistingRaw = 'auto', preserveMissingMeta = true } = {}) {
+    const preview = await previewObsidianZipImport(zipBytes, vcs, { preserveExistingRaw, preserveMissingMeta });
+    const { head, finalFiles, diff, preservedRawCount, preservedMetaPaths, importMode, restoredCompiledThrough } = preview;
 
     // 影子库体检
     await vaultManager.init();
@@ -208,17 +266,26 @@ export async function importObsidianZip(zipBytes, vcs, vaultManager, { preserveE
     vaultManager.loadFilesIntoVault(staging, finalFiles, rawHashes);
     const lintReport = staging.runLint(true);
 
+    const floorRange = restoredCompiledThrough > 0
+        ? [1, restoredCompiledThrough]
+        : (head?.floorRange || [0, 0]);
+
+    const summaryExtras = [];
+    if (preservedRawCount) summaryExtras.push(`保留原 raw ${preservedRawCount} 份`);
+    if (preservedMetaPaths.length) summaryExtras.push(`保留核心 _meta ${preservedMetaPaths.length} 份`);
+    if (restoredCompiledThrough > 0) summaryExtras.push(`进度 F${restoredCompiledThrough}`);
+
     const commit = await vcs.createCommit({
         vaultId: head?.vaultId || vcs.activeVaultId || `vault_${Date.now().toString(36)}`,
         parentId: head?.commitId || null,
         filesMap: finalFiles,
-        floorRange: head?.floorRange || [0, 0],
-        compiledThrough: head?.compiledThrough || 0,
+        floorRange,
+        compiledThrough: restoredCompiledThrough,
         source: 'import',
-        summary: `Obsidian ZIP 导入（+${diff.added.length} / ~${diff.modified.length} / -${diff.removed.length}${preservedRawCount ? `，保留原 raw ${preservedRawCount} 份` : ''}）`,
+        summary: `Obsidian ZIP 导入（+${diff.added.length} / ~${diff.modified.length} / -${diff.removed.length}${summaryExtras.length ? `，${summaryExtras.join('，')}` : ''}）`,
         stagingVault: staging,
         activate: true
     });
 
-    return { commit, diff, lintReport, preservedRawCount, importMode };
+    return { commit, diff, lintReport, preservedRawCount, preservedMetaPaths, importMode, restoredCompiledThrough };
 }

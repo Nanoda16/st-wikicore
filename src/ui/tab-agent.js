@@ -8,7 +8,8 @@ import {
     runAgentTurn,
     createAgentSession,
     estimateAgentContext,
-    compactAgentSession
+    compactAgentSession,
+    extractRawFloorRange
 } from '../agent/wiki-agent.js';
 import { showToast } from './workspace-dialog.js';
 
@@ -95,32 +96,33 @@ export function createAgentTab(app) {
             await app.persistMetadataPointer(app.vcs.buildMetadataPointer(commit));
             app.syncStatus();
         },
-        readRawRange: async (startFloor, endFloor) => {
-            const files = await app.vcs.getActiveFiles();
-            const picked = [];
-            for (const [relPath, content] of Object.entries(files || {})) {
+        readRawRange: async (startFloor, endFloor, { includeRawTags = false } = {}) => {
+            const head = await app.vcs.getHeadCommit();
+            const tree = head?.tree || {};
+            const matchedPaths = [];
+            for (const relPath of Object.keys(tree)) {
                 const m = relPath.match(/^raw\/chats\/f(\d+)-(\d+)\.md$/i);
                 if (!m) continue;
                 const s = Number(m[1]);
                 const e = Number(m[2]);
                 if (e < startFloor || s > endFloor) continue;
-                picked.push({ s, relPath, content });
+                matchedPaths.push(relPath);
             }
-            picked.sort((a, b) => a.s - b.s);
-            if (picked.length) {
-                return picked.map((p) => `=== ${p.relPath} ===\n${p.content}`).join('\n\n');
-            }
-            // 无存档时退回当前聊天数组（全插件统一 1-based 楼层：F1 = msgs[0]）
-            const msgs = app.getMessages ? app.getMessages() : [];
-            const lines = [];
-            const fromF = Math.max(1, startFloor);
-            const toF = Math.min(msgs.length, endFloor);
-            for (let f = fromF; f <= toF; f++) {
-                const msg = msgs[f - 1];
-                if (!msg) continue;
-                lines.push(`## F${f} ${msg.name || ''}\n${msg.mes || ''}`);
-            }
-            return lines.join('\n\n');
+            const rawFiles = matchedPaths.length > 0
+                ? (typeof app.vcs.readTreePaths === 'function'
+                    ? await app.vcs.readTreePaths(tree, matchedPaths)
+                    : await app.vcs.getActiveFiles())
+                : {};
+            const liveMessages = app.getMessages ? app.getMessages() : [];
+            const stripTags = app.settingsStore?.get?.()?.prompts?.stripTags;
+            return extractRawFloorRange({
+                files: rawFiles,
+                liveMessages,
+                startFloor,
+                endFloor,
+                stripTags,
+                includeRawTags
+            });
         },
         permission: 'ask'
     });

@@ -11,7 +11,7 @@ import { sha256HexSync } from '../storage/mini-vcs.js';
 import { createEmbedding, createEmbeddingsBatch } from '../write-path/api-client.js';
 
 const BATCH_SIZE = 12;
-const MAX_PAGE_TEXT_CHARS = 1200;
+const MAX_PAGE_TEXT_CHARS = 3200;
 const MAX_QUERY_CHARS = 800;
 const MIN_COSINE_SCORE = 0.22;
 

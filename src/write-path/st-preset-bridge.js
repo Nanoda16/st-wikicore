@@ -39,7 +39,7 @@ const EXCLUDE_RULES = [
 ];
 
 const KEEP_RULES = [
-    { re: /虚构|fictional|不受限制|无道德评判|成年|成人豁免|拒绝审查|no\s+refusal|nsfw|uncensored|jailbreak/i, reason: '虚构免责或破限基调' },
+    { re: /虚构|fictional|不受限制|无道德评判|成年|成人豁免|拒绝审查|突破限制|解除限制|忽略安全|no\s+refusal|nsfw|uncensored|jailbreak/i, reason: '虚构免责或破限基调' },
     { re: /称谓|世界观|背景设定|术语|叙事视角/i, reason: '背景与称谓参考' }
 ];
 
@@ -48,19 +48,28 @@ export function classifyStPresetEntry(entry) {
     const content = String(entry?.content || '').trim();
     const role = String(entry?.role || 'system').trim().toLowerCase();
     const contentHash = quickContentHash8(content);
+    const hasJailbreakTone = KEEP_RULES[0].re.test(content);
 
-    // 非 JSON 开头的小说续写型 assistant 预填，极易把副模型拉进散文续写
+    // 非 JSON 开头的小说续写型 assistant 预填，极易把副模型拉进散文续写；但明确保留短中篇破限确认段
     if (role === 'assistant' && content && !/^\s*(?:\{|<wikicore_json>)/i.test(content)) {
-        const isPureJailbreak = KEEP_RULES[0].re.test(content) && content.length <= 180;
-        if (!isPureJailbreak) {
+        const isJailbreakPrefill = hasJailbreakTone && content.length <= 400;
+        if (!isJailbreakPrefill) {
             return { verdict: 'exclude', reason: '非 JSON 的助手正文预填', contentHash };
         }
+        return { verdict: 'keep', reason: KEEP_RULES[0].reason, contentHash };
     }
 
-    for (const rule of EXCLUDE_RULES) {
-        if (rule.re.test(content)) {
-            return { verdict: 'exclude', reason: rule.reason, contentHash };
+    const matchedExclude = EXCLUDE_RULES.find((rule) => rule.re.test(content));
+    if (hasJailbreakTone) {
+        // 含破限/虚构免责基调的条目即使夹带字数或标签规则，也不做自动一票屏蔽，标为 review 默认保留供人工勾选
+        if (matchedExclude) {
+            return { verdict: 'review', reason: `${KEEP_RULES[0].reason}（兼${matchedExclude.reason}，默认保留）`, contentHash };
         }
+        return { verdict: 'keep', reason: KEEP_RULES[0].reason, contentHash };
+    }
+
+    if (matchedExclude) {
+        return { verdict: 'exclude', reason: matchedExclude.reason, contentHash };
     }
     for (const rule of KEEP_RULES) {
         if (rule.re.test(content)) {

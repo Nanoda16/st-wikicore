@@ -469,9 +469,13 @@ export class CompileJobQueue {
                 return parseAndValidateChangeset(rawJsonText, sliceBatchId);
             };
 
-            const isFormatOrRefusalErr = (err) => {
+            const isContentRefusalErr = (err) => {
                 const m = String(err?.message || err || '');
-                return /JSON|为空|截断|拒绝|refus|safety|policy|blocked|content_filter/i.test(m);
+                return /prohibited|prohibited_content|recitation|block_reason|content_filter|safety|policy|blocked|refus|拒绝|审查|拦截/i.test(m);
+            };
+            const isFormatOrEmptyErr = (err) => {
+                const m = String(err?.message || err || '');
+                return /JSON|为空|截断|不完整|格式不合法/i.test(m);
             };
 
             const mergeSplitChangesets = (firstCs, secondCs, mergedBatchId) => ({
@@ -491,37 +495,84 @@ export class CompileJobQueue {
                 conflicts: [...(firstCs.conflicts || []), ...(secondCs.conflicts || [])]
             });
 
+            // 递归对半拆分抽取（最多拆 2 层，例如 20 -> 10 -> 5 楼），打散高密度敏感段落或长输出截断
+            const extractWithSplit = async (segStart, segEnd, effSettings, depth = 0) => {
+                const segId = makeBatchId(segStart, segEnd);
+                const segRaw = (segStart === startFloor && segEnd === endFloor)
+                    ? cleanedBatchForLlm
+                    : formatRawBatchMarkdown(messages, segStart, segEnd, { sanitize: true, stripTags });
+                try {
+                    return await callAndParse(segRaw, segId, effSettings);
+                } catch (segErr) {
+                    if (signal?.aborted || depth >= 2 || (segEnd - segStart + 1) < 4) {
+                        throw segErr;
+                    }
+                    if (!isContentRefusalErr(segErr) && !isFormatOrEmptyErr(segErr)) {
+                        throw segErr;
+                    }
+                    const mid = Math.floor((segStart + segEnd) / 2);
+                    const idA = makeBatchId(segStart, mid);
+                    const idB = makeBatchId(mid + 1, segEnd);
+                    this._pushLog(`[${segId}] ⚠ 自动对半切分为 ${idA} 与 ${idB} 重试抽取`);
+                    const csA = await extractWithSplit(segStart, mid, effSettings, depth + 1);
+                    const csB = await extractWithSplit(mid + 1, segEnd, effSettings, depth + 1);
+                    return mergeSplitChangesets(csA, csB, segId);
+                }
+            };
+
             try {
                 changeset = await callAndParse(cleanedBatchForLlm, batchId, settings);
             } catch (firstErr) {
-                if (signal?.aborted || !isFormatOrRefusalErr(firstErr)) throw firstErr;
+                const refusal = isContentRefusalErr(firstErr);
+                const fmtErr = isFormatOrEmptyErr(firstErr);
+                if (signal?.aborted || (!refusal && !fmtErr)) throw firstErr;
 
-                // 阶梯 1：若开启了酒馆主预设，先临时关闭主预设、回退纯净档案编目框架重试一次
-                const fallbackSettings = settings?.prompts?.stPreset?.enabled
+                const hasStPreset = Boolean(settings?.prompts?.stPreset?.enabled);
+                const fallbackSettings = hasStPreset
                     ? { ...settings, prompts: { ...settings.prompts, stPreset: { ...settings.prompts.stPreset, enabled: false } } }
                     : settings;
 
                 let recovered = false;
-                if (settings?.prompts?.stPreset?.enabled) {
-                    this._pushLog(`[${batchId}] ⚠ 主预设模式抽取失败（${firstErr.message.slice(0, 60)}），自动回退纯净编目框架重试`);
-                    try {
-                        changeset = await callAndParse(cleanedBatchForLlm, batchId, fallbackSettings);
+                if (refusal) {
+                    // 内容审查/PROHIBITED_CONTENT 拒答：优先保留当前预设对半切分打散密度，避免直接关闭破甲预设裸奔
+                    if ((endFloor - startFloor + 1) >= 4) {
+                        const mid = Math.floor((startFloor + endFloor) / 2);
+                        const idA = makeBatchId(startFloor, mid);
+                        const idB = makeBatchId(mid + 1, endFloor);
+                        this._pushLog(`[${batchId}] ⚠ 触发内容安全拦截（${firstErr.message.slice(0, 60)}），保留当前预设对半切分为 ${idA} 与 ${idB} 重试`);
+                        try {
+                            const csA = await extractWithSplit(startFloor, mid, settings, 1);
+                            const csB = await extractWithSplit(mid + 1, endFloor, settings, 1);
+                            changeset = mergeSplitChangesets(csA, csB, batchId);
+                            recovered = true;
+                        } catch { /* 若仍被拒再进入兜底 */ }
+                    }
+                    if (!recovered && hasStPreset) {
+                        this._pushLog(`[${batchId}] ⚠ 保留预设对半重试仍被拦截，尝试回退纯净编目框架兜底`);
+                        try {
+                            changeset = await extractWithSplit(startFloor, endFloor, fallbackSettings, 0);
+                            recovered = true;
+                        } catch { /* throw firstErr below */ }
+                    }
+                } else {
+                    // JSON 格式损坏或 Max Tokens 截断：优先关闭主预设排除文风干扰，再按需对半切分
+                    if (hasStPreset) {
+                        this._pushLog(`[${batchId}] ⚠ 主预设模式抽取失败（${firstErr.message.slice(0, 60)}），自动回退纯净编目框架重试`);
+                        try {
+                            changeset = await callAndParse(cleanedBatchForLlm, batchId, fallbackSettings);
+                            recovered = true;
+                        } catch { /* 继续进入对半切分重试 */ }
+                    }
+                    if (!recovered && (endFloor - startFloor + 1) >= 4) {
+                        const mid = Math.floor((startFloor + endFloor) / 2);
+                        const idA = makeBatchId(startFloor, mid);
+                        const idB = makeBatchId(mid + 1, endFloor);
+                        this._pushLog(`[${batchId}] ⚠ 自动对半切分为 ${idA} 与 ${idB} 重试抽取`);
+                        const csA = await extractWithSplit(startFloor, mid, fallbackSettings, 1);
+                        const csB = await extractWithSplit(mid + 1, endFloor, fallbackSettings, 1);
+                        changeset = mergeSplitChangesets(csA, csB, batchId);
                         recovered = true;
-                    } catch { /* 继续进入对半切分重试 */ }
-                }
-
-                // 阶梯 2：批次跨度 >= 4 楼时，自动对半拆成两段独立抽取并拼接，显著降低拒答与截断率
-                if (!recovered && (endFloor - startFloor + 1) >= 4) {
-                    const mid = Math.floor((startFloor + endFloor) / 2);
-                    const idA = makeBatchId(startFloor, mid);
-                    const idB = makeBatchId(mid + 1, endFloor);
-                    this._pushLog(`[${batchId}] ⚠ 自动对半切分为 ${idA} 与 ${idB} 重试抽取`);
-                    const rawA = formatRawBatchMarkdown(messages, startFloor, mid, { sanitize: true, stripTags });
-                    const rawB = formatRawBatchMarkdown(messages, mid + 1, endFloor, { sanitize: true, stripTags });
-                    const csA = await callAndParse(rawA, idA, fallbackSettings);
-                    const csB = await callAndParse(rawB, idB, fallbackSettings);
-                    changeset = mergeSplitChangesets(csA, csB, batchId);
-                    recovered = true;
+                    }
                 }
 
                 if (!recovered) throw firstErr;

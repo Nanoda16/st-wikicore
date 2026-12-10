@@ -47,12 +47,16 @@ export class WorkspaceDialog {
         this.tabRenderers = tabRenderers;
         this.activeTab = 'runner';
         this.dialog = null;
+        this.body = null;
         this.headerMeta = null;
         this.tabButtons = new Map();
         this.tabPanels = new Map();
         this.panelInners = new Map();
         this.reviewCountBadge = null;
         this.themeBtn = null;
+        this._isTouchingBody = false;
+        this._pendingRefresh = null;
+        this._touchReleaseTimer = null;
         this._build();
     }
 
@@ -132,6 +136,30 @@ export class WorkspaceDialog {
 
         const body = document.createElement('div');
         body.className = 'wc-body';
+        this.body = body;
+        // 移动端防触摸滚动途中整页重建 DOM 导致夸克/WebView 滚动手势锁死：按住期间暂存刷新，松手后再安全应用
+        const onTouchStart = () => {
+            this._isTouchingBody = true;
+            if (this._touchReleaseTimer) {
+                clearTimeout(this._touchReleaseTimer);
+                this._touchReleaseTimer = null;
+            }
+        };
+        const onTouchEnd = () => {
+            if (this._touchReleaseTimer) clearTimeout(this._touchReleaseTimer);
+            this._touchReleaseTimer = setTimeout(() => {
+                this._touchReleaseTimer = null;
+                this._isTouchingBody = false;
+                if (this._pendingRefresh) {
+                    const pending = this._pendingRefresh;
+                    this._pendingRefresh = null;
+                    this.refreshActiveTab(pending.payload);
+                }
+            }, 180);
+        };
+        body.addEventListener('touchstart', onTouchStart, { passive: true });
+        body.addEventListener('touchend', onTouchEnd, { passive: true });
+        body.addEventListener('touchcancel', onTouchEnd, { passive: true });
 
         TAB_DEFS.forEach((def, index) => {
             const tab = document.createElement('button');
@@ -173,11 +201,8 @@ export class WorkspaceDialog {
             panel.setAttribute('role', 'tabpanel');
             panel.setAttribute('aria-labelledby', tab.id);
             if (index !== 0) {
-                panel.setAttribute('hidden', 'until-found');
+                panel.hidden = true;
             }
-            panel.addEventListener('beforematch', () => {
-                this.selectTab(def.id, { focus: false });
-            });
 
             const inner = document.createElement('div');
             inner.className = 'wc-panel-inner';
@@ -249,11 +274,10 @@ export class WorkspaceDialog {
         }
 
         for (const [id, panel] of this.tabPanels.entries()) {
-            if (id === tabId) {
-                panel.removeAttribute('hidden');
-            } else {
-                panel.setAttribute('hidden', 'until-found');
-            }
+            panel.hidden = id !== tabId;
+        }
+        if (this.body) {
+            this.body.scrollTop = 0;
         }
 
         const renderer = this.tabRenderers[tabId];
@@ -264,9 +288,29 @@ export class WorkspaceDialog {
 
     refreshActiveTab(payload = null) {
         if (!this.dialog?.open) return;
+        if (this._isTouchingBody) {
+            this._pendingRefresh = { payload };
+            return;
+        }
         const renderer = this.tabRenderers[this.activeTab];
         if (typeof renderer === 'function') {
-            renderer(this.panelInners.get(this.activeTab), payload);
+            const savedScrollTop = this.body ? this.body.scrollTop : 0;
+            const res = renderer(this.panelInners.get(this.activeTab), payload);
+            if (this.body && savedScrollTop > 0) {
+                const restore = () => {
+                    if (this.body && !this._isTouchingBody) {
+                        this.body.scrollTop = savedScrollTop;
+                    }
+                };
+                if (res && typeof res.then === 'function') {
+                    res.then(() => {
+                        if (typeof requestAnimationFrame === 'function') requestAnimationFrame(restore);
+                        else restore();
+                    }).catch(() => {});
+                } else {
+                    restore();
+                }
+            }
         }
     }
 

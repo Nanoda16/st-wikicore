@@ -177,6 +177,7 @@ dialog.wc-workspace {
     width: min(1120px, 94vw);
     max-width: 1120px;
     height: min(84vh, 840px);
+    max-height: 88vh;
     max-height: 88dvh;
     overflow: hidden;
     display: none;
@@ -197,17 +198,30 @@ dialog.wc-workspace::backdrop {
     dialog.wc-workspace {
         width: 100vw;
         max-width: 100vw;
+        height: 92vh;
         height: 92dvh;
+        max-height: 92vh;
         max-height: 92dvh;
         margin: auto 0 0 0;
         border-radius: 18px 18px 0 0;
         border-bottom: none;
         border-left: none;
         border-right: none;
+        /* 移动端禁用 transform 合成层与重绘动画，杜绝夸克/UC U4 内核 Top Layer 触控滚动失灵 */
+        transition: none !important;
+        transform: none !important;
+        opacity: 1 !important;
+    }
+
+    dialog.wc-workspace::backdrop,
+    dialog.wc-floor-popover::backdrop,
+    dialog.wc-item-modal::backdrop {
+        backdrop-filter: none;
+        -webkit-backdrop-filter: none;
     }
 }
 
-@media (prefers-reduced-motion: no-preference) {
+@media (min-width: 768px) and (prefers-reduced-motion: no-preference) {
     dialog.wc-workspace {
         transition: opacity 220ms var(--wc-ease), transform 220ms var(--wc-ease), overlay 220ms allow-discrete, display 220ms allow-discrete;
         opacity: 0;
@@ -216,7 +230,7 @@ dialog.wc-workspace::backdrop {
 
     dialog.wc-workspace[open] {
         opacity: 1;
-        transform: translateY(0) scale(1);
+        transform: none;
     }
 
     @starting-style {
@@ -398,9 +412,8 @@ dialog.wc-workspace [hidden]:not([hidden="until-found"]),
     flex-direction: column;
     overflow-y: auto;
     overflow-x: hidden;
-    overscroll-behavior: contain;
+    overscroll-behavior-y: contain;
     -webkit-overflow-scrolling: touch;
-    touch-action: pan-y;
     min-height: 0;
     background: var(--wc-bg);
 }
@@ -1307,6 +1320,7 @@ dialog.wc-item-modal {
     background: var(--wc-bg);
     color: var(--wc-ink);
     width: min(560px, 92vw);
+    max-height: 78vh;
     max-height: 78dvh;
     overflow: hidden;
     display: none;

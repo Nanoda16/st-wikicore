@@ -24,6 +24,24 @@ import {
     resolveCharacterTierConfig
 } from './view-renderer.js';
 
+function extractEndpointHost(rawUrl = '', fallbackHost = '') {
+    const s = String(rawUrl || '').trim();
+    if (!s) return fallbackHost;
+    try {
+        return new URL(s).host.toLowerCase();
+    } catch {
+        return s.replace(/^https?:\/\//i, '').split('/')[0].toLowerCase() || fallbackHost;
+    }
+}
+
+export function isSameApiEndpointHost(decisionCfg = null, embCfg = null) {
+    const decFallback = decisionCfg?.protocol === 'gemini_decisions' ? 'generativelanguage.googleapis.com' : '';
+    const decHost = extractEndpointHost(decisionCfg?.profile?.baseUrl, decFallback);
+    const embHost = extractEndpointHost(embCfg?.profile?.baseUrl, '');
+    if (!decHost || !embHost) return false;
+    return decHost === embHost;
+}
+
 // 阶梯式原文窗口裁剪：在同批次编译之间 windowStart 钉死不变，仅超过 historyCap 时按 4 楼步长后移
 export function computeSteppedWindow(chatMessages, {
     compiledThrough = 0,
@@ -387,9 +405,18 @@ export class ReadPipeline {
             }
         }
 
-        // 路 3.5：可选外接远端 Embedding 语义向量补位（决策模型已触发且开启防 429 并发保护时，本轮跳过前台远端向量）
+        // 路 3.5：可选外接远端 Embedding 语义向量补位（仅在决策与向量同属同一端点主机且开启防 429 保护时跳过，跨厂商自动双开）
         let embeddingInfo = { active: false, degraded: false, hitCount: 0, model: '', dim: 0 };
-        const skipEmbForDecision = Boolean(decisionInfo.triggered && !decisionInfo.fromCache && decisionCfg.skipEmbeddingWhenTriggered);
+        const activeEmbCfg = this.embeddingIndex?.getActiveEmbeddingConfig?.() || null;
+        const sameVendorAsDecision = isSameApiEndpointHost(decisionCfg, activeEmbCfg);
+        const skipEmbForDecision = Boolean(
+            decisionInfo.triggered
+            && !decisionInfo.fromCache
+            && decisionCfg.skipEmbeddingWhenTriggered
+            && sameVendorAsDecision
+        );
+        let bestRetroEpisodeId = '';
+        let bestRetroEpisodeSim = 0;
         if (!skipEmbForDecision && this.embeddingIndex?.isEnabled() && combinedQuery && head?.vaultId) {
             const vecWeight = Math.max(0.1, Number(inj.vectorWeight ?? 0.6));
             const embRes = await this.embeddingIndex.searchByQuery({
@@ -410,6 +437,7 @@ export class ReadPipeline {
                 error: embRes.error || ''
             };
             let highVecPromoted = 0;
+            const episodeThreshold = retrospectiveQuery ? 0.42 : 0.56;
             for (const eh of embRes.hits || []) {
                 const hitMeta = main.getPage(eh.pageId);
                 if (!hitMeta?.found || hitMeta.category === '_meta') continue;
@@ -417,6 +445,10 @@ export class ReadPipeline {
                 const isNarrativeSummary = hitMeta.category === 'episode' || hitMeta.category === 'arc' || hitMeta.category === 'archive';
                 const isHighSemantic = !isNarrativeSummary && eh.similarity >= 0.55 && highVecPromoted < 2;
                 if (isHighSemantic) highVecPromoted += 1;
+                if (hitMeta.category === 'episode' && eh.similarity >= episodeThreshold && eh.similarity > bestRetroEpisodeSim) {
+                    bestRetroEpisodeId = eh.pageId;
+                    bestRetroEpisodeSim = eh.similarity;
+                }
                 const tier = isHighSemantic ? 1 : 2;
                 const boostedScore = isHighSemantic ? (0.86 + eh.similarity * 0.1) : (eh.similarity * vecWeight);
                 addCandidate(eh.pageId, tier, `外接向量(${eh.similarity.toFixed(2)})`, boostedScore);
@@ -426,14 +458,22 @@ export class ReadPipeline {
         // 按优先级阶梯（Tier 1 本轮显式目标/决策指名/高分向量 > Tier 2 本轮语义扩展与近楼在场 > Tier 3 上下文补位）排序并截取 topK
         // Tier 1 内不以 charTierRank 压制配角、地点或物品，确保本轮专门追问的目标优先于路过主角
         this._emitStage(onStage, 'assemble', { candidateCount: candidateMap.size });
-        const ordered = Array.from(candidateMap.values())
+        const sortedAll = Array.from(candidateMap.values())
             .sort((a, b) => {
                 if (a.priorityTier !== b.priorityTier) return a.priorityTier - b.priorityTier;
                 if (a.priorityTier > 1 && a.charTierRank !== b.charTierRank) return a.charTierRank - b.charTierRank;
                 if (b.score !== a.score) return b.score - a.score;
                 return a.pageId.localeCompare(b.pageId);
-            })
-            .slice(0, topK);
+            });
+        const ordered = sortedAll.slice(0, topK);
+        // 回忆过往或高置信语义命中幕摘要时，为最高分 episode 保留 1 个不挤占核心角色的专属补位槽
+        if (bestRetroEpisodeId && !ordered.some((c) => c.pageId === bestRetroEpisodeId)) {
+            const epCand = candidateMap.get(bestRetroEpisodeId);
+            if (epCand) {
+                epCand.reasons.push(`回忆幕摘要补位(${bestRetroEpisodeSim.toFixed(2)})`);
+                ordered.push(epCand);
+            }
+        }
 
         // 焦点人物集合：若本轮用户已直接点名特定角色，则以本轮点名对象为主（避免上一楼离场角色把无关旧事顶上高分）
         const focusNames = directAliasHits.length > 0

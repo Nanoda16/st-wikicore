@@ -5,6 +5,8 @@
 
 import { parsePageMarkdown, serializePageMarkdown, isPageLocked } from '../engine/markdown-ast.js';
 import { estimateTokens } from '../read-path/view-renderer.js';
+import { DEFAULT_STRIP_TAGS } from '../config/defaults.js';
+import { sanitizeRpMessageForCompile } from '../write-path/extractor.js';
 
 export const AGENT_PERMISSIONS = Object.freeze(['readonly', 'ask', 'auto']);
 export const AGENT_MAX_TOOL_ROUNDS = 32;
@@ -22,7 +24,7 @@ export const AGENT_SYSTEM_PROMPT = `你是 WikiCore 的 Wiki 维护助手，负�
 - search_wiki：{"tool":"search_wiki","args":{"query":"关键词"}}，按关键词检索页面。
 - read_page：{"tool":"read_page","args":{"page":"标题或路径","section":"小节名可选","offset":0}}，读取页面或指定小节，超长页可传 section 或 offset 分页读取。
 - grep_page：{"tool":"grep_page","args":{"page":"标题或路径","pattern":"关键词"}}，在超长页内按关键词检索匹配行及所属小节。
-- read_raw：{"tool":"read_raw","args":{"startFloor":90,"endFloor":130}}，读取指定楼层原始聊天记录。
+- read_raw：{"tool":"read_raw","args":{"startFloor":90,"endFloor":95,"offset":0}}，按楼层精准读取原始聊天正文（自动剥离思考过程标签），超长时可缩小范围或用 offset 分页续读。
 - replace_text：{"tool":"replace_text","args":{"page":"标题或路径","oldText":"原文片段","newText":"替换文本"}}，精确替换单处文本。
 - edit_section：{"tool":"edit_section","args":{"page":"标题或路径","heading":"已知事实","content":"新正文"}}，整节重写。
 - delete_bullets：{"tool":"delete_bullets","args":{"page":"标题或路径","heading":"已知事实","matchText":"匹配文本"}}，删除包含该文本的条目行。
@@ -37,6 +39,122 @@ export const AGENT_SYSTEM_PROMPT = `你是 WikiCore 的 Wiki 维护助手，负�
 function truncate(text, budget) {
 const s = String(text || '');
 return s.length > budget? `${s.slice(0, budget)}\n…（已截断，共 ${s.length} 字）`: s;
+}
+
+/** 从单个 raw/chats/*.md 切片中解析全部楼层块，兼容 F0303 | 角色 | uid、F303 | 角色、F303 角色 等标题格式。 */
+export function parseRawSliceFloors(rawMarkdown = '', relPath = '') {
+    const out = new Map();
+    const lines = String(rawMarkdown || '').split(/\r?\n/);
+    let curFloor = 0;
+    let curSpeaker = '';
+    let buf = [];
+
+    const flush = () => {
+        if (curFloor > 0) {
+            out.set(curFloor, {
+                floor: curFloor,
+                speaker: curSpeaker || '角色',
+                body: buf.join('\n').trim(),
+                relPath
+            });
+        }
+        curFloor = 0;
+        curSpeaker = '';
+        buf = [];
+    };
+
+    for (const line of lines) {
+        const mPipe = line.match(/^##\s+F0*(\d+)\s*\|\s*([^|]*?)(?:\s*\|\s*.*)?$/i);
+        const mPlain = !mPipe ? line.match(/^##\s+F0*(\d+)(?:\s+(.*))?$/i) : null;
+        if (mPipe || mPlain) {
+            flush();
+            curFloor = Number((mPipe || mPlain)[1] || 0);
+            curSpeaker = String((mPipe || mPlain)[2] || '').trim();
+            continue;
+        }
+        if (curFloor > 0) {
+            buf.push(line);
+        }
+    }
+    flush();
+    return out;
+}
+
+/**
+ * 按指定闭区间 [startFloor, endFloor] 精准抽取原始聊天正文：
+ * 1. 优先从匹配的 raw/chats/fXXXX-YYYY.md 切片中逐楼截取目标楼层（绝不整包吐出无关楼层）；
+ * 2. 某楼在 raw/chats/ 中缺档或尚未编译时，自动逐楼回退当前聊天数组 liveMessages 补齐；
+ * 3. 默认按 stripTags 剥离思考链与冗余标签，防止单楼长篇思考吃光 7000 字返回预算。
+ */
+export function extractRawFloorRange({
+    files = {},
+    liveMessages = [],
+    startFloor = 1,
+    endFloor = 1,
+    stripTags = DEFAULT_STRIP_TAGS,
+    includeRawTags = false,
+    maxCharsPerFloor = 2400
+} = {}) {
+    const fromF = Math.max(1, Math.floor(Number(startFloor) || 1));
+    const toF = Math.max(fromF, Math.floor(Number(endFloor) || fromF));
+
+    const matchedSlices = [];
+    for (const [relPath, content] of Object.entries(files || {})) {
+        const m = relPath.match(/^raw\/chats\/f(\d+)-(\d+)\.md$/i);
+        if (!m) continue;
+        const s = Number(m[1]);
+        const e = Number(m[2]);
+        if (e < fromF || s > toF) continue;
+        matchedSlices.push({ s, e, relPath, content });
+    }
+    matchedSlices.sort((a, b) => a.s - b.s);
+
+    const floorMap = new Map();
+    for (const slice of matchedSlices) {
+        const parsed = parseRawSliceFloors(slice.content, slice.relPath);
+        for (const [fl, entry] of parsed.entries()) {
+            if (fl >= fromF && fl <= toF) {
+                floorMap.set(fl, entry);
+            }
+        }
+    }
+
+    const msgs = Array.isArray(liveMessages) ? liveMessages : [];
+    const blocks = [];
+    const missingFloors = [];
+    for (let f = fromF; f <= toF; f++) {
+        let speaker = '';
+        let rawBody = '';
+        let sourceTag = '';
+
+        const archived = floorMap.get(f);
+        if (archived) {
+            speaker = archived.speaker;
+            rawBody = archived.body;
+            sourceTag = archived.relPath;
+        } else {
+            const msg = msgs[f - 1];
+            if (!msg) {
+                missingFloors.push(f);
+                continue;
+            }
+            speaker = String(msg.name || (msg.is_user ? '主角' : '角色')).trim();
+            rawBody = String(msg.mes || msg.content || '').trim();
+            sourceTag = 'live-chat';
+        }
+
+        const displayBody = includeRawTags
+            ? rawBody
+            : sanitizeRpMessageForCompile(rawBody, { maxCharsPerFloor, stripTags });
+        const finalBody = displayBody || (rawBody ? rawBody.slice(0, maxCharsPerFloor) : '（本楼正文为空）');
+        blocks.push(`## F${f} | ${speaker}（来源：${sourceTag}）\n${finalBody}`);
+    }
+
+    if (!blocks.length) return '';
+    const note = missingFloors.length
+        ? `\n\n（注：F${missingFloors.join('、F')} 在存档与当前聊天中均未找到记录）`
+        : '';
+    return `${blocks.join('\n\n')}${note}`;
 }
 
 /** 从模型回复里解析工具调用：纯 JSON 或 ```json 代码块，或混杂文本中的第一个含 tool 的对象。 */
@@ -233,13 +351,24 @@ async _readPage(args) {
     }
 
 async _readRaw(args) {
-const start = Math.max(0, Math.floor(Number(args.startFloor) || 0));
+const start = Math.max(1, Math.floor(Number(args.startFloor) || 1));
 const end = Math.max(start, Math.floor(Number(args.endFloor) || start));
+const offset = Math.max(0, Math.floor(Number(args.offset) || 0));
+const includeRawTags = Boolean(args.includeRawTags);
 if (end - start > 200) return { ok: false, text: '一次最多读 200 楼，请缩小范围'};
 if (!this.deps.readRawRange) return { ok: false, text: '当前环境读不到原始楼层'};
-const text = await this.deps.readRawRange(start, end);
+const text = await this.deps.readRawRange(start, end, { includeRawTags });
 if (!text) return { ok: false, text: `F${start}-F${end} 没有可读的原始记录`};
-return { ok: true, text: truncate(text, TOOL_RESULT_BUDGET)};
+const s = String(text);
+if (offset > 0 || s.length > TOOL_RESULT_BUDGET) {
+const slice = s.slice(offset, offset + TOOL_RESULT_BUDGET);
+const hasMore = offset + slice.length < s.length;
+const tail = hasMore
+? `\n…（已显示 ${offset}–${offset + slice.length} / 共 ${s.length} 字，可用 read_raw(startFloor=${start}, endFloor=${end}, offset=${offset + slice.length}) 续读或缩小楼层范围）`
+: '';
+return { ok: true, text: `${slice}${tail}` };
+}
+return { ok: true, text: s };
 }
 
 /** 计算写入结果（不落盘）：返回 {files, preview} 或 {error}。 */

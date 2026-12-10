@@ -261,8 +261,11 @@ export async function chatCompletion({
                 delete payload.response_format;
                 continue;
             }
-            // 明确的鉴权/路径配置错误直接早退，避免无意义等待重试
+            // 明确的鉴权/路径配置错误或内容安全拦截直接早退，交由上层立刻对半切分批次，避免同内容原地撞墙重试
             if (err.status === 401 || err.status === 403 || err.status === 404) {
+                throw err;
+            }
+            if (!payload.response_format && /prohibited|prohibited_content|content_filter|block_reason|finish_reason=SAFETY/i.test(String(err?.message || ''))) {
                 throw err;
             }
             if (signal?.aborted || attempt >= maxRetries) {

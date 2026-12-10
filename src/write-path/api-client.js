@@ -177,6 +177,8 @@ export async function chatCompletion({
     apiKey = '',
     messages,
     responseFormatJson = false,
+    tools = null,
+    toolChoice = 'auto',
     connectionMode = 'direct',
     stContext = null,
     useStProxy = false,
@@ -227,6 +229,10 @@ export async function chatCompletion({
         if (responseFormatJson) {
             payload.response_format = { type: 'json_object' };
         }
+        if (Array.isArray(tools) && tools.length > 0) {
+            payload.tools = tools;
+            payload.tool_choice = toolChoice || 'auto';
+        }
     }
 
     let lastErr = null;
@@ -243,6 +249,22 @@ export async function chatCompletion({
                 signal
             });
             const choice = json?.choices?.[0];
+            // 优先兼容原生 OpenAI tool_calls 返回（解决 Gemini 4 等原生 Agent 模型触发 MALFORMED_FUNCTION_CALL 或 content=null）
+            const firstToolCall = Array.isArray(choice?.message?.tool_calls) ? choice.message.tool_calls[0] : null;
+            if (firstToolCall?.function?.name) {
+                let parsedArgs = {};
+                const rawArgs = firstToolCall.function.arguments;
+                if (rawArgs && typeof rawArgs === 'object') {
+                    parsedArgs = rawArgs;
+                } else if (typeof rawArgs === 'string' && rawArgs.trim()) {
+                    try {
+                        parsedArgs = JSON.parse(rawArgs);
+                    } catch {
+                        parsedArgs = {};
+                    }
+                }
+                return JSON.stringify({ tool: String(firstToolCall.function.name), args: parsedArgs || {} });
+            }
             const content = choice?.message?.content;
             const finishReason = choice?.finish_reason || '';
             if (typeof content !== 'string' || !content.trim()) {
@@ -256,13 +278,18 @@ export async function chatCompletion({
             return content;
         } catch (err) {
             lastErr = err;
-            // 若某些兼容网关不支持 response_format，首错立即去掉该字段重试
-            if (payload.response_format && (err.status === 400 || err.status === 422)) {
+            // 若某些兼容网关不支持 response_format 或原生 tools，首错立即降级去掉该字段重试
+            if ((payload.response_format || payload.tools) && (err.status === 400 || err.status === 422)) {
                 delete payload.response_format;
+                delete payload.tools;
+                delete payload.tool_choice;
                 continue;
             }
-            // 明确的鉴权/路径配置错误或内容安全拦截直接早退，交由上层立刻对半切分批次，避免同内容原地撞墙重试
+            // 明确的鉴权/路径配置错误、内容安全拦截或畸形函数调用直接早退，交由上层立刻拆分或纠偏重试
             if (err.status === 401 || err.status === 403 || err.status === 404) {
+                throw err;
+            }
+            if (/MALFORMED_FUNCTION_CALL|function_call_filter/i.test(String(err?.message || ''))) {
                 throw err;
             }
             if (!payload.response_format && /prohibited|prohibited_content|content_filter|block_reason|finish_reason=SAFETY/i.test(String(err?.message || ''))) {

@@ -3716,7 +3716,84 @@ async function run() {
         assert.ok(splitSubCalls.length >= 2, 'PROHIBITED_CONTENT 后应对半拆分为至少 2 段重试');
         assert.ok(splitSubCalls.every((c) => c.hasPresetMarker), 'PROHIBITED_CONTENT 对半拆分重试时必须保留酒馆主预设，绝不可直接关闭裸奔');
 
-        console.log('[v1.3.2] read_raw slicing + zip meta/cursor restore + cross-vendor embedding + episode spotlight + refusal split-with-preset tests passed');
+        // 26.6 维护助手原生 OpenAI tools / tool_calls 支持 + 不支持 tools 的 400 自动回退 + MALFORMED_FUNCTION_CALL 自动纠偏重试
+        const { AGENT_OPENAI_TOOLS, runAgentTurn, createAgentSession } = await import('../src/agent/wiki-agent.js');
+        assert.equal(AGENT_OPENAI_TOOLS.length, 9, '应导出 9 个维护助手原生工具 schema');
+
+        // 原生 tool_calls（即使 content=null）应被 chatCompletion 无缝归一成标准 JSON 字符串
+        let sentToolsPayload = null;
+        const tcOut = await chatCompletion({
+            profile: { baseUrl: 'https://mock.local/v1', model: 'gemini-4-hydrogen', retries: 1 },
+            apiKey: 'ok',
+            messages: [{ role: 'user', content: '查 F303 原文' }],
+            tools: AGENT_OPENAI_TOOLS,
+            fetchImpl: async (_url, init) => {
+                sentToolsPayload = JSON.parse(init.body);
+                return {
+                    ok: true,
+                    status: 200,
+                    headers: { get: () => null },
+                    text: async () => JSON.stringify({
+                        choices: [{
+                            finish_reason: 'tool_calls',
+                            message: {
+                                content: null,
+                                tool_calls: [{
+                                    id: 'call_1',
+                                    type: 'function',
+                                    function: { name: 'read_raw', arguments: '{"startFloor":303,"endFloor":305}' }
+                                }]
+                            }
+                        }]
+                    })
+                };
+            }
+        });
+        assert.ok(Array.isArray(sentToolsPayload.tools) && sentToolsPayload.tools.length === 9, '启用原生工具时应随请求发送 tools 数组');
+        assert.deepEqual(JSON.parse(tcOut), { tool: 'read_raw', args: { startFloor: 303, endFloor: 305 } });
+
+        // 若旧兼容网关不支持 tools 报 400，应自动去掉 tools 回退纯文本模式重试成功
+        let toolFallbackCalls = 0;
+        const fbOut = await chatCompletion({
+            profile: { baseUrl: 'https://mock.local/v1', model: 'legacy-model', retries: 2 },
+            apiKey: 'ok',
+            messages: [{ role: 'user', content: 'hi' }],
+            tools: AGENT_OPENAI_TOOLS,
+            fetchImpl: async (_url, init) => {
+                toolFallbackCalls++;
+                const b = JSON.parse(init.body);
+                if (b.tools) {
+                    return { ok: false, status: 400, headers: { get: () => null }, text: async () => '{"error":{"message":"tools not supported"}}' };
+                }
+                return { ok: true, status: 200, headers: { get: () => null }, text: async () => JSON.stringify({ choices: [{ message: { content: 'fallback-plain-ok' } }] }) };
+            }
+        });
+        assert.equal(fbOut, 'fallback-plain-ok');
+        assert.equal(toolFallbackCalls, 2);
+
+        // runAgentTurn 遇到 MALFORMED_FUNCTION_CALL 时自动纠偏重试，并最终成功执行工具与答复
+        const malformedSess = createAgentSession('纠偏测试');
+        let malformedAttempt = 0;
+        const malformedTurn = await runAgentTurn({
+            session: malformedSess,
+            userText: '核对 F303',
+            tools: rawAgent,
+            callModel: async (_msgs, opts) => {
+                malformedAttempt++;
+                if (malformedAttempt === 1) {
+                    throw new Error('接口返回空正文（finish_reason=function_call_filter: MALFORMED_FUNCTION_CALL）');
+                }
+                if (malformedAttempt === 2) {
+                    assert.ok(Array.isArray(opts?.tools) && opts.tools.length === 9, '首轮纠偏应继续携带原生 tools');
+                    return JSON.stringify({ tool: 'read_raw', args: { startFloor: 303, endFloor: 303 } });
+                }
+                return '已核对 F303 原文：青玉佩交接无误。';
+            }
+        });
+        assert.ok(malformedTurn.reply.includes('青玉佩'), 'MALFORMED_FUNCTION_CALL 纠偏重试后应无缝完成核查');
+        assert.equal(malformedAttempt, 3);
+
+        console.log('[v1.3.2] read_raw slicing + zip meta/cursor restore + cross-vendor embedding + episode spotlight + refusal split-with-preset + native tools tests passed');
     }
 
     vaultManager.dispose();

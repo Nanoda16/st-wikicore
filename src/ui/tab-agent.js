@@ -158,7 +158,7 @@ export function createAgentTab(app) {
         return sessions.find((s) => s.id === currentId) || null;
     }
 
-    async function callModel(messages, { signal = null } = {}) {
+    async function callModel(messages, { signal = null, tools = null } = {}) {
         const settings = app.settingsStore.get();
         const agentProfileId = settings.agent?.profileId || '';
         const customProfile = agentProfileId
@@ -172,6 +172,7 @@ export function createAgentTab(app) {
             apiKey,
             messages,
             responseFormatJson: false,
+            tools,
             connectionMode: settings.api.connectionMode,
             stContext: app.getStContext ? app.getStContext() : (app.jobQueue?.stContextProvider ? app.jobQueue.stContextProvider() : null),
             useStProxy: settings.api.useStProxy,

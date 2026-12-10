@@ -14,10 +14,150 @@ export const AGENT_DEFAULT_CONTEXT_BUDGET = 32000;
 const TOOL_RESULT_BUDGET = 7000;
 const PAGE_READ_BUDGET = 7000;
 
+export const AGENT_OPENAI_TOOLS = Object.freeze([
+    {
+        type: 'function',
+        function: {
+            name: 'list_pages',
+            description: '列出 Wiki 页面清单，可按分类筛选。',
+            parameters: {
+                type: 'object',
+                properties: {
+                    category: { type: 'string', description: '可选分类：character、location、faction、item、lore、episode、arc、_meta' }
+                }
+            }
+        }
+    },
+    {
+        type: 'function',
+        function: {
+            name: 'search_wiki',
+            description: '按关键词检索 Wiki 页面。',
+            parameters: {
+                type: 'object',
+                properties: {
+                    query: { type: 'string', description: '检索关键词' }
+                },
+                required: ['query']
+            }
+        }
+    },
+    {
+        type: 'function',
+        function: {
+            name: 'read_page',
+            description: '读取指定 Wiki 页面或指定小节内容，超长页可传 section 或 offset 分页读取。',
+            parameters: {
+                type: 'object',
+                properties: {
+                    page: { type: 'string', description: '页面标题或路径' },
+                    section: { type: 'string', description: '可选小节名，如 已知事实、人际关系' },
+                    offset: { type: 'integer', description: '可选字符偏移量，用于分页续读' }
+                },
+                required: ['page']
+            }
+        }
+    },
+    {
+        type: 'function',
+        function: {
+            name: 'grep_page',
+            description: '在指定页面内按关键词检索匹配行及所属小节。',
+            parameters: {
+                type: 'object',
+                properties: {
+                    page: { type: 'string', description: '页面标题或路径' },
+                    pattern: { type: 'string', description: '检索关键词' }
+                },
+                required: ['page', 'pattern']
+            }
+        }
+    },
+    {
+        type: 'function',
+        function: {
+            name: 'read_raw',
+            description: '按楼层闭区间精准读取原始聊天正文（自动剥离思考标签），超长可用 offset 分页续读。',
+            parameters: {
+                type: 'object',
+                properties: {
+                    startFloor: { type: 'integer', description: '起始楼层号（1 起算）' },
+                    endFloor: { type: 'integer', description: '结束楼层号（含）' },
+                    offset: { type: 'integer', description: '可选字符偏移量，用于分页续读' }
+                },
+                required: ['startFloor', 'endFloor']
+            }
+        }
+    },
+    {
+        type: 'function',
+        function: {
+            name: 'replace_text',
+            description: '精确替换指定页面中的单处文本片段。',
+            parameters: {
+                type: 'object',
+                properties: {
+                    page: { type: 'string', description: '页面标题或路径' },
+                    oldText: { type: 'string', description: '页面中现有的精确原文片段' },
+                    newText: { type: 'string', description: '替换后的新文本' }
+                },
+                required: ['page', 'oldText', 'newText']
+            }
+        }
+    },
+    {
+        type: 'function',
+        function: {
+            name: 'edit_section',
+            description: '重写指定页面的某个非锁定小节正文。',
+            parameters: {
+                type: 'object',
+                properties: {
+                    page: { type: 'string', description: '页面标题或路径' },
+                    heading: { type: 'string', description: '小节标题，如 已知事实、人际关系' },
+                    content: { type: 'string', description: '重写后的小节完整正文' }
+                },
+                required: ['page', 'heading', 'content']
+            }
+        }
+    },
+    {
+        type: 'function',
+        function: {
+            name: 'delete_bullets',
+            description: '删除指定页面某小节中包含匹配文本的条目行。',
+            parameters: {
+                type: 'object',
+                properties: {
+                    page: { type: 'string', description: '页面标题或路径' },
+                    heading: { type: 'string', description: '小节标题' },
+                    matchText: { type: 'string', description: '用于定位待删条目行的关键词片段' }
+                },
+                required: ['page', 'heading', 'matchText']
+            }
+        }
+    },
+    {
+        type: 'function',
+        function: {
+            name: 'delete_page',
+            description: '删除确认无用的孤立路人页或重复碎片页，不可删 _meta 核心页或锁定页。',
+            parameters: {
+                type: 'object',
+                properties: {
+                    page: { type: 'string', description: '页面标题或路径' },
+                    reason: { type: 'string', description: '删除原因' }
+                },
+                required: ['page', 'reason']
+            }
+        }
+    }
+]);
+
 export const AGENT_SYSTEM_PROMPT = `你是 WikiCore 的 Wiki 维护助手，负责核查和修正 SillyTavern 长期记忆 Wiki。
 
 回复格式：每轮只做一件事，要么调用一个工具，要么输出最终中文答复。
-调用工具时只输出单个 JSON 对象，不加其他文字：{"tool":"工具名","args":{...}}
+若接口已提供原生函数工具，请直接调用对应工具函数；否则仅输出单个纯文本 JSON 对象，不加其他文字：{"tool":"工具名","args":{...}}
 
 可用工具：
 - list_pages：{"tool":"list_pages","args":{"category":"character"}}，category 可省略，列出页面清单。
@@ -567,7 +707,45 @@ export async function runAgentTurn({
 
         const messages = buildAgentMessages(session);
         note(`第 ${round + 1}/${safeMaxRounds} 步 · 思考下一步动作…`);
-        const raw = await callModel(messages, { signal });
+        let raw = '';
+        let callErr = null;
+        for (let retry = 0; retry < 3; retry++) {
+            try {
+                if (retry === 0) {
+                    raw = await callModel(messages, { signal, tools: AGENT_OPENAI_TOOLS });
+                } else if (retry === 1) {
+                    note(`第 ${round + 1}/${safeMaxRounds} 步 · 工具调用格式被模型侧拦截，正在纠偏重试…`);
+                    const retryMsgs = [
+                        ...messages,
+                        {
+                            role: 'user',
+                            content: '【系统纠偏】上一轮工具调用格式异常。请仅调用已声明的工具之一并确保参数均为合法 JSON；如无需再调工具，请直接输出最终中文答复。'
+                        }
+                    ];
+                    raw = await callModel(retryMsgs, { signal, tools: AGENT_OPENAI_TOOLS });
+                } else {
+                    note(`第 ${round + 1}/${safeMaxRounds} 步 · 切换纯文本 JSON 模式重试…`);
+                    const plainMsgs = [
+                        ...messages,
+                        {
+                            role: 'user',
+                            content: '【系统纠偏】本次请求已关闭原生函数调用，严禁发起任何原生函数调用。请直接以普通纯文本输出单行 JSON 动作对象 {"tool":"...","args":{...}}，或直接输出中文答复。'
+                        }
+                    ];
+                    raw = await callModel(plainMsgs, { signal, tools: null });
+                }
+                callErr = null;
+                break;
+            } catch (err) {
+                callErr = err;
+                const msg = String(err?.message || err || '');
+                const isMalformedTool = /MALFORMED_FUNCTION_CALL|function_call_filter/i.test(msg);
+                if (signal?.aborted || !isMalformedTool || retry >= 2) {
+                    throw err;
+                }
+            }
+        }
+        if (callErr) throw callErr;
         const call = parseAgentToolCall(raw);
         if (!call) {
             const reply = String(raw || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim() || '（助手没有返回内容）';
@@ -692,7 +870,7 @@ export async function compactAgentSession({
                 },
                 { role: 'user', content: digest }
             ];
-            const rawSum = await callModel(compactPrompt, { signal });
+            const rawSum = await callModel(compactPrompt, { signal, tools: null });
             const cleanSum = String(rawSum || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
             if (cleanSum.length >= 20) {
                 summaryText = `【上下文压缩摘要】\n${cleanSum}`;

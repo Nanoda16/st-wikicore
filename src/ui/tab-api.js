@@ -172,9 +172,11 @@ export function createApiTab(app) {
             return { name, baseUrl, key, model, timeoutMs };
         };
 
-        mainSec.querySelector('#wc-toggle-chat-key')?.addEventListener('click', () => {
+        mainSec.querySelector('#wc-toggle-chat-key')?.addEventListener('click', (ev) => {
             showChatKey = !showChatKey;
-            renderApi(container);
+            const input = mainSec.querySelector('#wc-chat-key');
+            if (input) input.type = showChatKey ? 'text' : 'password';
+            ev.currentTarget.textContent = showChatKey ? '隐藏' : '显示';
         });
         mainSec.querySelector('#wc-save-chat-profile')?.addEventListener('click', async () => {
             await collectChatForm();
@@ -384,9 +386,11 @@ export function createApiTab(app) {
             embedTestStatus = null;
             renderApi(container);
         });
-        embSec.querySelector('#wc-toggle-embed-key')?.addEventListener('click', () => {
+        embSec.querySelector('#wc-toggle-embed-key')?.addEventListener('click', (ev) => {
             showEmbedKey = !showEmbedKey;
-            renderApi(container);
+            const input = embSec.querySelector('#wc-embed-key');
+            if (input) input.type = showEmbedKey ? 'text' : 'password';
+            ev.currentTarget.textContent = showEmbedKey ? '隐藏' : '显示';
         });
         embSec.querySelector('#wc-save-embed-profile')?.addEventListener('click', async () => {
             await collectEmbedForm();
@@ -576,9 +580,11 @@ export function createApiTab(app) {
             showToast(e.target.value ? '已绑定对话 LLM 作为决策路由' : '已解除决策路由绑定');
             renderApi(container);
         });
-        decSec.querySelector('#wc-toggle-dec-key')?.addEventListener('click', () => {
+        decSec.querySelector('#wc-toggle-dec-key')?.addEventListener('click', (ev) => {
             showDecKey = !showDecKey;
-            renderApi(container);
+            const input = decSec.querySelector('#wc-dec-key');
+            if (input) input.type = showDecKey ? 'text' : 'password';
+            ev.currentTarget.textContent = showDecKey ? '隐藏' : '显示';
         });
 
         const saveGeminiDecProfile = async (bindNow = true, overrides = null) => {

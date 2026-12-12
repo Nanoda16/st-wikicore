@@ -501,8 +501,8 @@ export async function mergeChangeset({
             continue;
         }
 
-        // 区间重编加固：状态类与未兑现约定变更写的是「那个时点」的值，绝不能覆盖最新进度
-        if (recompileRange && (op.op === 'set_status' || op.op === 'set_state' || op.op === 'set_relation' || op.op === 'add_promise' || op.op === 'resolve_promise')) {
+        // 区间重编加固：状态类、未兑现约定与秘密曝光核销写的是「那个时点」的值，绝不能覆盖最新进度
+        if (recompileRange && (op.op === 'set_status' || op.op === 'set_state' || op.op === 'set_relation' || op.op === 'add_promise' || op.op === 'resolve_promise' || op.op === 'reveal_secret')) {
             protectedLogs.push(`区间重编跳过状态类指令 ${op.op}：${entry.name}（当前状态以最新进度为准，不被旧区间回滚）`);
             continue;
         }
@@ -575,17 +575,57 @@ export async function mergeChangeset({
             const fromWho = op.from ? resolveName(op.from) : '未知来源';
             appendUniqueBullet(sec, `[F${fl}][转述自:${fromWho}] ${op.value}${cite}`);
         } else if (op.op === 'add_secret') {
+            if (!op.value) continue;
             if (isSectionLocked(entry.page, '秘密')) {
                 protectedLogs.push(`小节已锁定，跳过写入 [${entry.name}##秘密]`);
                 continue;
             }
             const sec = ensureSection(entry.page, '秘密');
-            appendUniqueBullet(sec, `[F${fl}] ${op.value}${cite}`);
-            riskSignals.push({
-                kind: 'secretChanged',
-                entity: entry.name,
-                detail: `${entry.name} 新增或变更核心秘密：${op.value.slice(0, 60)}`
-            });
+            const existingSecrets = parseSectionBullets(sec.content);
+            if (!existingSecrets.some((line) => matchPromiseLine(line, op.value))) {
+                appendUniqueBullet(sec, `[F${fl}] ${op.value}${cite}`);
+                riskSignals.push({
+                    kind: 'secretChanged',
+                    entity: entry.name,
+                    detail: `${entry.name} 新增或变更核心秘密：${op.value.slice(0, 60)}`
+                });
+            }
+        } else if (op.op === 'reveal_secret') {
+            const query = op.value || op.target;
+            if (!query) continue;
+            if (isSectionLocked(entry.page, '秘密')) {
+                protectedLogs.push(`小节已锁定，跳过秘密核销 [${entry.name}##秘密]`);
+                continue;
+            }
+            const secretSec = entry.page.sections.find((s) => s.heading === '秘密');
+            if (secretSec) {
+                const prevSecrets = parseSectionBullets(secretSec.content);
+                const revealed = [];
+                const remainSecrets = [];
+                for (const line of prevSecrets) {
+                    if (matchPromiseLine(line, query)) revealed.push(line);
+                    else remainSecrets.push(line);
+                }
+                if (revealed.length > 0) {
+                    secretSec.content = formatSectionBullets(remainSecrets);
+                    if (!isSectionLocked(entry.page, '已知事实')) {
+                        const factSec = ensureSection(entry.page, '已知事实');
+                        for (const oldSecret of revealed) {
+                            const cleanBody = oldSecret
+                                .replace(/^\[F\d+\]\s*/i, '')
+                                .replace(/\s*cite:[^\s#]+(?:#F\d+)?/gi, '')
+                                .trim();
+                            appendUniqueBullet(factSec, `[F${fl}][秘密已曝光] ${cleanBody}${cite}`);
+                        }
+                    }
+                    changeLog.push({ type: 'reveal_secret', entity: entry.name, removedCount: revealed.length, detail: query, floor: fl });
+                    riskSignals.push({
+                        kind: 'secretChanged',
+                        entity: entry.name,
+                        detail: `${entry.name} 秘密已曝光核销：${query.slice(0, 60)}`
+                    });
+                }
+            }
         } else if (op.op === 'add_promise') {
             if (!op.value) continue;
             if (isSectionLocked(entry.page, '未兑现约定')) {
@@ -738,16 +778,37 @@ export async function mergeChangeset({
         const openSec = ensureSection(fsPage, '未回收伏笔');
         const resolvedSec = ensureSection(fsPage, '已回收伏笔');
         const resolvedQueriesForCharSync = [];
+
+        // 收集当前已知角色正名，供新建全局伏笔自动绑定 1~2 位核心关联角色（提升后续每批自动复核命中率）
+        const knownCharNames = [];
+        for (const relPath of Object.keys(nextFiles)) {
+            if (!relPath.startsWith('wiki/characters/') || !relPath.endsWith('.md') || relPath.endsWith('-archive.md')) continue;
+            const cached = parsedCache.get(relPath) || parsePageMarkdown(nextFiles[relPath], { title: normalizePageId(relPath), category: 'character' });
+            const title = String(cached?.frontmatter?.title || '').trim();
+            if (title) knownCharNames.push(title);
+        }
+        const inferForeshadowOwners = (text) => {
+            const raw = String(text || '');
+            if (!raw) return [];
+            const matched = [];
+            for (const name of knownCharNames) {
+                if (raw.includes(name) && !matched.includes(name)) matched.push(name);
+            }
+            // 仅在精准涉及 1~2 位核心角色时挂入 owners，避免群体大事件刷屏多个人物页
+            return matched.length > 0 && matched.length <= 2 ? matched : [];
+        };
+
         for (const fop of changeset.foreshadowing_ops) {
             const fFloor = normalizeBatchFloor(fop.floor, floorRange);
             const cite = makeCiteTag(rawRelPath, fFloor);
+            const cleanId = String(fop.id || '').trim().replace(/^\[+|\]+$/g, '');
             if (fop.op === 'open' && !isSectionLocked(fsPage, '未回收伏笔')) {
-                appendUniqueBullet(openSec, `[${fop.id}][F${fFloor}] ${fop.text}${cite}`);
+                appendUniqueBullet(openSec, `[${cleanId}][F${fFloor}] ${fop.text}${cite}`);
                 upsertLoopItem(ledger, {
-                    id: fop.id,
+                    id: cleanId,
                     kind: 'foreshadow',
                     scope: fop.scope || '',
-                    owners: [],
+                    owners: inferForeshadowOwners(fop.text),
                     text: fop.text,
                     floor: fFloor,
                     cite: cite.trim()
@@ -758,8 +819,8 @@ export async function mergeChangeset({
                 const removedOpenLines = [];
                 if (!isSectionLocked(fsPage, '未回收伏笔')) {
                     const currentOpen = parseSectionBullets(openSec.content);
-                    const idToken = `[${fop.id}]`;
-                    const hasExactId = Boolean(fop.id) && currentOpen.some((l) => l.includes(idToken));
+                    const idToken = `[${cleanId}]`;
+                    const hasExactId = Boolean(cleanId) && currentOpen.some((l) => l.includes(idToken));
                     const remain = [];
                     for (const line of currentOpen) {
                         const hit = hasExactId
@@ -772,10 +833,10 @@ export async function mergeChangeset({
                 }
                 if (!isSectionLocked(fsPage, '已回收伏笔')) {
                     const statusBadge = isExpire ? `[作废于F${fFloor}][已作废]` : `[回收于F${fFloor}]`;
-                    appendUniqueBullet(resolvedSec, `[${fop.id}]${statusBadge} ${fop.text || removedOpenLines[0] || fop.id}${cite}`);
+                    appendUniqueBullet(resolvedSec, `[${cleanId}]${statusBadge} ${fop.text || removedOpenLines[0] || cleanId}${cite}`);
                 }
                 closeLoopItems(ledger, {
-                    id: fop.id,
+                    id: cleanId,
                     queryText: fop.text || removedOpenLines[0] || '',
                     status: isExpire ? 'expired' : 'resolved',
                     floor: fFloor,

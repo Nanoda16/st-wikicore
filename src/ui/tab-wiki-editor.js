@@ -280,6 +280,7 @@ export function createWikiEditorTab(app) {
 
         const isPromiseSection = sec.heading === '未兑现约定';
         const isOpenLoopSection = sec.heading === '未回收伏笔';
+        const isSecretSection = sec.heading === '秘密';
         itemDialog.setAttribute('data-wc-theme', app.settingsStore.get().theme || 'auto');
         itemDialog.innerHTML = `
             <div class="wc-header">
@@ -298,6 +299,7 @@ export function createWikiEditorTab(app) {
                     <button type="button" class="wc-btn wc-btn-primary" id="wc-item-save-btn">保存修改</button>
                     ${isPromiseSection ? '<button type="button" class="wc-btn" id="wc-item-resolve-promise-btn">标记已兑现</button>' : ''}
                     ${isOpenLoopSection ? '<button type="button" class="wc-btn" id="wc-item-resolve-loop-btn">标记已回收</button>' : ''}
+                    ${isSecretSection ? '<button type="button" class="wc-btn" id="wc-item-reveal-secret-btn">标记已曝光（转入已知事实）</button>' : ''}
                     ${(isPromiseSection || isOpenLoopSection) ? '<button type="button" class="wc-btn" id="wc-item-expire-loop-btn">标为已作废</button>' : ''}
                     ${(isPromiseSection || isOpenLoopSection) ? '<button type="button" class="wc-btn" id="wc-item-pin-loop-btn">置顶 / 取消置顶</button>' : ''}
                     ${isFactLike ? '<button type="button" class="wc-btn" id="wc-item-nonfact-btn">移入非事实区</button>' : ''}
@@ -445,6 +447,28 @@ export function createWikiEditorTab(app) {
 
         itemDialog.querySelector('#wc-item-pin-loop-btn')?.addEventListener('click', () => {
             applyManualLoopStatus('pin', '已切换置顶状态');
+        });
+
+        itemDialog.querySelector('#wc-item-reveal-secret-btn')?.addEventListener('click', async () => {
+            const [moved] = bullets.splice(idx, 1);
+            sec.content = formatSectionBullets(bullets);
+            const headCommit = await app.vcs.getHeadCommit().catch(() => null);
+            const curFloor = Number(headCommit?.compiledThrough || fm.updated_through || 0);
+            const cleanBody = String(moved || '')
+                .replace(/^\[F\d+\]\s*/i, '')
+                .replace(/\s*cite:[^\s#]+(?:#F\d+)?/gi, '')
+                .trim();
+            const citeMatch = String(moved || '').match(/(\s*cite:[^\s#]+(?:#F\d+)?)/i);
+            const factSec = ensureSection(parsed, '已知事实');
+            const factItems = parseSectionBullets(factSec.content);
+            const floorPrefix = curFloor > 0 ? `[F${curFloor}]` : '';
+            factItems.push(`${floorPrefix}[秘密已曝光] ${cleanBody}${citeMatch ? citeMatch[1] : ''}`);
+            factSec.content = formatSectionBullets(factItems);
+            const nextFiles = { ...files, [selectedRelPath]: serializePageMarkdown(parsed) };
+            await saveManualEdit(nextFiles, `核销已曝光秘密：${fm.title}`);
+            itemDialog.close();
+            showToast('秘密已核销并转入已知事实', 'ok');
+            onDone();
         });
 
         itemDialog.querySelector('#wc-item-del-btn').addEventListener('click', async () => {

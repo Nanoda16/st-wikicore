@@ -395,33 +395,51 @@ export function closeLoopItems(ledger, {
 export function selectLoopsForAudit(ledger, {
     activeNames = [],
     rawText = '',
-    maxItems = 8
+    maxItems = 10
 } = {}) {
-    const pool = (ledger?.items || []).filter((x) =>
-        x.status === 'open' || x.status === 'progressed'
-    );
-    if (pool.length === 0) return [];
+    const items = ledger?.items || [];
+    const activePool = items.filter((x) => x.status === 'open' || x.status === 'progressed');
+    const dormantPool = items.filter((x) => x.status === 'dormant');
+    if (activePool.length === 0 && dormantPool.length === 0) return [];
 
     const nameSet = new Set((activeNames || []).map((n) => String(n || '').trim()).filter(Boolean));
     const rawNorm = normalizeLoopText(rawText);
     const rawTokens = extractLoopTokens(rawNorm);
 
-    const scored = pool.map((item) => {
+    const calcTextOverlap = (item) => {
+        if (!rawNorm) return { overlap: 0, exactSub: false };
+        const itemNorm = normalizeLoopText(item.text);
+        const exactSub = itemNorm.length >= 4 && rawNorm.includes(itemNorm);
+        const itemTokens = extractLoopTokens(itemNorm);
+        let overlap = 0;
+        for (const t of itemTokens) {
+            if (rawTokens.has(t)) overlap++;
+        }
+        return { overlap, exactSub };
+    };
+
+    const scored = activePool.map((item) => {
         let score = 0;
         if (item.owners.some((o) => nameSet.has(o))) score += 3;
         if (Array.from(nameSet).some((n) => n && item.text.includes(n))) score += 2;
-        if (rawNorm) {
-            const itemTokens = extractLoopTokens(normalizeLoopText(item.text));
-            let overlap = 0;
-            for (const t of itemTokens) {
-                if (rawTokens.has(t)) overlap++;
-            }
-            if (overlap >= 2) score += 3 + Math.min(3, overlap);
-            else if (overlap === 1) score += 1;
-        }
+        const { overlap, exactSub } = calcTextOverlap(item);
+        if (exactSub) score += 6;
+        if (overlap >= 2) score += 3 + Math.min(3, overlap);
+        else if (overlap === 1) score += 1;
         if (item.pinned) score += 0.5;
         return { item, score };
     });
+
+    // 休眠项平时不占轮巡名额，但若本批原文明确重提（精确子串或 >=2 关键词重合），重新拉入本批复核池以便及时核销或推进
+    for (const item of dormantPool) {
+        const { overlap, exactSub } = calcTextOverlap(item);
+        if (exactSub || overlap >= 2) {
+            scored.push({
+                item,
+                score: (exactSub ? 6 : 0) + 3 + Math.min(3, overlap)
+            });
+        }
+    }
 
     const related = scored
         .filter((x) => x.score > 0)
@@ -430,8 +448,8 @@ export function selectLoopsForAudit(ledger, {
         .map((x) => x.item);
 
     const pickedIds = new Set(related.map((x) => x.id));
-    // 给最久未被复核的条目留 1 个轮巡名额，避免长期挂起漏网
-    const patrolCandidates = pool
+    // 给最久未被复核的活跃条目留 1 个轮巡名额，避免长期挂起漏网
+    const patrolCandidates = activePool
         .filter((x) => !pickedIds.has(x.id))
         .sort((a, b) => (a.lastAuditedFloor - b.lastAuditedFloor) || (a.createdFloor - b.createdFloor));
 
@@ -446,41 +464,62 @@ export function selectLoopsForAudit(ledger, {
     return out;
 }
 
+function normalizeAuditDecisionStatus(raw) {
+    const s = String(raw || '').trim().toLowerCase();
+    if (!s) return '';
+    if (/^(keep|open|active|unchanged|保持|继续|仍有效|未变)$/.test(s)) return 'keep';
+    if (/^(progressed|progress|in_progress|ongoing|update|updated|推进|有进展|进行中)$/.test(s)) return 'progressed';
+    if (/^(resolved|resolve|fulfilled|fulfill|done|closed|close|completed|complete|settled|已回收|已完成|已兑现|已解决|回收|兑现|完成)$/.test(s)) return 'resolved';
+    if (/^(expired|expire|abandoned|abandon|cancelled|cancel|invalid|obsolete|dropped|void|已作废|已失效|作废|失效|取消)$/.test(s)) return 'expired';
+    return '';
+}
+
 /** 应用副模型返回的 loop_audit 强制表态结果（keep / progressed / resolved / expired）。 */
 export function applyLoopAuditDecisions(ledger, decisions = [], { floorRange = [1, 20], rawRelPath = '' } = {}) {
     const endFloor = Math.max(1, Math.floor(Number(floorRange?.[1]) || 1));
     const applied = [];
     const byId = new Map((ledger?.items || []).map((x) => [x.id.toLowerCase(), x]));
+    const openLikeItems = (ledger?.items || []).filter((x) =>
+        x.status === 'open' || x.status === 'progressed' || x.status === 'dormant'
+    );
 
     for (const dec of decisions || []) {
         if (!dec || typeof dec !== 'object') continue;
-        const idKey = String(dec.id || '').trim().toLowerCase();
-        const item = idKey ? byId.get(idKey) : null;
+        const idKey = String(dec.id || '').trim().replace(/^\[+|\]+$/g, '').toLowerCase();
+        let item = idKey ? byId.get(idKey) : null;
+        if (!item) {
+            const fallbackQuery = String(dec.text || dec.note || '').trim();
+            if (fallbackQuery.length >= 4) {
+                const hits = openLikeItems.filter((x) => isSameLoopTopic(x.text, fallbackQuery));
+                if (hits.length === 1) item = hits[0];
+            }
+        }
         if (!item) continue;
 
-        const rawSt = String(dec.status || '').trim().toLowerCase();
+        const normSt = normalizeAuditDecisionStatus(dec.status);
+        if (!normSt) continue;
         const fl = Math.max(1, Math.floor(Number(dec.floor) || endFloor));
         const note = String(dec.note || '').trim();
         const cite = rawRelPath ? `cite:${rawRelPath}#F${String(fl).padStart(4, '0')}` : item.cite;
         item.lastAuditedFloor = Math.max(item.lastAuditedFloor, endFloor);
 
-        if (rawSt === 'keep') {
+        if (normSt === 'keep') {
             applied.push({ id: item.id, action: 'keep' });
-        } else if (rawSt === 'progressed' || rawSt === 'progress') {
+        } else if (normSt === 'progressed') {
             item.status = 'progressed';
             item.lastProgressedFloor = Math.max(item.lastProgressedFloor, fl);
             item.evidenceFloor = fl;
             if (note) item.progressNote = note;
             if (cite) item.cite = cite;
             applied.push({ id: item.id, action: 'progressed', floor: fl, note });
-        } else if (rawSt === 'resolved' || rawSt === 'fulfilled') {
+        } else if (normSt === 'resolved') {
             item.status = 'resolved';
             item.closedFloor = fl;
             item.evidenceFloor = fl;
             if (note) item.progressNote = note;
             if (cite) item.cite = cite;
             applied.push({ id: item.id, action: 'resolved', floor: fl, note });
-        } else if (rawSt === 'expired' || rawSt === 'abandoned' || rawSt === 'cancelled') {
+        } else if (normSt === 'expired') {
             item.status = 'expired';
             item.closedFloor = fl;
             item.evidenceFloor = fl;

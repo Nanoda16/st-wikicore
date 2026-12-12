@@ -3796,6 +3796,195 @@ async function run() {
         console.log('[v1.3.2] read_raw slicing + zip meta/cursor restore + cross-vendor embedding + episode spotlight + refusal split-with-preset + native tools tests passed');
     }
 
+    // 27. [v1.3.3] 秘密曝光自动核销转已知事实 + 伏笔自动绑定人物/休眠唤醒复核/状态容错
+    {
+        const {
+            loadOrBootstrapLedger,
+            selectLoopsForAudit,
+            applyLoopAuditDecisions
+        } = await import('../src/engine/loop-ledger.js');
+        const { parseAndValidateChangeset, buildEntityBriefTable } = await import('../src/write-path/extractor.js');
+        const { createDefaultSettings } = await import('../src/config/defaults.js');
+
+        // 27.1 parseAndValidateChangeset 容错：秘密核销别名 + 伏笔完成/作废中英文别名 + loop_audit 去方括号
+        const normCs = parseAndValidateChangeset(JSON.stringify({
+            batch_id: 'F0021-F0030',
+            story_time: { start: '第2日', end: '第2日' },
+            locations: ['城东茶馆'],
+            active_cast: ['林雪'],
+            episode_summary: '林雪当众坦白身世秘密，旧伏笔一并揭晓。',
+            events: [],
+            entity_ops: [
+                { entity: '林雪', category: 'character', op: 'remove_secret', value: '暗中替师门寻回残月玉佩', floor: 25 },
+                { entity: '林雪', category: 'character', op: 'fulfill_promise', value: '三日内查明内鬼', floor: 26 }
+            ],
+            new_entities: [],
+            foreshadowing_ops: [
+                { op: '已完成', id: '[fs-010]', text: '残月玉佩失窃幕后真相', floor: 25 },
+                { op: '已作废', id: '[fs-011]', text: '废宅密道搜查计划', floor: 26 }
+            ],
+            loop_audit: [
+                { id: '[fs-010]', status: '已回收', note: '真相水落石出', floor: 25 }
+            ],
+            conflicts: []
+        }), 'F0021-F0030');
+        assert.equal(normCs.entity_ops[0].op, 'reveal_secret', 'remove_secret 应自动归一为 reveal_secret');
+        assert.equal(normCs.entity_ops[1].op, 'resolve_promise', 'fulfill_promise 应自动归一为 resolve_promise');
+        assert.equal(normCs.foreshadowing_ops[0].op, 'resolve', '「已完成」绝不能误归为 open，必须归一为 resolve');
+        assert.equal(normCs.foreshadowing_ops[0].id, 'fs-010', '伏笔 id 外层方括号应自动清理');
+        assert.equal(normCs.foreshadowing_ops[1].op, 'expire', '「已作废」应归一为 expire');
+        assert.equal(normCs.loop_audit[0].id, 'fs-010', 'loop_audit id 应自动清理外层方括号');
+
+        // 27.2 buildEntityBriefTable 对本批出场角色透出当前秘密，对未出场角色不白耗 token
+        const secretBaseFiles = {
+            'wiki/characters/林雪.md': [
+                '---',
+                'title: 林雪',
+                'category: character',
+                'summary: 藏经阁守阁弟子',
+                'aliases: [小雪]',
+                'status: alive',
+                'first_floor: 1',
+                'updated_through: 20',
+                '---',
+                '',
+                '## 已知事实',
+                '- [F0005] 掌管藏经阁钥匙 cite:raw/chats/f0001-0020.md#F0005',
+                '',
+                '## 秘密',
+                '- [F0008] 暗中替师门寻回残月玉佩 cite:raw/chats/f0001-0020.md#F0008',
+                '- [F0012] 私下保存着半页残缺禁书 cite:raw/chats/f0001-0020.md#F0012',
+                ''
+            ].join('\n'),
+            'wiki/characters/沈青.md': [
+                '---',
+                'title: 沈青',
+                'category: character',
+                'summary: 外门师兄',
+                'status: alive',
+                'first_floor: 1',
+                'updated_through: 20',
+                '---',
+                '',
+                '## 秘密',
+                '- [F0009] 夜间曾潜入药庐偷采灵草 cite:raw/chats/f0001-0020.md#F0009',
+                ''
+            ].join('\n')
+        };
+        const mockBriefVault = {
+            mainVault: {
+                listPages: () => [
+                    { category: 'character', title: '林雪', aliases: ['小雪'], summary: '藏经阁守阁弟子', relPath: 'wiki/characters/林雪.md' },
+                    { category: 'character', title: '沈青', aliases: [], summary: '外门师兄', relPath: 'wiki/characters/沈青.md' }
+                ]
+            }
+        };
+        const briefWithLin = buildEntityBriefTable(mockBriefVault, 50, secretBaseFiles, { rawBatchText: '小雪在茶馆吐露实情' });
+        assert.ok(briefWithLin.includes('当前秘密：') && briefWithLin.includes('残月玉佩'), '本批出场角色（含别名命中）应向副模型透出当前秘密');
+        assert.ok(!briefWithLin.includes('偷采灵草'), '未在本批出场的角色秘密不应塞入简表浪费 token');
+
+        // 27.3 mergeChangeset: reveal_secret 自动从秘密区核销并转入已知事实；add_secret 自动去重；foreshadowing_ops open 自动绑定单角色 owners
+        const mergedReveal = await mergeChangeset({
+            currentFiles: secretBaseFiles,
+            changeset: {
+                batch_id: 'F0021-F0030',
+                story_time: { start: '第2日', end: '第2日' },
+                locations: ['城东茶馆'],
+                active_cast: ['林雪'],
+                episode_summary: '林雪坦白玉佩来历，又发现铜镜新伏笔。',
+                events: [],
+                entity_ops: [
+                    { entity: '林雪', category: 'character', op: 'reveal_secret', value: '暗中替师门寻回残月玉佩', floor: 25 },
+                    { entity: '林雪', category: 'character', op: 'add_secret', value: '私下保存着半页残缺禁书', floor: 26 }
+                ],
+                new_entities: [],
+                foreshadowing_ops: [
+                    { op: 'open', id: 'fs-020', scope: 'arc', text: '林雪随身古镜背面刻有未知阵纹', floor: 27 }
+                ],
+                loop_audit: [],
+                conflicts: []
+            },
+            floorRange: [21, 30],
+            rawRelPath: 'raw/chats/f0021-0030.md',
+            settings: createDefaultSettings()
+        });
+        const linPageAfter = parsePageMarkdown(mergedReveal.nextFiles['wiki/characters/林雪.md']);
+        const linSecretsAfter = parseSectionBullets(linPageAfter.sections.find((s) => s.heading === '秘密')?.content || '');
+        const linFactsAfter = parseSectionBullets(linPageAfter.sections.find((s) => s.heading === '已知事实')?.content || '');
+        assert.equal(linSecretsAfter.length, 1, '已曝光秘密应从秘密小节核销，且重复 add_secret 不得重复写入');
+        assert.ok(linSecretsAfter[0].includes('半页残缺禁书'), '未曝光的另一条秘密应完好保留');
+        assert.ok(linFactsAfter.some((f) => f.includes('[秘密已曝光]') && f.includes('残月玉佩')), '核销的秘密应自动转入已知事实并带 [秘密已曝光] 标记');
+        const ledgerAfterOpen = loadOrBootstrapLedger(mergedReveal.nextFiles);
+        const fs020 = ledgerAfterOpen.items.find((x) => x.id === 'fs-020');
+        assert.ok(fs020 && fs020.owners.includes('林雪'), '全局伏笔提及 1~2 位已知角色时应自动填入 owners 提升后续复核命中率');
+
+        // 27.4 休眠伏笔在本批原文重提时应被重新拉入 selectLoopsForAudit，且 applyLoopAuditDecisions 兼容方括号与中文状态
+        const dormLedger = {
+            version: 1,
+            updatedThrough: 240,
+            items: [
+                {
+                    id: 'fs-099',
+                    kind: 'foreshadow',
+                    scope: 'arc',
+                    owners: ['林雪'],
+                    text: '古井深处青铜罗盘失踪之谜',
+                    status: 'dormant',
+                    pinned: false,
+                    createdFloor: 20,
+                    lastProgressedFloor: 20,
+                    lastAuditedFloor: 40,
+                    closedFloor: 0,
+                    evidenceFloor: 20,
+                    progressNote: '',
+                    cite: ''
+                }
+            ]
+        };
+        const auditSilent = selectLoopsForAudit(dormLedger, { activeNames: ['林雪'], rawText: '今天天气不错，两人一起喝茶。', maxItems: 10 });
+        assert.equal(auditSilent.length, 0, '休眠伏笔在未重提时不应占据日常复核名额');
+        const auditRevived = selectLoopsForAudit(dormLedger, { activeNames: ['林雪'], rawText: '众人在古井深处终于捞出了失踪多年的青铜罗盘。', maxItems: 10 });
+        assert.equal(auditRevived.length, 1, '休眠伏笔在本批原文明确重提时应被重新拉入待核查清单');
+        assert.equal(auditRevived[0].id, 'fs-099');
+
+        const auditApplied = applyLoopAuditDecisions(dormLedger, [
+            { id: '[fs-099]', status: '已完成', note: '已在古井捞出罗盘', floor: 245 }
+        ], { floorRange: [241, 250], rawRelPath: 'raw/chats/f0241-0250.md' });
+        assert.equal(auditApplied.length, 1);
+        assert.equal(auditApplied[0].action, 'resolved');
+        assert.equal(dormLedger.items[0].status, 'resolved');
+        assert.equal(dormLedger.items[0].closedFloor, 245);
+
+        // 锁定秘密小节时，reveal_secret 必须跳过写入并记入 protectedLogs
+        const lockedPage = parsePageMarkdown(secretBaseFiles['wiki/characters/林雪.md']);
+        setSectionLocked(lockedPage, '秘密', true);
+        const lockedSecretFiles = {
+            'wiki/characters/林雪.md': serializePageMarkdown(lockedPage)
+        };
+        const lockedReveal = await mergeChangeset({
+            currentFiles: lockedSecretFiles,
+            changeset: {
+                batch_id: 'F0021-F0030',
+                story_time: { start: '第2日', end: '第2日' },
+                locations: ['城东茶馆'],
+                active_cast: ['林雪'],
+                episode_summary: '测试锁保护。',
+                events: [],
+                entity_ops: [{ entity: '林雪', category: 'character', op: 'reveal_secret', value: '残月玉佩', floor: 25 }],
+                new_entities: [],
+                foreshadowing_ops: [],
+                loop_audit: [],
+                conflicts: []
+            },
+            floorRange: [21, 30],
+            rawRelPath: 'raw/chats/f0021-0030.md',
+            settings: createDefaultSettings()
+        });
+        assert.ok(lockedReveal.protectedLogs.some((l) => l.includes('跳过秘密核销')), '锁定的秘密小节不得被自动核销');
+
+        console.log('[v1.3.3] reveal_secret auto-resolution + foreshadowing owner auto-bind + dormant audit wakeup + status alias tolerance tests passed');
+    }
+
     vaultManager.dispose();
     console.log('[M2] ALL PIPELINE & ANTI-HALLUCINATION TESTS PASSED ✓');
 }

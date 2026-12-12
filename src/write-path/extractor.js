@@ -137,6 +137,16 @@ export function buildEntityBriefTable(vaultManager, maxItems = 120, filesByRelPa
                 const items = parseSectionBullets(promSec.content).slice(0, 6).map((b) => clip(b, 72));
                 if (items.length) out.push(`未了约定：${items.join('；')}`);
             }
+            const secretSec = parsed.sections.find((x) => x.heading === '秘密');
+            if (secretSec) {
+                const mentionedInBatch = !rawBatchText
+                    || rawBatchText.includes(page.title)
+                    || (Array.isArray(page.aliases) && page.aliases.some((a) => a && rawBatchText.includes(a)));
+                if (mentionedInBatch) {
+                    const items = parseSectionBullets(secretSec.content).slice(-4).map((b) => clip(b, 72));
+                    if (items.length) out.push(`当前秘密：${items.join('；')}`);
+                }
+            }
             return out.length ? `\n  ${out.join('\n  ')}` : '';
         } catch { return ''; }
     };
@@ -162,13 +172,14 @@ export function buildEntityBriefTable(vaultManager, maxItems = 120, filesByRelPa
             const auditItems = selectLoopsForAudit(ledger, {
                 activeNames,
                 rawText: rawBatchText,
-                maxItems: 8
+                maxItems: 10
             });
             if (auditItems.length > 0) {
                 const lines = auditItems.map((it) => {
                     const who = it.owners.length ? `[${it.owners.join('/')}]` : '';
+                    const dorm = it.status === 'dormant' ? '[休眠待复核]' : '';
                     const st = it.status === 'progressed' && it.progressNote ? `｜当前进展:${clip(it.progressNote, 32)}` : '';
-                    return `- [${it.id}][F${it.createdFloor || 0}]${who} ${clip(it.text, 76)}${st}`;
+                    return `- [${it.id}][F${it.createdFloor || 0}]${dorm}${who} ${clip(it.text, 76)}${st}`;
                 });
                 openLoopsBlock = `\n\n【当前未回收伏笔与本批待核查约定（请在 loop_audit 中按原 id 逐项表态 keep / progressed / resolved / expired）】\n${lines.join('\n')}`;
             }
@@ -193,7 +204,7 @@ export function buildExtractionMessages({ rawBatch, batchId, entityIndex, settin
 
     const systemContent = [
         '严格返回单个合法 JSON 对象，不输出解释文字或多余围栏；若前置指令触发思考过程，最终 JSON 必须完整放入 <wikicore_json>...</wikicore_json> 标签内。',
-        '字段约束：\n1. set_status 只允许 alive / dead / missing / sealed，禁止写入剧情句子。\n2. set_state 的 field 固定选用 状态 / 身体状况 / 所在地 / 目标 / 进度，只记本批结束时仍持续成立的状态，不记一次性瞬时动作。\n3. set_relation 对照实体简表，关系明显深化或改变时更新为本批结束时的真实关系。\n4. 角色定下新承诺发 add_promise，可标 scope 为 immediate（日常短期）/ arc（篇章目标）/ long_term（全书主线）；对照【本批待核查的活跃约定与未回收伏笔】在 loop_audit 中逐项按原 id 表态：仍有效填 keep，有推进填 progressed，已兑现填 resolved，因剧情转向作废失效填 expired；也可通过 resolve_promise 或 foreshadowing_ops 的 resolve / expire 及时核销。\n5. 当人物旧伤痊愈、阵营转变或长期状态被新事实彻底推翻时，可发 supersede_fact 标出被取代的旧事实关键词，避免新旧状态共存冲突。\n6. 不为无名群体或一次性路人建 new_entities。\n7. 所有 floor 填原文标题中的绝对楼层号，禁止填批内相对序号。',
+        '字段约束：\n1. set_status 只允许 alive / dead / missing / sealed，禁止写入剧情句子。\n2. set_state 的 field 固定选用 状态 / 身体状况 / 所在地 / 目标 / 进度，只记本批结束时仍持续成立的状态，不记一次性瞬时动作。\n3. set_relation 对照实体简表，关系明显深化或改变时更新为本批结束时的真实关系。\n4. 角色定下新承诺发 add_promise，可标 scope 为 immediate（日常短期）/ arc（篇章目标）/ long_term（全书主线）；对照【当前未回收伏笔与本批待核查约定】在 loop_audit 中逐项按原 id 表态：仍有效填 keep，有推进填 progressed，已兑现或已揭晓填 resolved，因剧情转向作废失效填 expired；也可通过 resolve_promise 或 foreshadowing_ops 的 resolve / expire 及时核销。\n5. 角色新隐藏的心事或暗中行动发 add_secret；对照实体简表中「当前秘密」，若旧秘密在本批已被揭穿、当事方主动坦白或公开，必须发 reveal_secret 并在 value 填入该旧秘密的核心关键词，系统会自动将其核销并转入已知事实。\n6. 当人物旧伤痊愈、阵营转变或长期状态被新事实彻底推翻时，可发 supersede_fact 标出被取代的旧事实关键词，避免新旧状态共存冲突。\n7. 不为无名群体或一次性路人建 new_entities。\n8. 所有 floor 填原文标题中的绝对楼层号，禁止填批内相对序号。',
         '底层 JSON Schema 契约：',
         LOCKED_EXTRACTION_SCHEMA
     ].join('\n\n');
@@ -374,6 +385,17 @@ export function parseAndValidateChangeset(rawText, fallbackBatchId = '') {
             })
         : [];
 
+    const normEntityOp = (raw) => {
+        const op = String(raw || '').trim().toLowerCase();
+        if (op === 'reveal_secret' || op === 'resolve_secret' || op === 'remove_secret' || op === 'expose_secret' || op === 'clear_secret' || op === 'unhide_secret') {
+            return 'reveal_secret';
+        }
+        if (op === 'resolve_promise' || op === 'fulfill_promise' || op === 'close_promise' || op === 'complete_promise' || op === 'expire_promise') {
+            return 'resolve_promise';
+        }
+        return op;
+    };
+
     const entity_ops = Array.isArray(obj.entity_ops)
         ? obj.entity_ops
             .filter((op) => op && typeof op === 'object' && op.entity && op.op)
@@ -382,7 +404,7 @@ export function parseAndValidateChangeset(rawText, fallbackBatchId = '') {
                 category: VALID_CATEGORIES.has(String(op.category || '').toLowerCase())
                     ? String(op.category).toLowerCase()
                     : 'character',
-                op: String(op.op).trim().toLowerCase(),
+                op: normEntityOp(op.op),
                 field: String(op.field || '').trim(),
                 target: String(op.target || '').trim(),
                 from: String(op.from || '').trim(),
@@ -411,12 +433,15 @@ export function parseAndValidateChangeset(rawText, fallbackBatchId = '') {
             .filter((f) => f && typeof f === 'object' && (f.text || f.id))
             .map((f) => {
                 const rawOp = String(f.op || 'open').trim().toLowerCase();
-                const normOp = (rawOp === 'expire' || rawOp === 'abandoned' || rawOp === 'cancel' || rawOp === 'cancelled')
+                const normOp = /^(expire|expired|abandoned|abandon|cancel|cancelled|invalid|obsolete|dropped|void|已作废|已失效|作废|失效|取消)$/.test(rawOp)
                     ? 'expire'
-                    : (rawOp === 'resolve' || rawOp === 'fulfilled' ? 'resolve' : 'open');
+                    : (/^(resolve|resolved|fulfilled|fulfill|close|closed|done|complete|completed|settled|已回收|已完成|已兑现|已解决|回收|兑现|完成)$/.test(rawOp)
+                        ? 'resolve'
+                        : 'open');
+                const cleanId = String(f.id || `fs-${Date.now().toString(36).slice(-4)}`).trim().replace(/^\[+|\]+$/g, '');
                 return {
                     op: normOp,
-                    id: String(f.id || `fs-${Date.now().toString(36).slice(-4)}`).trim(),
+                    id: cleanId || `fs-${Date.now().toString(36).slice(-4)}`,
                     scope: String(f.scope || '').trim().toLowerCase(),
                     text: String(f.text || '').trim(),
                     floor: Number(f.floor) || 0
@@ -426,9 +451,10 @@ export function parseAndValidateChangeset(rawText, fallbackBatchId = '') {
 
     const loop_audit = Array.isArray(obj.loop_audit)
         ? obj.loop_audit
-            .filter((a) => a && typeof a === 'object' && a.id && a.status)
+            .filter((a) => a && typeof a === 'object' && (a.id || a.text || a.note) && a.status)
             .map((a) => ({
-                id: String(a.id).trim(),
+                id: String(a.id || '').trim().replace(/^\[+|\]+$/g, ''),
+                text: String(a.text || '').trim(),
                 status: String(a.status).trim().toLowerCase(),
                 note: String(a.note || '').trim(),
                 floor: Number(a.floor) || 0

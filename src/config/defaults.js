@@ -60,7 +60,7 @@ export const LOCKED_EXTRACTION_SCHEMA = `{
     }
   ],
   "entity_ops": [
-    { "entity": "角色正名", "category": "character", "op": "set_state | set_status | set_core | set_relation | add_hearsay | add_secret | add_promise | resolve_promise | supersede_fact", "field": "仅set_state用：状态/身体状况/所在地/目标/进度", "target": "仅set_relation用：关系对象", "from": "仅add_hearsay用：转述人", "scope": "仅add_promise可选：immediate/arc/long_term", "value": "更新值；set_status只填alive/dead/missing/sealed；add_promise填新约定；resolve_promise填已兑现或作废的旧约定关键词；supersede_fact填已被推翻或痊愈的旧事实关键词", "floor": 12 }
+    { "entity": "角色正名", "category": "character", "op": "set_state | set_status | set_core | set_relation | add_hearsay | add_secret | reveal_secret | add_promise | resolve_promise | supersede_fact", "field": "仅set_state用：状态/身体状况/所在地/目标/进度", "target": "仅set_relation用：关系对象", "from": "仅add_hearsay用：转述人", "scope": "仅add_promise可选：immediate/arc/long_term", "value": "更新值；set_status只填alive/dead/missing/sealed；add_secret填新秘密；reveal_secret填已曝光或已坦白的旧秘密关键词；add_promise填新约定；resolve_promise填已兑现或作废的旧约定关键词；supersede_fact填已被推翻或痊愈的旧事实关键词", "floor": 12 }
   ],
   "new_entities": [
     { "name": "唯一正名", "category": "character | location | faction | item | lore", "aliases": ["别名"], "summary": "一句话摘要", "first_floor": 12 }
@@ -188,6 +188,7 @@ export const DEFAULT_PROMPTS = {
         '- actors 填事件核心当事人，witnesses 只填当时在场且能感知该事件的角色，严禁填入不在场角色。',
         '- 只为核心人物、一级主地点、核心势力与重要物品建页；房间、走廊、教室等子区域归入一级主地点，不单独建页。',
         '- 已有实体严格沿用【已有实体简表】中的正名。',
+        '- 对照【已有实体简表】中角色的秘密与【当前未回收伏笔与本批待核查约定】：秘密在本批已被揭穿、坦白或公开时必须发 reveal_secret 核销；约定或伏笔在本批推进、兑现或失效时必须在 loop_audit 中按原 id 表态。',
         '- 发现与既有设定矛盾之处，写入 conflicts 数组。',
         '',
         '【用户自定义编译约束】',

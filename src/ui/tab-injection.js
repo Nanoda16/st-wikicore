@@ -172,6 +172,10 @@ export function createInjectionTab(app) {
                 <input type="checkbox" id="wc-takeover-win" ${inj.takeoverWindow ? 'checked' : ''} />
                 <span>接管阶梯式原文窗口裁剪（保护主模型 Prompt Cache）</span>
             </label>
+            <label class="wc-check-row" style="min-height:32px;">
+                <input type="checkbox" id="wc-inject-ep-summaries" ${inj.injectEpisodeSummaries !== false ? 'checked' : ''} />
+                <span>注入幕摘要与整卷归档（与其他总结类记忆插件共存时可关闭，仅保留人物/世界百科、伏笔与原话核对）</span>
+            </label>
         `;
         quickSec.querySelectorAll('[data-inj-preset]').forEach((b) => {
             b.addEventListener('click', async () => {
@@ -201,6 +205,10 @@ export function createInjectionTab(app) {
         });
         quickSec.querySelector('#wc-takeover-win').addEventListener('change', (e) => {
             app.settingsStore.setPath('injection.takeoverWindow', e.target.checked);
+        });
+        quickSec.querySelector('#wc-inject-ep-summaries').addEventListener('change', (e) => {
+            app.settingsStore.setPath('injection.injectEpisodeSummaries', e.target.checked);
+            showToast(e.target.checked ? '已开启：注入幕摘要与整卷归档' : '已关闭剧情摘要注入，仅保留人物/世界百科与伏笔');
         });
         container.appendChild(quickSec);
 

@@ -800,7 +800,8 @@ function isCharacterMainPath(relPath) {
 export function reconcileLedgerWithMarkdownDiff(prevFiles = {}, nextFiles = {}, {
     removedPromiseMode = 'delete',
     currentFloor = 0,
-    forceMarkdownPriority = false
+    forceMarkdownPriority = false,
+    preserveExistingFlags = false
 } = {}) {
     const cleanNext = {};
     for (const [k, v] of Object.entries(nextFiles || {})) {
@@ -845,6 +846,7 @@ export function reconcileLedgerWithMarkdownDiff(prevFiles = {}, nextFiles = {}, 
     const ledger = loadOrBootstrapLedger(baseSource);
     const flFallback = Math.max(0, Math.floor(Number(currentFloor || ledger.updatedThrough) || 0));
     let ledgerChanged = false;
+    const touchedFromCharIds = new Set();
 
     // 1. 自动识别同路径改 title 或路径迁移的角色重命名
     const removedChars = [];
@@ -945,6 +947,7 @@ export function reconcileLedgerWithMarkdownDiff(prevFiles = {}, nextFiles = {}, 
 
             if (hit) {
                 keptIds.add(hit.id);
+                touchedFromCharIds.add(hit.id);
                 if (!hit.owners.includes(ownerTitle)) {
                     hit.owners.push(ownerTitle);
                     ledgerChanged = true;
@@ -956,12 +959,15 @@ export function reconcileLedgerWithMarkdownDiff(prevFiles = {}, nextFiles = {}, 
                 } else if (parsedLine.dormant && hit.status !== 'dormant') {
                     hit.status = 'dormant';
                     ledgerChanged = true;
-                } else if (!parsedLine.dormant && hit.status === 'dormant') {
+                } else if (!preserveExistingFlags && !parsedLine.dormant && hit.status === 'dormant') {
                     hit.status = 'open';
                     ledgerChanged = true;
                 }
-                if (Boolean(hit.pinned) !== Boolean(parsedLine.pinned)) {
+                if (!preserveExistingFlags && Boolean(hit.pinned) !== Boolean(parsedLine.pinned)) {
                     hit.pinned = Boolean(parsedLine.pinned);
+                    ledgerChanged = true;
+                } else if (preserveExistingFlags && parsedLine.pinned && !hit.pinned) {
+                    hit.pinned = true;
                     ledgerChanged = true;
                 }
                 if (hit.owners.length <= 1 && hit.text !== parsedLine.text) {
@@ -990,6 +996,7 @@ export function reconcileLedgerWithMarkdownDiff(prevFiles = {}, nextFiles = {}, 
                 if (created) {
                     if (parsedLine.progressNote) created.progressNote = parsedLine.progressNote;
                     keptIds.add(created.id);
+                    touchedFromCharIds.add(created.id);
                     ledgerChanged = true;
                 }
             }
@@ -1105,9 +1112,9 @@ export function reconcileLedgerWithMarkdownDiff(prevFiles = {}, nextFiles = {}, 
             }
         }
 
-        // 在 foreshadowing.md 中被彻底删除的条目同步从账本清理
-        if (ledger.items.some((x) => !seenFsIds.has(x.id))) {
-            ledger.items = ledger.items.filter((x) => seenFsIds.has(x.id));
+        // 在 foreshadowing.md 中被彻底删除的条目同步从账本清理，但绝不误删同批刚从角色页归并/新建的约定
+        if (ledger.items.some((x) => !seenFsIds.has(x.id) && !touchedFromCharIds.has(x.id))) {
+            ledger.items = ledger.items.filter((x) => seenFsIds.has(x.id) || touchedFromCharIds.has(x.id));
             ledgerChanged = true;
         }
     }
@@ -1122,4 +1129,95 @@ export function reconcileLedgerWithMarkdownDiff(prevFiles = {}, nextFiles = {}, 
     cleanNext[LOOPS_LEDGER_PATH] = serializeLedger(ledger);
     syncLedgerToMarkdownFiles(ledger, cleanNext);
     return { filesMap: cleanNext, reconciled: true, ledger };
+}
+
+const LEDGER_STATUS_RANK = { open: 1, progressed: 2, dormant: 2, resolved: 4, expired: 4 };
+
+// 结构化三方合并 wiki/_meta/loops.json：按条目 id（兼同主题）融合两端改动，杜绝被 Markdown 行合并吞掉或拼坏 JSON
+export function threeWayMergeLedgerJson(baseStr, currentStr, incomingStr) {
+    if (incomingStr === undefined) return currentStr;
+    if (currentStr === incomingStr) return currentStr;
+    if (currentStr === baseStr || currentStr === undefined) return incomingStr;
+
+    const emptyLedger = () => ({ version: 1, updatedThrough: 0, items: [] });
+    const parseSafe = (raw) => {
+        if (!raw || typeof raw !== 'string') return emptyLedger();
+        try {
+            const obj = JSON.parse(raw);
+            if (obj && typeof obj === 'object' && Array.isArray(obj.items)) {
+                return {
+                    version: 1,
+                    updatedThrough: Math.max(0, Number(obj.updatedThrough) || 0),
+                    items: obj.items
+                        .map((x, idx) => normalizeItem(x, `lp-${String(idx + 1).padStart(3, '0')}`))
+                        .filter((x) => x.text.length > 0)
+                };
+            }
+        } catch { /* ignore */ }
+        return null;
+    };
+
+    const baseL = parseSafe(baseStr) || emptyLedger();
+    const curL = parseSafe(currentStr);
+    const inL = parseSafe(incomingStr);
+    if (!curL) return incomingStr;
+    if (!inL) return currentStr;
+
+    const baseById = new Map(baseL.items.map((x) => [x.id, x]));
+    const mergedById = new Map(curL.items.map((x) => [x.id, { ...x, owners: [...(x.owners || [])] }]));
+
+    for (const inItem of inL.items) {
+        const baseItem = baseById.get(inItem.id);
+        let target = mergedById.get(inItem.id);
+        if (!target) {
+            // 若 base 中原本存在但 current 已显式删除，尊重 current 删除决策；否则属于 incoming 新增条目，合入
+            if (baseItem) continue;
+            // 防止不同批次对同一主题分配了不同 id
+            const sameTopic = Array.from(mergedById.values()).find((x) => isSameLoopTopic(x.text, inItem.text));
+            if (sameTopic) {
+                target = sameTopic;
+            } else {
+                mergedById.set(inItem.id, { ...inItem, owners: [...(inItem.owners || [])] });
+                continue;
+            }
+        }
+
+        // 合并 owners 并集
+        const ownerSet = new Set([...(target.owners || []), ...(inItem.owners || [])]);
+        target.owners = Array.from(ownerSet);
+
+        // 状态按演进级别合并：终态（resolved/expired）与更新楼层更高者胜出
+        const curRank = LEDGER_STATUS_RANK[target.status] || 1;
+        const inRank = LEDGER_STATUS_RANK[inItem.status] || 1;
+        const curFresh = Math.max(target.closedFloor || 0, target.lastProgressedFloor || 0, target.evidenceFloor || 0, target.createdFloor || 0);
+        const inFresh = Math.max(inItem.closedFloor || 0, inItem.lastProgressedFloor || 0, inItem.evidenceFloor || 0, inItem.createdFloor || 0);
+        if (inRank > curRank || (inRank === curRank && inFresh > curFresh)) {
+            target.status = inItem.status;
+            target.closedFloor = Math.max(target.closedFloor || 0, inItem.closedFloor || 0);
+        }
+        target.lastProgressedFloor = Math.max(target.lastProgressedFloor || 0, inItem.lastProgressedFloor || 0);
+        target.evidenceFloor = Math.max(target.evidenceFloor || 0, inItem.evidenceFloor || 0);
+        if (inItem.pinned && !baseItem?.pinned) target.pinned = true;
+        if (inItem.progressNote && inItem.progressNote !== baseItem?.progressNote && (!target.progressNote || inFresh >= curFresh)) {
+            target.progressNote = inItem.progressNote;
+        }
+        if (inItem.cite && !target.cite) target.cite = inItem.cite;
+    }
+
+    // 处理 incoming 相对 base 显式删除且 current 未改动的条目
+    const inIds = new Set(inL.items.map((x) => x.id));
+    for (const [id, bItem] of baseById.entries()) {
+        if (!inIds.has(id) && mergedById.has(id)) {
+            const curItem = mergedById.get(id);
+            if (JSON.stringify(curItem) === JSON.stringify(bItem)) {
+                mergedById.delete(id);
+            }
+        }
+    }
+
+    return serializeLedger({
+        version: 1,
+        updatedThrough: Math.max(curL.updatedThrough || 0, inL.updatedThrough || 0),
+        items: Array.from(mergedById.values())
+    });
 }

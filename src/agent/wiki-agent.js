@@ -220,9 +220,11 @@ export function extractRawFloorRange({
     });
 }
 
+const AGENT_THINK_TAG_RE = /<(?:think|thinking|thought|think_nya)\b[^>]*>[\s\S]*?<\/(?:think|thinking|thought|think_nya)>/gi;
+
 /** 从模型回复里解析工具调用：纯 JSON 或 ```json 代码块，或混杂文本中的第一个含 tool 的对象。 */
 export function parseAgentToolCall(text) {
-const raw = String(text || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+const raw = String(text || '').replace(AGENT_THINK_TAG_RE, '').trim();
 const candidates = [];
 const fence = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
 if (fence) candidates.push(fence[1].trim());
@@ -504,6 +506,42 @@ await this.deps.saveFiles({ [pending.relPath]: contentToSave}, `维护助手：$
 return { ok: true, text: `已按确认修改「${pending.pageTitle}」：${pending.preview}`};
 }
 
+/** ask 档批量确认：基于最新 HEAD 顺序重放全部待确认修改后合并为单笔提交落盘，消除 N 次快照写放大。 */
+async confirmAllPendingWrites() {
+const items = this.pendingWrites.splice(0, this.pendingWrites.length);
+if (!items.length) return { okCount: 0, total: 0, results: [] };
+const headFiles = await this._headFiles();
+const working = { ...(headFiles || {}) };
+const partial = {};
+const results = [];
+let okCount = 0;
+for (const pending of items) {
+const currentContent = working[pending.relPath];
+let contentToSave = pending.newContent;
+if (typeof currentContent === 'string') {
+const lockCheck = this._computeWrite(pending.tool, pending.args, currentContent);
+if (lockCheck.error) {
+results.push({ ok: false, text: `确认落盘失败（${pending.pageTitle}）：${lockCheck.error}` });
+continue;
+}
+const reapplied = buildEditedContent(pending.tool, pending.args, currentContent);
+if (reapplied.error) {
+results.push({ ok: false, text: `页面内容已变化，无法安全重放（${pending.pageTitle}：${reapplied.error}）` });
+continue;
+}
+contentToSave = reapplied.newContent;
+}
+working[pending.relPath] = contentToSave;
+partial[pending.relPath] = contentToSave;
+okCount++;
+results.push({ ok: true, text: `已按确认修改「${pending.pageTitle}」：${pending.preview}` });
+}
+if (okCount > 0) {
+await this.deps.saveFiles(partial, `维护助手批量落盘（${okCount} 处修改）`);
+}
+return { okCount, total: items.length, results };
+}
+
 rejectPendingWrite(id) {
 const idx = this.pendingWrites.findIndex((p) => p.id === id);
 if (idx < 0) return { ok: false, text: '这条待确认修改已不存在'};
@@ -742,14 +780,21 @@ export async function runAgentTurn({
         }
         if (callErr) throw callErr;
 
-        // 若底层网络层报告当前网关不支持原生 tools 并已自动剥离降级，后续步数直接锁定 fallback 模式避免每步重复撞 400
+        // 若底层网络层在首次原生尝试时剥离了 tools 降级，此时刚发出的 nativeMsgs 不含纯文本 JSON 协议教学：
+        // 若未产生任何工具调用，立即用 fallback 协议（含完整工具说明与 JSON 教学）补跑当前步一次，绝不直接拿无工具纯文本结束本轮。
+        let turn = normalizeAgentModelTurn(rawResp);
         if (rawResp && typeof rawResp === 'object' && rawResp.usedNativeTools === false && activeProtocol === 'native') {
             activeProtocol = 'fallback';
+            if (turn.toolCalls.length === 0 && !signal?.aborted) {
+                note(`第 ${round + 1}/${safeMaxRounds} 步 · 当前通道不支持原生工具，自动切纯文本 JSON 模式续查…`);
+                const fbMessages = buildAgentMessages(session, { protocol: 'fallback' });
+                const retryRaw = await callModel(fbMessages, { signal, tools: null });
+                turn = normalizeAgentModelTurn(retryRaw);
+            }
         }
 
-        const turn = normalizeAgentModelTurn(rawResp);
         if (turn.toolCalls.length === 0) {
-            const reply = String(turn.content || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim() || '（助手没有返回内容）';
+            const reply = String(turn.content || '').replace(AGENT_THINK_TAG_RE, '').trim() || '（助手没有返回内容）';
             session.messages.push({ role: 'assistant', content: reply, ts: Date.now() });
             return { reply, activities, hitMaxRounds: false, aborted: false, compactedCount, protocol: activeProtocol };
         }
@@ -919,7 +964,7 @@ export async function compactAgentSession({
             ];
             const rawSum = await callModel(compactPrompt, { signal, tools: null });
             const rawSumText = (rawSum && typeof rawSum === 'object') ? String(rawSum.content || '') : String(rawSum || '');
-            const cleanSum = rawSumText.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+            const cleanSum = rawSumText.replace(AGENT_THINK_TAG_RE, '').trim();
             if (cleanSum.length >= 20) {
                 summaryText = `【上下文压缩摘要】\n${cleanSum}`;
                 mode = 'llm';
@@ -948,7 +993,12 @@ export async function compactAgentSession({
 }
 
 function extractRawArgumentsFromToolMsg(m) {
-    if (typeof m.rawArguments === 'string' && m.rawArguments.trim()) return m.rawArguments;
+    if (typeof m.rawArguments === 'string' && m.rawArguments.trim()) {
+        try {
+            JSON.parse(m.rawArguments);
+            return m.rawArguments;
+        } catch { /* 非法 JSON 不原样透传 */ }
+    }
     if (m.callJson) {
         try {
             const parsed = JSON.parse(m.callJson);

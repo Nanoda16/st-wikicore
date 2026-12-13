@@ -4375,6 +4375,280 @@ async function run() {
         console.log('[Phase2-Refactor] native structured tool_calls + parallel read tools + gateway protocol lock + declarative extraction runner tests passed');
     }
 
+    // 30. Phase 3 架构解耦与 P0 止血回归（FloorSpace 搬家续写 / 隐藏楼原话 / POV 空集门禁 / loops.json 三方合并 / 快照损坏自愈 / retries=0 降级 / 嵌套 Uint8Array / 独占锁与自动维护）
+    {
+        const { createFloorSpace, detectFloorShift, computeAutoHideRanges } = await import('../src/engine/floors.js');
+        const { exportObsidianZipWithMeta, previewObsidianZipImport, importObsidianZip } = await import('../src/storage/obsidian-zip.js');
+        const { verifyFloorUidMatchesLiveChat, loadFloorEvidenceQuotes } = await import('../src/read-path/evidence-loader.js');
+        const { createStorageAdapter } = await import('../src/storage/adapter.js');
+        const { threeWayMergeFile, CompileJobQueue: QueueP3 } = await import('../src/write-path/job-queue.js');
+        const {
+            LOOPS_LEDGER_PATH,
+            reconcileLedgerWithMarkdownDiff,
+            loadOrBootstrapLedger,
+            serializeLedger,
+            syncLedgerToMarkdownFiles
+        } = await import('../src/engine/loop-ledger.js');
+        const { chatCompletionTurn, supportsNativeTools } = await import('../src/write-path/api-client.js');
+        const { runAgentTurn, createAgentSession, WikiAgentTools } = await import('../src/agent/wiki-agent.js');
+        const { runAutoMaintenanceHooks, runExclusiveVaultTask } = await import('../src/write-path/vault-maintenance.js');
+        const { formatRawBatchMarkdown, sanitizeRpMessageForCompile } = await import('../src/write-path/extractor.js');
+        const { purgeFloorRangeFromFiles } = await import('../src/write-path/merger.js');
+        const { runRpLint } = await import('../src/write-path/rp-lint.js');
+        const { MiniVCS: MiniVCSP3 } = await import('../src/storage/mini-vcs.js');
+        const { MemoryStorageAdapter: MemP3 } = await import('../src/storage/adapter.js');
+        const { SettingsStore: SettingsP3 } = await import('../src/config/settings-store.js');
+
+        // 30.1 FloorSpace 搬家续写全链路：旧库 F1-F100 导出 -> 0 楼新聊导入自动设 floorOffset=100 -> 14 楼正常触发 F101-F110 -> 不误报删楼 -> 旧原话放行
+        const oldStorage = new MemP3();
+        const oldVcs = new MiniVCSP3(oldStorage, vaultManager);
+        const oldRaw = formatRawBatchMarkdown([{ name: '林雪', is_user: false, mes: '“山门暗号是明月松间照。”' }], 1, 1);
+        const oldCommit = await oldVcs.createCommit({
+            vaultId: 'old_long_vault',
+            filesMap: {
+                'wiki/_meta/canon.md': '---\ntitle: 铁律\ncategory: _meta\n---\n## 铁律\n- 无',
+                'wiki/_meta/state.md': '---\ntitle: 现状\ncategory: _meta\n---\n## 当前场景\n- 山门',
+                'wiki/_meta/timeline.md': '---\ntitle: 年表\ncategory: _meta\n---\n## 事件年表\n- [F1] 约定暗号',
+                'wiki/_meta/foreshadowing.md': '---\ntitle: 伏笔\ncategory: _meta\n---\n## 未回收伏笔\n',
+                'wiki/characters/林雪.md': '---\ntitle: 林雪\ncategory: character\n---\n## 已知事实\n- [F1] 告知暗号 cite:raw/chats/f0001-0100.md#F0001\n',
+                'raw/chats/f0001-0100.md': oldRaw
+            },
+            floorRange: [1, 100],
+            compiledThrough: 100,
+            activate: true
+        });
+        const zipOut = await exportObsidianZipWithMeta(oldVcs, vaultManager, { includeRaw: true });
+
+        const newStorage = new MemP3();
+        const newVcs = new MiniVCSP3(newStorage, vaultManager);
+        const newSettings = new SettingsP3(newStorage);
+        await newSettings.load();
+        await newSettings.setPath('api.connectionMode', 'st_main');
+        await newVcs.initializeNewVault({ characterName: '林雪', userName: '陆沉' });
+
+        const previewMig = await previewObsidianZipImport(zipOut.bytes, newVcs, {
+            preserveExistingRaw: 'auto',
+            currentChatFloors: 2,
+            migrateToNewChat: 'auto'
+        });
+        assert.equal(previewMig.migrationRecommended, true, '新聊天 2 楼导入 F100 备份应自动推荐搬家继承');
+        assert.equal(previewMig.migrationApplied, true);
+        assert.equal(previewMig.appliedFloorOffset, 100);
+        const impMig = await importObsidianZip(zipOut.bytes, newVcs, vaultManager, { preview: previewMig });
+        assert.equal(impMig.commit.floorOffset, 100);
+        assert.equal(impMig.commit.compiledThrough, 100);
+
+        // 搬家后新聊天仅 2 楼，漂移检测不得误报删楼
+        const driftAfterMig = await newVcs.inspectFloorDrift([{ name: '陆沉', is_user: true, mes: '续写第1楼' }, { name: '林雪', is_user: false, mes: '续写第2楼' }]);
+        assert.equal(driftAfterMig.needed, false, '搬家刚导入时新聊天楼数少于前史，绝不可误报删楼漂移');
+
+        // 搬家后旧前史 F1 原话经 FloorSpace 识别为 archived 安全放行（非越界）
+        const archivedVerify = verifyFloorUidMatchesLiveChat('any_uid', 1, [{ name: '陆沉', is_user: true, mes: '新楼1' }], 100);
+        assert.equal(archivedVerify.ok, true);
+        assert.equal(archivedVerify.archived, true);
+
+        // 新聊天聊到第 14 楼（batchSize=10, bufferSize=4）时，自动编译应准确触发 F101-F110
+        const live14 = Array.from({ length: 14 }, (_, i) => ({ name: i % 2 ? '林雪' : '陆沉', is_user: i % 2 === 0, mes: `新剧情第${i + 1}楼` }));
+        const migQueue = new QueueP3({ storage: newStorage, settingsStore: newSettings, vcs: newVcs, vaultManager });
+        migQueue.processQueue = async () => {}; // 只测入队不发起真实请求
+        const triggeredMig = await migQueue.checkAutoTrigger(live14);
+        assert.equal(triggeredMig, true, '搬家新聊天达到 batch+buffer 后必须正常触发自动编译');
+        assert.equal(migQueue.jobs[0].startFloor, 101);
+        assert.equal(migQueue.jobs[0].endFloor, 110);
+        assert.equal(migQueue.getState().pendingCount, 1, 'getState 必须返回 pendingCount 供暂停态取消按钮判定');
+
+        // FloorSpace 切片与自动隐藏只作用于当前聊天数组，不误伤搬家前史
+        const slicedNew = formatRawBatchMarkdown(live14, 101, 102, { floorOffset: 100 });
+        assert.ok(slicedNew.includes('## F0101 |') && slicedNew.includes('新剧情第1楼'));
+        const hidePlanMig = computeAutoHideRanges(live14, { compiledThrough: 110, overlap: 4, floorOffset: 100 });
+        assert.equal(hidePlanMig.hideThroughFloor, 6, '累计编到 F110（本地 10 楼）保留 4 楼时应仅隐藏本地前 6 楼');
+
+        // 30.2 严格 POV 空可见集不得短路放行 + detectFloorShift 检查点为 0 不 falsy 短路
+        const povEmptyRes = await loadFloorEvidenceQuotes({
+            requestedFloors: [1],
+            tree: impMig.commit.tree,
+            readTreePathsFn: (t, ps) => newVcs.readTreePaths(t, ps),
+            allMessages: live14,
+            floorOffset: 100,
+            queryText: '暗号是什么',
+            secretMode: 'pov',
+            povVisibleFloors: new Set()
+        });
+        assert.equal(povEmptyRes.quotes.length, 0, '严格 POV 传入空可见楼层 Set 时不得短路放行');
+        const shiftZero = detectFloorShift(
+            [{ name: '改写1', mes: '已变1' }, { name: '改写2', mes: '已变2' }, { name: '改写3', mes: '已变3' }, { name: '改写4', mes: '已变4' }, { name: '改写5', mes: '已变5' }],
+            { floor: 10, sig: 'deadbeef', checkpoints: [{ floor: 5, sig: 'aaaa' }, { floor: 10, sig: 'deadbeef' }] },
+            10,
+            0
+        );
+        assert.equal(shiftZero.shifted, true);
+        assert.equal(shiftZero.safeFloor, 0, '最早检查点就已失配时 safeFloor 应严格回退为 0 而非 falsy 短路成 msgs.length');
+
+        // 30.3 threeWayMergeFile 结构化合并 loops.json，绝不静默丢弃并发修改
+        const baseLedgerStr = serializeLedger({ schema: 'st-wikicore-loops-v1', updatedThrough: 10, items: [{ id: 'lp-1', kind: 'promise', status: 'open', text: '去买药', owners: ['林雪'], createdFloor: 5 }] });
+        const curLedgerStr = serializeLedger({ schema: 'st-wikicore-loops-v1', updatedThrough: 15, items: [{ id: 'lp-1', kind: 'promise', status: 'open', text: '去买药', owners: ['林雪'], createdFloor: 5 }, { id: 'lp-2', kind: 'promise', status: 'open', text: '找令牌', owners: ['林雪'], createdFloor: 14 }] });
+        const inLedgerStr = serializeLedger({ schema: 'st-wikicore-loops-v1', updatedThrough: 20, items: [{ id: 'lp-1', kind: 'promise', status: 'resolved', text: '去买药', owners: ['林雪'], createdFloor: 5, closedFloor: 18 }, { id: 'lp-3', kind: 'foreshadowing', status: 'open', text: '古玉异响', owners: [], createdFloor: 19 }] });
+        const mergedLedgerStr = threeWayMergeFile(baseLedgerStr, curLedgerStr, inLedgerStr, LOOPS_LEDGER_PATH);
+        const mergedLedgerObj = JSON.parse(mergedLedgerStr);
+        assert.equal(mergedLedgerObj.items.find((x) => x.id === 'lp-1')?.status, 'resolved', 'incoming 的完结状态应被保留');
+        assert.ok(mergedLedgerObj.items.some((x) => x.id === 'lp-2'), 'current 新增条目 lp-2 不得被覆盖');
+        assert.ok(mergedLedgerObj.items.some((x) => x.id === 'lp-3'), 'incoming 新增条目 lp-3 必须合入');
+
+        // 30.4 reconcileLedgerWithMarkdownDiff：同批改 foreshadowing.md 不误删角色页新约定 + preserveExistingFlags 保留置顶与休眠
+        const recBaseFiles = {
+            'wiki/characters/林雪.md': '---\ntitle: 林雪\ncategory: character\n---\n## 未兑现约定\n- [F10][lp-p1][置顶] 守住秘密\n- [F12][lp-d1][休眠] 借油灯\n',
+            'wiki/_meta/foreshadowing.md': '---\ntitle: 伏笔\ncategory: _meta\n---\n## 未回收伏笔\n- [F10][lp-p1][置顶] 守住秘密（林雪）\n- [F12][lp-d1][休眠] 借油灯（林雪）\n\n## 已回收伏笔\n',
+            [LOOPS_LEDGER_PATH]: serializeLedger({
+                schema: 'st-wikicore-loops-v1',
+                updatedThrough: 20,
+                items: [
+                    { id: 'lp-p1', kind: 'promise', status: 'open', pinned: true, text: '守住秘密', owners: ['林雪'], createdFloor: 10 },
+                    { id: 'lp-d1', kind: 'promise', status: 'dormant', pinned: false, text: '借油灯', owners: ['林雪'], createdFloor: 12 }
+                ]
+            })
+        };
+        const recNextBoth = {
+            ...recBaseFiles,
+            'wiki/characters/林雪.md': '---\ntitle: 林雪\ncategory: character\n---\n## 未兑现约定\n- [F10] 守住秘密\n- [F12] 借油灯\n- [F30] 明日赴约\n',
+            'wiki/_meta/foreshadowing.md': recBaseFiles['wiki/_meta/foreshadowing.md'] + '\n'
+        };
+        const recRes = reconcileLedgerWithMarkdownDiff(recBaseFiles, recNextBoth, {
+            removedPromiseMode: 'resolve',
+            currentFloor: 30,
+            preserveExistingFlags: true
+        });
+        const recLedger = loadOrBootstrapLedger(recRes.filesMap);
+        assert.equal(recLedger.items.find((x) => x.id === 'lp-p1')?.pinned, true, 'preserveExistingFlags 应保留原有置顶标记');
+        assert.equal(recLedger.items.find((x) => x.id === 'lp-d1')?.status, 'dormant', 'preserveExistingFlags 不得意外唤醒休眠项');
+        assert.ok(recLedger.items.some((x) => x.text.includes('明日赴约')), '同批改 foreshadowing.md 绝不得误删角色页新增约定');
+
+        // 30.5 checkoutCommit 快照损坏时自动回退 commit.tree 重建，绝不清空主库
+        await newStorage.set('snapshots', impMig.commit.commitId, new Uint8Array(64).fill(9));
+        const healedOut = await newVcs.checkoutCommit(impMig.commit.commitId);
+        assert.equal(healedOut.loadedFromSnapshot, false, '损坏快照应回退树重建');
+        assert.ok(vaultManager.mainVault.stats().page_count >= 4, '快照损坏后必须从 commit.tree 完整恢复词条而非清空为 0 页');
+
+        // 30.6 api-client retries=0 仍触发 400 降级重试 + supportsNativeTools 前置 + 首轮降级补跑 fallback
+        assert.equal(supportsNativeTools({ model: 'deepseek-reasoner' }, 'direct'), false);
+        assert.equal(supportsNativeTools({ model: 'gpt-4.1-mini' }, 'st_main'), false);
+        assert.equal(supportsNativeTools({ model: 'gpt-4.1-mini' }, 'direct'), true);
+        let r0Calls = 0;
+        const r0Turn = await chatCompletionTurn({
+            profile: { baseUrl: 'https://mock.test/v1', model: 'compat-m', retries: 0, maxTokens: 512 },
+            messages: [{ role: 'user', content: 'hi' }],
+            responseFormatJson: true,
+            fetchImpl: async (_url, opts) => {
+                r0Calls++;
+                const body = JSON.parse(opts.body);
+                if (body.response_format) return { ok: false, status: 400, text: async () => 'unsupported response_format' };
+                return { ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ message: { content: '{"ok":true}' }, finish_reason: 'stop' }] }) };
+            }
+        });
+        assert.equal(r0Calls, 2, 'retries=0 时 400 剥离 response_format 后也必须发出降级重发请求');
+        assert.equal(r0Turn.content, '{"ok":true}');
+
+        // 首轮原生降级返回无工具纯文本时，应自动用 fallback 协议补跑当前步一次
+        let agCalls = 0;
+        const agSess = createAgentSession('降级首轮测试');
+        const agTools = new WikiAgentTools({
+            vaultManager: { listPages: () => [{ title: '林雪', category: 'character', relPath: 'wiki/characters/林雪.md', summary: '档案' }] },
+            getHeadFiles: async () => ({ 'wiki/characters/林雪.md': '---\ntitle: 林雪\n---\n## 已知事实\n- [F1] 正常' })
+        });
+        const agRes = await runAgentTurn({
+            session: agSess,
+            userText: '帮我查一下林雪',
+            tools: agTools,
+            initialProtocol: 'native',
+            callModel: async (msgs, { tools: tSpec }) => {
+                agCalls++;
+                if (agCalls === 1) {
+                    assert.ok(Array.isArray(tSpec));
+                    return { content: '网关剥离了tools，我不知道怎么调工具', toolCalls: [], usedNativeTools: false };
+                }
+                if (agCalls === 2) {
+                    assert.equal(tSpec, null);
+                    assert.ok(msgs[0].content.includes('{"tool":"'), '补跑必须切到含 JSON 教学的 fallback 提示词');
+                    return { content: '{"tool":"list_pages","args":{}}', toolCalls: [], usedNativeTools: false };
+                }
+                return { content: '<thinking>核查完成</thinking>林雪档案正常。', toolCalls: [], usedNativeTools: false };
+            }
+        });
+        assert.equal(agRes.protocol, 'fallback');
+        assert.equal(agRes.reply, '林雪档案正常。', '应完整剥离 <thinking> 并通过补跑成功查页');
+
+        // 30.7 Tauri 存储适配器递归编解码嵌套 Uint8Array 与并发写锁不丢键
+        const rawTauriMap = new Map();
+        const mockTauriStore = {
+            get: async (k) => rawTauriMap.get(k),
+            set: async (k, v) => { await new Promise((r) => setTimeout(r, 2)); rawTauriMap.set(k, JSON.parse(JSON.stringify(v))); },
+            delete: async (k) => { rawTauriMap.delete(k); }
+        };
+        const tauriAdapter = await createStorageAdapter({ tauriStore: mockTauriStore });
+        await Promise.all([
+            tauriAdapter.set('settings', 'emb_nested', { entries: { 'a.md': { vecBytes: new Uint8Array([1, 2, 3, 4]) } } }),
+            tauriAdapter.set('settings', 'k2', { ok: 2 }),
+            tauriAdapter.set('settings', 'k3', { ok: 3 })
+        ]);
+        const keysAfterConcurrent = await tauriAdapter.keys('settings');
+        assert.ok(keysAfterConcurrent.includes('emb_nested') && keysAfterConcurrent.includes('k2') && keysAfterConcurrent.includes('k3'), '并发写入不得互相覆盖 __index__ 丢键');
+        const restoredNested = await tauriAdapter.get('settings', 'emb_nested');
+        assert.ok(restoredNested.entries['a.md'].vecBytes instanceof Uint8Array, '嵌套 Uint8Array 必须完整递归恢复');
+        assert.deepEqual(Array.from(restoredNested.entries['a.md'].vecBytes), [1, 2, 3, 4]);
+
+        // 30.8 未闭合 <think> 剥离 + 区间重编保留状态/关系 + rp-lint 死人别名检测 + 独占锁与自动维护钩子
+        assert.equal(sanitizeRpMessageForCompile('正常正文<think>未闭合思考链残留'), '正常正文');
+        const recompilePurged = purgeFloorRangeFromFiles({
+            'wiki/characters/林雪.md': '---\ntitle: 林雪\ncategory: character\n---\n## 当前状态\n- 所在地：青云峰（F5）\n\n## 已知事实\n- [F5] 旧错误事实\n- [F25] 后续事实\n'
+        }, 1, 10, { preserveOverwriteSections: true });
+        assert.ok(recompilePurged.files['wiki/characters/林雪.md'].includes('青云峰（F5）'), '区间重编清旧不得蒸发当前状态');
+        assert.ok(!recompilePurged.files['wiki/characters/林雪.md'].includes('旧错误事实'), '区间内已知事实应被清除');
+        assert.ok(recompilePurged.files['wiki/characters/林雪.md'].includes('后续事实'), '区间外已知事实应保留');
+
+        const deadAliasLint = runRpLint({
+            currentFiles: {},
+            nextFiles: { 'wiki/characters/黑袍客.md': '---\ntitle: 黑袍客\ncategory: character\nstatus: dead\naliases:\n  - 影子\n---\n## 已知事实\n- [F10] 战死\n' },
+            changeset: { events: [{ floor: 20, reality: 'fact', actors: ['影子'], summary: '影子现身截杀' }] },
+            maxValidFloor: 20
+        });
+        assert.ok(deadAliasLint.issues.some((i) => i.code === 'DEAD_ACTOR_REVIVED'), '死亡角色以别名出场必须触发 DEAD_ACTOR_REVIVED');
+
+        migQueue.isRunning = true;
+        await assert.rejects(() => runExclusiveVaultTask(migQueue, '并发测试', {}, async () => {}), /正在执行/, '独占事务门面必须拒绝并发踩踏');
+        migQueue.isRunning = false;
+        const autoHookOff = await runAutoMaintenanceHooks(migQueue);
+        assert.deepEqual(autoHookOff.ran, [], '默认关闭自动维护开关时不应触发额外调用');
+
+        // 30.9 剧情摘要注入开关（injectEpisodeSummaries=false 时跳过 episode/arc，保留人物/世界百科）
+        const { ReadPipeline: ReadP3 } = await import('../src/read-path/interceptor.js');
+        const epSwitchCommit = await newVcs.createCommit({
+            vaultId: 'ep_switch_vault',
+            filesMap: {
+                'wiki/_meta/canon.md': '---\ntitle: 铁律\ncategory: _meta\n---\n## 铁律\n- 无',
+                'wiki/_meta/state.md': '---\ntitle: 现状\ncategory: _meta\n---\n## 当前场景\n- 书院',
+                'wiki/characters/林雪.md': '---\ntitle: 林雪\ncategory: character\nstatus: dead\n---\n## 已知事实\n- [F10] 林雪在书院夜战身亡',
+                'wiki/episodes/ep-0001-0010.md': '---\ntitle: 第1幕书院夜战\ncategory: episode\n---\n## 客观剧情摘要\n书院夜战爆发，众人激斗。',
+                'wiki/arcs/arc-0001-0050.md': '---\ntitle: 第一卷书院风波\ncategory: arc\n---\n## 整卷脉络\n书院风波始末。'
+            },
+            floorRange: [1, 10],
+            compiledThrough: 10,
+            activate: true
+        });
+        const epPipe = new ReadP3({ vaultManager, vcs: newVcs, settingsStore: newSettings });
+        await newSettings.setPath('injection.injectEpisodeSummaries', true);
+        const withEp = await epPipe.retrieveAndAssemble({ queryText: '书院夜战林雪发生了什么', allMessages: [] });
+        assert.ok(withEp.inspection.hits.some((h) => h.category === 'episode' || h.category === 'arc'), '开启开关时应正常召回幕摘要或整卷归档');
+
+        await newSettings.setPath('injection.injectEpisodeSummaries', false);
+        const withoutEp = await epPipe.retrieveAndAssemble({ queryText: '书院夜战林雪发生了什么', allMessages: [] });
+        assert.ok(withoutEp.inspection.hits.some((h) => h.category === 'character'), '关闭剧情摘要后人物档案必须正常注入');
+        assert.ok(!withoutEp.inspection.hits.some((h) => h.category === 'episode' || h.category === 'arc'), '关闭剧情摘要后绝不得注入 episode 或 arc');
+        assert.ok(!withoutEp.recallText.includes('书院夜战爆发') && !withoutEp.recallText.includes('书院风波始末'));
+        await newSettings.setPath('injection.injectEpisodeSummaries', true);
+        assert.ok(epSwitchCommit.commitId);
+
+        console.log('[Phase3-Decouple] FloorSpace migration + POV guard + ledger 3-way merge + snapshot heal + retries=0 + Tauri nested u8 + exclusive lock + episode toggle tests passed');
+    }
+
     vaultManager.dispose();
     console.log('[M2] ALL PIPELINE & ANTI-HALLUCINATION TESTS PASSED ✓');
 }

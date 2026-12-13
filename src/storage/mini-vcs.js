@@ -1,7 +1,14 @@
 // 内容寻址版本库 Mini-VCS：SHA-256 Blob 去重、Commit 树、50ms 回滚、分支自动隔离与 0 楼自动建库
 
 import { buildCoreMetaPageAst, createCharacterTemplate, serializePageMarkdown } from '../engine/markdown-ast.js';
-import { computeFloorBoundaryAnchor, mergeIndexRanges, planFloorDriftAlignment, subtractIndexRanges } from '../engine/floors.js';
+import {
+    computeFloorBoundaryAnchor,
+    createFloorSpace,
+    mergeIndexRanges,
+    normalizeFloorOffset,
+    planFloorDriftAlignment,
+    subtractIndexRanges
+} from '../engine/floors.js';
 
 const MAX_RETAINED_SNAPSHOTS = 12;
 
@@ -212,11 +219,23 @@ export class MiniVCS {
         changeset = null,
         hiddenByWikicore = [],
         boundaryAnchor = null,
+        floorOffset = null,
         stagingVault = null,
         activate = true
     }) {
         this._writeDepth += 1;
         try {
+            let resolvedFloorOffset = 0;
+            if (floorOffset !== null && floorOffset !== undefined) {
+                resolvedFloorOffset = normalizeFloorOffset(floorOffset);
+            } else if (parentId) {
+                const parentCommit = await this.getCommit(parentId);
+                resolvedFloorOffset = normalizeFloorOffset(parentCommit?.floorOffset || 0);
+            } else if (this.activeHeadCommitId && vaultId === this.activeVaultId) {
+                const curHead = await this.getCommit(this.activeHeadCommitId);
+                resolvedFloorOffset = normalizeFloorOffset(curHead?.floorOffset || 0);
+            }
+
             const tree = {};
             const cleanFilesMap = {};
             const rawHashes = {};
@@ -241,6 +260,7 @@ export class MiniVCS {
                 timestamp: Date.now(),
                 floorRange,
                 compiledThrough,
+                floorOffset: resolvedFloorOffset,
                 source,
                 starTag,
                 summary,
@@ -287,17 +307,22 @@ export class MiniVCS {
         this.activeHeadCommitId = commit.commitId;
 
         const snapBytes = await this.storage.get('snapshots', commit.commitId);
-        let loadRes;
+        let loadRes = null;
         if (snapBytes instanceof Uint8Array && snapBytes.byteLength > 32) {
-            loadRes = await this.vaultManager.loadMainFromSnapshotOrFiles(snapBytes, {}, {});
-        } else {
+            await this.vaultManager.init();
+            const ok = this.vaultManager.mainVault.importSnapshot(snapBytes);
+            if (ok) {
+                loadRes = { loadedFromSnapshot: true, pageCount: this.vaultManager.mainVault.stats().page_count };
+            }
+        }
+        if (!loadRes) {
             const files = await this.readTreeFiles(commit.tree);
             const rawHashes = {};
             for (const [k, v] of Object.entries(commit.tree)) {
                 if (k.startsWith('raw/')) rawHashes[k] = v;
             }
             loadRes = await this.vaultManager.loadMainFromSnapshotOrFiles(null, files, rawHashes);
-            // 顺便缓存新活跃 HEAD 的二进制快照
+            // 顺便缓存（或自愈覆盖损坏的）新活跃 HEAD 二进制快照
             const freshSnap = this.vaultManager.mainVault.exportSnapshot();
             await this.storage.set('snapshots', commit.commitId, freshSnap);
         }
@@ -339,8 +364,11 @@ export class MiniVCS {
             };
         }
 
-        // 无可用历史备份兜底：精准摘除 safeFloor 之后的全部记忆、幕摘要、待办台账与旧 raw/ 切片
-        const safeFloor = Math.max(0, Math.min(messages.length, Number(plan.safeFloor || 0)));
+        // 无可用历史备份兜底：精准摘除 safeFloor 之后的全部记忆、幕摘要、待办台账与旧 raw/ 切片（绝不越界删除搬家前史）
+        const floorOffset = normalizeFloorOffset(head.floorOffset || 0);
+        const fs = createFloorSpace(floorOffset);
+        const maxLiveWikiFloor = fs.getLiveBounds(messages).maxLiveWikiFloor;
+        const safeFloor = Math.max(floorOffset, Math.min(maxLiveWikiFloor, Number(plan.safeFloor || floorOffset)));
         const oldThrough = Math.max(safeFloor, Number(head.compiledThrough || 0));
         const currentFiles = await this.readTreeFiles(head.tree);
         let nextFiles = { ...currentFiles };
@@ -360,7 +388,7 @@ export class MiniVCS {
             }
         }
 
-        const anchor = computeFloorBoundaryAnchor(messages, safeFloor);
+        const anchor = computeFloorBoundaryAnchor(messages, safeFloor, floorOffset);
         const commit = await this.createCommit({
             vaultId: head.vaultId,
             parentId: head.commitId,
@@ -368,6 +396,7 @@ export class MiniVCS {
             filesMap: nextFiles,
             floorRange: [0, safeFloor],
             compiledThrough: safeFloor,
+            floorOffset,
             source: 'drift-align',
             summary: `无备份按楼摘除对齐至 F${safeFloor}（清理 ${removed} 项超界记录）`,
             boundaryAnchor: anchor,
@@ -533,7 +562,8 @@ export class MiniVCS {
         return {
             vault_id: c?.vaultId || this.activeVaultId || '',
             head_commit: c?.commitId || this.activeHeadCommitId || '',
-            compiled_through: Number(c?.compiledThrough ?? 0)
+            compiled_through: Number(c?.compiledThrough ?? 0),
+            floor_offset: normalizeFloorOffset(c?.floorOffset || 0)
         };
     }
 

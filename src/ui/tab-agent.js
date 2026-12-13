@@ -4,7 +4,7 @@
 import { classifyApiProfile } from '../config/defaults.js';
 import { findOverlappingRawPaths } from '../engine/raw-slice.js';
 import { reconcileLedgerWithMarkdownDiff } from '../engine/loop-ledger.js';
-import { chatCompletionTurn } from '../write-path/api-client.js';
+import { chatCompletionTurn, supportsNativeTools } from '../write-path/api-client.js';
 import {
     WikiAgentTools,
     runAgentTurn,
@@ -504,16 +504,15 @@ export function createAgentTab(app) {
         });
 
         q('[data-agent="confirm-all"]')?.addEventListener('click', async () => {
-            const ids = tools.pendingWrites.map((p) => p.id);
             const s = currentSession();
-            let okCount = 0;
-            for (const id of ids) {
-                const res = await tools.confirmPendingWrite(id);
-                if (res.ok) okCount++;
-                if (s) s.messages.push({ role: 'tool', tool: '用户确认修改', content: res.text, ts: Date.now() });
+            const batchRes = await tools.confirmAllPendingWrites();
+            if (s) {
+                for (const r of batchRes.results) {
+                    s.messages.push({ role: 'tool', tool: '用户确认修改', content: r.text, ts: Date.now() });
+                }
+                await persistSession(s);
             }
-            if (s) await persistSession(s);
-            showToast(`已落盘 ${okCount}/${ids.length} 处修改`);
+            showToast(`已单笔合并落盘 ${batchRes.okCount}/${batchRes.total} 处修改`);
             rerender();
         });
         q('[data-agent="reject-all"]')?.addEventListener('click', async () => {
@@ -562,7 +561,17 @@ export function createAgentTab(app) {
             statusText = '正在查页并比对原文…';
             rerender();
             try {
-                const cfg = app.settingsStore.get().agent || {};
+                const fullSettings = app.settingsStore.get();
+                const cfg = fullSettings.agent || {};
+                const customProfile = cfg.profileId
+                    ? (fullSettings.api.profiles || []).find((p) => p.id === cfg.profileId)
+                    : null;
+                const activeProfile = customProfile || app.settingsStore.getProfileForTask('polish') || app.settingsStore.getProfileForTask('extract');
+                const canNative = supportsNativeTools(activeProfile, fullSettings.api.connectionMode);
+                const resolvedInitialProtocol = !canNative
+                    ? 'fallback'
+                    : (s.protocol === 'fallback' && s.protocolProfileId === activeProfile?.id ? 'fallback' : 'native');
+
                 tools.setPermission(cfg.permission || 'ask');
                 const turnRes = await runAgentTurn({
                     session: s,
@@ -574,6 +583,7 @@ export function createAgentTab(app) {
                     autoCompact: cfg.autoCompact !== false,
                     autoCompactThreshold: Number(cfg.autoCompactThreshold ?? 0.8),
                     keepRecentMessages: Number(cfg.keepRecentMessages ?? 8),
+                    initialProtocol: resolvedInitialProtocol,
                     signal: activeAbortController.signal,
                     onActivity: (t) => {
                         statusText = t;
@@ -585,6 +595,10 @@ export function createAgentTab(app) {
                         }
                     }
                 });
+                if (turnRes?.protocol) {
+                    s.protocol = turnRes.protocol;
+                    s.protocolProfileId = activeProfile?.id || '';
+                }
                 lastHitMaxRounds = Boolean(turnRes?.hitMaxRounds);
                 if (s.messages.filter((m) => m.role === 'user').length === 1 && s.title === '新核查会话') {
                     s.title = text.slice(0, 20);

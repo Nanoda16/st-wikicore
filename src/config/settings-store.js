@@ -41,6 +41,13 @@ export class SettingsStore {
         this.storage = storageAdapter;
         this.state = createDefaultSettings();
         this._listeners = new Set();
+        this._writeChain = Promise.resolve();
+    }
+
+    _enqueueWrite(taskFn) {
+        const next = this._writeChain.catch(() => {}).then(() => taskFn());
+        this._writeChain = next;
+        return next;
     }
 
     async load() {
@@ -63,13 +70,15 @@ export class SettingsStore {
     }
 
     async update(updater) {
-        const next = typeof updater === 'function'
-            ? updater(structuredClone(this.state))
-            : deepMerge(this.state, updater);
-        this.state = stripSecretsDeep(next);
-        await this.storage.set('settings', SETTINGS_KEY, this.state);
-        this._notify();
-        return this.state;
+        return await this._enqueueWrite(async () => {
+            const next = typeof updater === 'function'
+                ? updater(structuredClone(this.state))
+                : deepMerge(this.state, updater);
+            this.state = stripSecretsDeep(next);
+            await this.storage.set('settings', SETTINGS_KEY, this.state);
+            this._notify();
+            return this.state;
+        });
     }
 
     async setPath(path, value) {
@@ -94,18 +103,22 @@ export class SettingsStore {
 
     async setApiKey(profileId, apiKey) {
         if (!profileId) return;
-        const trimmed = String(apiKey || '').trim();
-        if (!trimmed) {
-            await this.storage.del('secrets', `apikey:${profileId}`);
-        } else {
-            await this.storage.set('secrets', `apikey:${profileId}`, trimmed);
-        }
-        this._notify();
+        await this._enqueueWrite(async () => {
+            const trimmed = String(apiKey || '').trim();
+            if (!trimmed) {
+                await this.storage.del('secrets', `apikey:${profileId}`);
+            } else {
+                await this.storage.set('secrets', `apikey:${profileId}`, trimmed);
+            }
+            this._notify();
+        });
     }
 
     async deleteApiKey(profileId) {
         if (!profileId) return;
-        await this.storage.del('secrets', `apikey:${profileId}`);
+        await this._enqueueWrite(async () => {
+            await this.storage.del('secrets', `apikey:${profileId}`);
+        });
     }
 
     async hasConfiguredApi() {
@@ -118,15 +131,23 @@ export class SettingsStore {
         return Boolean(key || profile.baseUrl.includes('localhost') || profile.baseUrl.includes('127.0.0.1'));
     }
 
-    getProfileById(id) {
-        return this.state.api.profiles.find((p) => p.id === id) || this.state.api.profiles[0] || null;
+    getProfileById(id, { fallbackFirst = true } = {}) {
+        const found = this.state.api.profiles.find((p) => p.id === id);
+        if (found) return found;
+        return fallbackFirst ? (this.state.api.profiles[0] || null) : null;
     }
 
     getProfileForTask(task = 'extract') {
-        if (task === 'embedding' && !this.state.api.activeProfiles?.embedding) return null;
-        if (task === 'decision' && !this.state.api.activeProfiles?.decision) return null;
+        if (task === 'embedding') {
+            const embId = this.state.api.activeProfiles?.embedding;
+            return embId ? this.getProfileById(embId, { fallbackFirst: false }) : null;
+        }
+        if (task === 'decision') {
+            const decId = this.state.api.activeProfiles?.decision;
+            return decId ? this.getProfileById(decId, { fallbackFirst: false }) : null;
+        }
         const id = this.state.api.activeProfiles?.[task] || this.state.api.activeProfiles?.extract;
-        return this.getProfileById(id);
+        return this.getProfileById(id, { fallbackFirst: true });
     }
 
     exportSanitizedConfig() {
@@ -138,16 +159,18 @@ export class SettingsStore {
     }
 
     async importSanitizedConfig(jsonText) {
-        const parsed = typeof jsonText === 'string' ? JSON.parse(jsonText) : jsonText;
-        const incoming = parsed?.settings || parsed;
-        if (!isPlainObject(incoming)) {
-            throw new Error('无效的配置文件格式');
-        }
-        const merged = deepMerge(createDefaultSettings(), stripSecretsDeep(incoming));
-        this.state = merged;
-        await this.storage.set('settings', SETTINGS_KEY, this.state);
-        this._notify();
-        return this.state;
+        return await this._enqueueWrite(async () => {
+            const parsed = typeof jsonText === 'string' ? JSON.parse(jsonText) : jsonText;
+            const incoming = parsed?.settings || parsed;
+            if (!isPlainObject(incoming)) {
+                throw new Error('无效的配置文件格式');
+            }
+            const merged = deepMerge(createDefaultSettings(), stripSecretsDeep(incoming));
+            this.state = merged;
+            await this.storage.set('settings', SETTINGS_KEY, this.state);
+            this._notify();
+            return this.state;
+        });
     }
 
     subscribe(listener) {

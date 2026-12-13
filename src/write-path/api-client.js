@@ -176,6 +176,15 @@ export async function testConnection({ baseUrl, apiKey = '', model, useStProxy =
  * 结构化单轮对话调用：原生保留 OpenAI tool_calls 数组（含 id 与多工具并行调用）及网关协议降级状态，
  * 避免将结构化工具调用压扁为字符串再反序列化的无谓折返。
  */
+/** 判断当前配置是否适合启用原生 OpenAI tools（宿主纯文本通道与推理模型直接前置走纯文本协议，避免首轮撞墙）。 */
+export function supportsNativeTools(profile = null, connectionMode = 'direct') {
+    if (connectionMode === 'st_main' || connectionMode === 'st_profile') return false;
+    const model = String(profile?.model || '').trim();
+    if (!model) return false;
+    if (/(?:reasoner|deepseek-r1|\bo1\b|\bo3\b)/i.test(model)) return false;
+    return true;
+}
+
 export async function chatCompletionTurn({
     profile,
     apiKey = '',
@@ -243,6 +252,7 @@ export async function chatCompletionTurn({
     }
 
     let lastErr = null;
+    let downgradedProtocol = false;
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
         try {
             const { json, text } = await dispatchHttp({
@@ -270,11 +280,13 @@ export async function chatCompletionTurn({
                     parsedArgs = rawArgs;
                     rawArguments = JSON.stringify(rawArgs);
                 } else if (typeof rawArgs === 'string' && rawArgs.trim()) {
-                    rawArguments = rawArgs;
                     try {
                         parsedArgs = JSON.parse(rawArgs);
+                        rawArguments = rawArgs;
                     } catch {
+                        // 非法 JSON 参数绝不原样透传回下一轮 assistant.tool_calls，避免严格网关报 400
                         parsedArgs = {};
+                        rawArguments = '{}';
                     }
                 }
                 toolCalls.push({
@@ -312,12 +324,14 @@ export async function chatCompletionTurn({
             };
         } catch (err) {
             lastErr = err;
-            // 若某些兼容网关不支持 response_format 或原生 tools，首错立即降级去掉该字段重试
-            if ((payload.response_format || payload.tools) && (err.status === 400 || err.status === 422)) {
+            // 若兼容网关不支持 response_format 或原生 tools，与 maxRetries 解耦：即便 retries===0 也保证剥离字段降级重发一次
+            if (!downgradedProtocol && (payload.response_format || payload.tools) && (err.status === 400 || err.status === 422)) {
                 delete payload.response_format;
                 delete payload.tools;
                 delete payload.tool_choice;
                 hasNativeToolsInPayload = false;
+                downgradedProtocol = true;
+                attempt -= 1;
                 continue;
             }
             // 明确的鉴权/路径配置错误、内容安全拦截或畸形函数调用直接早退，交由上层立刻拆分或纠偏重试

@@ -1,6 +1,7 @@
 // 前台只读检索管线与阶梯式原文窗口裁剪拦截器（零修改原始 chat，最大化 Prompt Cache 命中）
 
 import { AliasMatcher } from './alias-matcher.js';
+import { createFloorSpace } from '../engine/floors.js';
 import {
     LOOPS_LEDGER_PATH,
     formatLoopInjectionLine,
@@ -169,7 +170,9 @@ export class ReadPipeline {
         queryText = '',
         recentMessages = [],
         allMessages = [],
+        liveMessages = null,
         compiledThrough = null,
+        windowCompiledThrough = null,
         onStage = null
     } = {}) {
         const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -188,10 +191,16 @@ export class ReadPipeline {
         });
         const head = await this.vcs.getHeadCommit();
         this.syncAliasMatcher(head?.commitId || '');
+        const floorSpace = createFloorSpace(head?.floorOffset || 0);
         const effCompiled = compiledThrough !== null ? compiledThrough : Number(head?.compiledThrough ?? 0);
+        const fullLiveMessages = Array.isArray(liveMessages) && liveMessages.length > 0 ? liveMessages : allMessages;
+        const liveBounds = floorSpace.getLiveBounds(fullLiveMessages);
+        const effWindowCompiled = windowCompiledThrough !== null
+            ? windowCompiledThrough
+            : floorSpace.wikiFloorToLocalFloor(effCompiled);
 
         const windowInfo = computeSteppedWindow(allMessages, {
-            compiledThrough: effCompiled,
+            compiledThrough: effWindowCompiled,
             overlap: Number(inj.overlap ?? 4),
             historyCap: Number(inj.historyCap ?? 28000),
             takeoverWindow: Boolean(inj.takeoverWindow)
@@ -210,10 +219,13 @@ export class ReadPipeline {
 
         const candidateMap = new Map(); // pageId -> { pageId, priorityTier, reasons, score, relPath, title, category }
 
+        const injectEpisodeSummaries = inj.injectEpisodeSummaries !== false;
+        const wasmExcludeCategories = injectEpisodeSummaries ? ['_meta'] : ['_meta', 'episode', 'arc'];
         const TIER_RANK = { core: 0, major: 1, minor: 2 };
         const addCandidate = (pageId, tier, reason, score = 0) => {
             const pageMeta = main.getPage(pageId);
             if (!pageMeta?.found || pageMeta.category === '_meta') return;
+            if (!injectEpisodeSummaries && (pageMeta.category === 'episode' || pageMeta.category === 'arc')) return;
             const charTierCfg = pageMeta.category === 'character'
                 ? resolveCharacterTierConfig(pageMeta.frontmatter?.tier, inj.characterTiers, Number(inj.maxFactsPerCharacter ?? 8))
                 : null;
@@ -283,7 +295,7 @@ export class ReadPipeline {
         // 优先用本轮 userQuery 单独跑一次极快 WASM 检索（<0.5ms），避免上一楼长回复冲淡当前话题；再用 combinedQuery 补位
         if (userQuery) {
             const userSearchRes = main.search(userQuery, topK * 2, {
-                exclude_categories: ['_meta']
+                exclude_categories: wasmExcludeCategories
             });
             initialWasmHits = userSearchRes.hits || [];
             mergeWasmHits(initialWasmHits, (h) => (
@@ -294,7 +306,7 @@ export class ReadPipeline {
         }
         if (combinedQuery && combinedQuery !== userQuery) {
             const searchRes = main.search(combinedQuery, topK * 2, {
-                exclude_categories: ['_meta']
+                exclude_categories: wasmExcludeCategories
             });
             if (initialWasmHits.length === 0) initialWasmHits = searchRes.hits || [];
             mergeWasmHits(searchRes.hits || [], (h) => (
@@ -306,7 +318,7 @@ export class ReadPipeline {
 
         // 路 3.2：可选「条件式决策模型」路由（默认关闭；满足门控时做指代消解与查询改写，将 expand 回喂本地 WASM 二次检索）
         const decisionCfg = this.decisionRouter?.getConfig?.() || { mode: 'off', skipEmbeddingWhenTriggered: true };
-        const currentFloorEst = Math.max(effCompiled, allMessages.length);
+        const currentFloorEst = Math.max(effCompiled, liveBounds.maxLiveWikiFloor);
         const directHitsWithAge = directAliasHits.map((ah) => {
             const meta = main.getPage(ah.pageId);
             return { ...ah, updatedThrough: Number(meta?.frontmatter?.updated_through || 0) };
@@ -397,7 +409,7 @@ export class ReadPipeline {
                 addCandidate(pid, 1, label, prob > 0 ? Math.max(0.92, prob) : 0.94);
             }
             for (const term of routeRes.expandTerms || []) {
-                const expRes = main.search(term, Math.max(3, topK), { exclude_categories: ['_meta'] });
+                const expRes = main.search(term, Math.max(3, topK), { exclude_categories: wasmExcludeCategories });
                 mergeWasmHits(expRes.hits || [], (h) => `决策改写检索(${term}:${h.fused_score.toFixed(2)})`, 2);
             }
             for (const rf of routeRes.rawFloors || []) {
@@ -445,7 +457,7 @@ export class ReadPipeline {
                 const isNarrativeSummary = hitMeta.category === 'episode' || hitMeta.category === 'arc' || hitMeta.category === 'archive';
                 const isHighSemantic = !isNarrativeSummary && eh.similarity >= 0.55 && highVecPromoted < 2;
                 if (isHighSemantic) highVecPromoted += 1;
-                if (hitMeta.category === 'episode' && eh.similarity >= episodeThreshold && eh.similarity > bestRetroEpisodeSim) {
+                if (injectEpisodeSummaries && hitMeta.category === 'episode' && eh.similarity >= episodeThreshold && eh.similarity > bestRetroEpisodeSim) {
                     bestRetroEpisodeId = eh.pageId;
                     bestRetroEpisodeSim = eh.similarity;
                 }
@@ -602,7 +614,7 @@ export class ReadPipeline {
         if (loopsJson) {
             try {
                 const ledger = loadOrBootstrapLedger({ [LOOPS_LEDGER_PATH]: loopsJson });
-                const currentFloor = Math.max(effCompiled, allMessages.length);
+                const currentFloor = Math.max(effCompiled, liveBounds.maxLiveWikiFloor);
                 const { openItems, recentClosedItems } = selectLoopsForInjection(ledger, {
                     focusNames,
                     userQuery,
@@ -713,10 +725,11 @@ export class ReadPipeline {
                 requestedFloors: autoEvidenceFloors,
                 tree: head.tree,
                 readTreePathsFn: (t, ps) => this.vcs.readTreePaths(t, ps),
-                allMessages,
+                allMessages: fullLiveMessages,
+                floorOffset: floorSpace.offset,
                 queryText: userQuery || combinedQuery,
                 secretMode: inj.secretMode || 'gm',
-                povVisibleFloors: visibleFactFloors.size > 0 ? visibleFactFloors : null,
+                povVisibleFloors: visibleFactFloors,
                 stripTags: settings?.prompts?.stripTags,
                 maxFloors: 2,
                 maxTotalTokens: 280
@@ -811,15 +824,20 @@ export class ReadPipeline {
             const lastUserMsg = [...chat].reverse().find((m) => m?.is_user);
             const queryText = lastUserMsg?.mes || chat[chat.length - 1]?.mes || '';
 
-            // 兼容已 /hide 隐藏楼层：若宿主在传入 interceptor 前已经预过滤掉了 is_system 隐藏楼，
-            // 自动扣减已隐藏楼数，避免 computeSteppedWindow 对未隐藏的近期原文二次误切。
-            let effectiveCompiledThrough = null;
+            // 区分「传给生成管线的 chat 副本（可能已被宿主预过滤 /hide 隐藏楼）」与「宿主完整实时聊天 stContext.chat」：
+            // 1) 原话 UID 校验与账本年龄始终用完整 liveMessages + FloorSpace，避免隐藏楼导致绝对楼层错位；
+            // 2) 阶梯窗口裁剪仅作用于 chat 副本，若宿主预过滤了隐藏楼则扣减已隐藏数，防对近期原文二次误切。
+            const fullHostMessages = Array.isArray(stContext?.chat) && stContext.chat.length >= chat.length
+                ? stContext.chat
+                : chat;
+            let windowCompiledThrough = null;
             if (Array.isArray(stContext?.chat) && stContext.chat.length > chat.length) {
                 const hiddenInHost = stContext.chat.reduce((acc, m) => acc + (m?.is_system ? 1 : 0), 0);
                 if (hiddenInHost > 0 && stContext.chat.length - hiddenInHost <= chat.length + 1) {
                     const head = await this.vcs.getHeadCommit();
-                    const rawCompiled = Number(head?.compiledThrough ?? 0);
-                    effectiveCompiledThrough = Math.max(0, rawCompiled - hiddenInHost);
+                    const fs = createFloorSpace(head?.floorOffset || 0);
+                    const localCompiled = fs.wikiFloorToLocalFloor(Number(head?.compiledThrough ?? 0));
+                    windowCompiledThrough = Math.max(0, localCompiled - hiddenInHost);
                 }
             }
 
@@ -827,7 +845,8 @@ export class ReadPipeline {
                 queryText,
                 recentMessages: chat.slice(-2),
                 allMessages: chat,
-                compiledThrough: effectiveCompiledThrough
+                liveMessages: fullHostMessages,
+                windowCompiledThrough
             });
 
             this.lastInspection = res.inspection;

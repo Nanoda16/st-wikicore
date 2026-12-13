@@ -501,7 +501,7 @@ export function createReviewHistoryTab(app) {
                 <div class="wc-row">
                     <button type="button" class="wc-btn wc-btn-sm" id="wc-export-zip">导出 Obsidian (.zip)</button>
                     <button type="button" class="wc-btn wc-btn-sm" id="wc-export-wiki-only">仅导出 Wiki (.zip)</button>
-                    <button type="button" class="wc-btn wc-btn-sm" id="wc-import-zip">导入 Obsidian (.zip)</button>
+                    <button type="button" class="wc-btn wc-btn-sm" id="wc-import-zip">导入百科 / 备份 (.zip)</button>
                     <button type="button" class="wc-btn wc-btn-sm" id="wc-export-cfg">导出脱敏配置</button>
                     <button type="button" class="wc-btn wc-btn-sm" id="wc-import-cfg">导入配置</button>
                     <input type="file" id="wc-zip-file" accept=".zip" hidden />
@@ -540,10 +540,24 @@ export function createReviewHistoryTab(app) {
 
         histSec.querySelectorAll('[data-del-commit]').forEach((b) => {
             b.addEventListener('click', async () => {
+                if (app.jobQueue.getState().isRunning || app.vcs.isWriting()) {
+                    showToast('编译或写入任务进行中，请暂停或完成后再删除备份', 'warn');
+                    return;
+                }
+                const targetId = b.dataset.delCommit;
+                const pendingParentIds = new Set((app.jobQueue.reviews || []).map((r) => r.parentCommitId).filter(Boolean));
+                if (pendingParentIds.has(targetId)) {
+                    showToast('该备份正被待审队列引用，请先处理对应待审项后再删', 'warn');
+                    return;
+                }
                 if (!window.confirm('确认删除这笔备份吗？删除后将无法回滚到该版本（当前版本不受影响）。')) return;
-                const n = await app.vcs.deleteCommits([b.dataset.delCommit]);
-                showToast(n > 0 ? '已删除该备份' : '删除失败（当前 HEAD 不可删）');
-                renderReviewHistory(container);
+                try {
+                    const n = await app.vcs.deleteCommits([targetId]);
+                    showToast(n > 0 ? '已删除该备份' : '删除失败（当前 HEAD 不可删）');
+                    renderReviewHistory(container);
+                } catch (err) {
+                    showToast(`删除备份失败：${err?.message || err}`, 'danger');
+                }
             });
         });
         const cleanBtn = document.createElement('div');
@@ -601,13 +615,23 @@ export function createReviewHistoryTab(app) {
         });
         histSec.querySelectorAll('[data-rollback]').forEach((b) => {
             b.addEventListener('click', async () => {
-                const res = await app.vcs.checkoutCommit(b.dataset.rollback);
-                await app.persistMetadataPointer(app.vcs.buildMetadataPointer(res.commit));
-                const unhideRes = await app.jobQueue.unhideAfterRollback(res.commit);
-                app.syncStatus();
-                const unhideNote = unhideRes?.unhiddenCount > 0 ? `，已恢复 ${unhideRes.unhiddenCount} 楼原文显示` : '';
-                showToast(`已回滚至 ${res.commit.commitId.slice(0, 12)}（耗时 ${res.elapsedMs.toFixed(1)}ms${unhideNote}）`);
-                renderReviewHistory(container);
+                if (app.jobQueue.getState().isRunning || app.vcs.isWriting()) {
+                    showToast('编译或写入任务进行中，请暂停或完成后再回滚', 'warn');
+                    return;
+                }
+                try {
+                    const res = await app.vcs.checkoutCommit(b.dataset.rollback);
+                    await app.persistMetadataPointer(app.vcs.buildMetadataPointer(res.commit));
+                    const unhideRes = await app.jobQueue.unhideAfterRollback(res.commit);
+                    const headFiles = await app.vcs.readTreeFiles(res.commit.tree);
+                    app.jobQueue?._syncEmbeddingsBackground?.(res.commit.vaultId, headFiles, '版本回滚');
+                    app.syncStatus();
+                    const unhideNote = unhideRes?.unhiddenCount > 0 ? `，已恢复 ${unhideRes.unhiddenCount} 楼原文显示` : '';
+                    showToast(`已回滚至 ${res.commit.commitId.slice(0, 12)}（耗时 ${res.elapsedMs.toFixed(1)}ms${unhideNote}）`);
+                    renderReviewHistory(container);
+                } catch (err) {
+                    showToast(`回滚失败：${err?.message || err}`, 'danger');
+                }
             });
         });
 
@@ -725,26 +749,39 @@ export function createReviewHistoryTab(app) {
             const file = zipInput.files?.[0];
             zipInput.value = '';
             if (!file) return;
+            if (app.jobQueue.getState().isRunning || app.vcs.isWriting()) {
+                showToast('编译或写入任务进行中，请暂停或完成后再导入备份', 'warn');
+                return;
+            }
             try {
                 const buf = new Uint8Array(await file.arrayBuffer());
-                const preview = await previewObsidianZipImport(buf, app.vcs, { preserveExistingRaw: 'auto' });
+                const currentChatFloors = typeof app.getMessages === 'function' ? (app.getMessages()?.length || 0) : null;
+                const preview = await previewObsidianZipImport(buf, app.vcs, {
+                    preserveExistingRaw: 'auto',
+                    currentChatFloors,
+                    migrateToNewChat: 'auto'
+                });
                 const totalIncoming = preview.incomingWikiCount + preview.incomingRawCount;
                 if (totalIncoming === 0) {
                     showToast('该 ZIP 中未检测到 wiki/ 或 raw/ 目录，已取消导入', 'danger');
                     return;
                 }
+                const packTypeLabel = preview.importMode === 'wiki-only' ? '仅 Wiki 包' : '完整 Obsidian 含原文包';
                 const lines = [
-                    `确认导入「${file.name}」？`,
+                    `确认导入「${file.name}」（识别为：${packTypeLabel}）？`,
                     `变更预览：新增 +${preview.diff.added.length} / 修改 ~${preview.diff.modified.length} / 删除 -${preview.diff.removed.length}`
                 ];
+                if (preview.migrationApplied && preview.appliedFloorOffset > 0) {
+                    lines.push(`已自动识别为「新聊天搬家继承模式」：导入前史归档为 F1–F${preview.appliedFloorOffset}，新聊天的后续楼层将从 F${preview.appliedFloorOffset + 1} 起无缝自动编译，绝不覆盖前史或误报删楼。`);
+                }
                 if (preview.preservedRawCount > 0) {
-                    lines.push(`已识别为仅 Wiki 导出包，自动保留当前库中的 ${preview.preservedRawCount} 份 raw/ 聊天原文（不会丢失溯源）。`);
+                    lines.push(`已自动保留当前库中的 ${preview.preservedRawCount} 份 raw/ 聊天原文（不会丢失溯源）。`);
                 }
                 if (preview.preservedMetaPaths?.length > 0) {
                     lines.push(`导入包缺少 ${preview.preservedMetaPaths.length} 个核心元文件，将自动保留当前库的 _meta 骨架，不会被移除。`);
                 }
                 const prevFloor = Number(preview.head?.compiledThrough || 0);
-                if (preview.restoredCompiledThrough > 0 && preview.restoredCompiledThrough !== prevFloor) {
+                if (!preview.migrationApplied && preview.restoredCompiledThrough > 0 && preview.restoredCompiledThrough !== prevFloor) {
                     lines.push(`已编译进度将同步恢复为 F${preview.restoredCompiledThrough}。`);
                 }
                 if (preview.diff.removed.length > 0) {
@@ -753,11 +790,18 @@ export function createReviewHistoryTab(app) {
                 }
                 if (!window.confirm(lines.join('\n\n'))) return;
 
-                const res = await importObsidianZip(buf, app.vcs, app.vaultManager, { preserveExistingRaw: 'auto' });
+                // 直接复用已预演的 preview，避免二次解压与重复计算全树 SHA-256
+                const res = await importObsidianZip(buf, app.vcs, app.vaultManager, {
+                    preserveExistingRaw: 'auto',
+                    currentChatFloors,
+                    migrateToNewChat: preview.migrationApplied,
+                    preview
+                });
                 await app.persistMetadataPointer(app.vcs.buildMetadataPointer(res.commit));
                 app.jobQueue?._syncEmbeddingsBackground?.(res.commit.vaultId, res.finalFiles, 'ZIP导入');
                 app.syncStatus();
                 const toastNotes = [];
+                if (res.migrationApplied && res.appliedFloorOffset > 0) toastNotes.push(`搬家继承前史 F1–F${res.appliedFloorOffset}`);
                 if (res.preservedRawCount) toastNotes.push(`保留 ${res.preservedRawCount} 份 raw`);
                 if (res.preservedMetaPaths?.length) toastNotes.push(`保留 ${res.preservedMetaPaths.length} 份 _meta`);
                 if (res.restoredCompiledThrough > 0) toastNotes.push(`进度 F${res.restoredCompiledThrough}`);

@@ -43,12 +43,34 @@ function encodeValueForJsonStore(value) {
     if (value instanceof Uint8Array) {
         return { __wc_u8_b64: u8ToBase64(value) };
     }
+    if (Array.isArray(value)) {
+        return value.map((item) => encodeValueForJsonStore(item));
+    }
+    if (value && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype) {
+        const out = {};
+        for (const [k, v] of Object.entries(value)) {
+            out[k] = encodeValueForJsonStore(v);
+        }
+        return out;
+    }
     return value;
 }
 
 function decodeValueFromJsonStore(value) {
-    if (value && typeof value === 'object' && typeof value.__wc_u8_b64 === 'string') {
-        return base64ToU8(value.__wc_u8_b64);
+    if (value && typeof value === 'object') {
+        if (typeof value.__wc_u8_b64 === 'string' && Object.keys(value).length === 1) {
+            return base64ToU8(value.__wc_u8_b64);
+        }
+        if (Array.isArray(value)) {
+            return value.map((item) => decodeValueFromJsonStore(item));
+        }
+        if (Object.getPrototypeOf(value) === Object.prototype) {
+            const out = {};
+            for (const [k, v] of Object.entries(value)) {
+                out[k] = decodeValueFromJsonStore(v);
+            }
+            return out;
+        }
     }
     return value;
 }
@@ -124,24 +146,33 @@ class IndexedDBStorageAdapter {
         this.backend = 'indexeddb';
         this._idb = idb;
         this._db = null;
+        this._initPromise = null;
     }
 
     async init() {
         if (this._db) return this;
-        this._db = await new Promise((resolve, reject) => {
-            const req = this._idb.open(DB_NAME, DB_VERSION);
-            req.onupgradeneeded = () => {
-                const db = req.result;
-                for (const t of TABLES) {
-                    if (!db.objectStoreNames.contains(t)) {
-                        db.createObjectStore(t);
+        if (!this._initPromise) {
+            this._initPromise = new Promise((resolve, reject) => {
+                const req = this._idb.open(DB_NAME, DB_VERSION);
+                req.onupgradeneeded = () => {
+                    const db = req.result;
+                    for (const t of TABLES) {
+                        if (!db.objectStoreNames.contains(t)) {
+                            db.createObjectStore(t);
+                        }
                     }
-                }
-            };
-            req.onsuccess = () => resolve(req.result);
-            req.onerror = () => reject(req.error || new Error('IndexedDB open failed'));
-        });
-        return this;
+                };
+                req.onsuccess = () => {
+                    this._db = req.result;
+                    resolve(this);
+                };
+                req.onerror = () => {
+                    this._initPromise = null;
+                    reject(req.error || new Error('IndexedDB open failed'));
+                };
+            });
+        }
+        return await this._initPromise;
     }
 
     getBackendName() {
@@ -188,12 +219,24 @@ class IndexedDBStorageAdapter {
 
     async getAll(table) {
         await this.init();
-        const ks = await this.keys(table);
-        const out = {};
-        for (const k of ks) {
-            out[k] = await this.get(table, k);
-        }
-        return out;
+        assertValidTable(table);
+        return await new Promise((resolve, reject) => {
+            const out = {};
+            const tx = this._db.transaction(table, 'readonly');
+            const store = tx.objectStore(table);
+            const req = store.openCursor();
+            req.onsuccess = (ev) => {
+                const cursor = ev.target.result;
+                if (cursor) {
+                    out[String(cursor.key)] = cursor.value;
+                    cursor.continue();
+                }
+            };
+            req.onerror = () => reject(req.error);
+            tx.oncomplete = () => resolve(out);
+            tx.onerror = () => reject(tx.error);
+            tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
+        });
     }
 
     async clear(table) {
@@ -207,6 +250,16 @@ class TauriTavernStorageAdapter {
         this.backend = 'tauritavern';
         this._store = storeApi;
         this._prefix = 'st_wikicore::';
+        this._tableLocks = new Map();
+    }
+
+    // 按表维度串行化写操作，杜绝 __index__ 读-改-写并发竞态导致的键丢失与 GC 误删
+    _enqueueTableWrite(table, taskFn) {
+        assertValidTable(table);
+        const prev = this._tableLocks.get(table) || Promise.resolve();
+        const next = prev.catch(() => {}).then(() => taskFn());
+        this._tableLocks.set(table, next);
+        return next;
     }
 
     async init() {
@@ -261,23 +314,27 @@ class TauriTavernStorageAdapter {
     }
 
     async set(table, key, value) {
-        const sk = String(key);
-        await this._rawSet(this._fullKey(table, sk), encodeValueForJsonStore(value));
-        const idx = await this._loadIndex(table);
-        if (!idx.includes(sk)) {
-            idx.push(sk);
-            await this._saveIndex(table, idx);
-        }
+        return await this._enqueueTableWrite(table, async () => {
+            const sk = String(key);
+            await this._rawSet(this._fullKey(table, sk), encodeValueForJsonStore(value));
+            const idx = await this._loadIndex(table);
+            if (!idx.includes(sk)) {
+                idx.push(sk);
+                await this._saveIndex(table, idx);
+            }
+        });
     }
 
     async del(table, key) {
-        const sk = String(key);
-        await this._rawDel(this._fullKey(table, sk));
-        const idx = await this._loadIndex(table);
-        const next = idx.filter((x) => x !== sk);
-        if (next.length !== idx.length) {
-            await this._saveIndex(table, next);
-        }
+        return await this._enqueueTableWrite(table, async () => {
+            const sk = String(key);
+            await this._rawDel(this._fullKey(table, sk));
+            const idx = await this._loadIndex(table);
+            const next = idx.filter((x) => x !== sk);
+            if (next.length !== idx.length) {
+                await this._saveIndex(table, next);
+            }
+        });
     }
 
     async keys(table) {
@@ -295,11 +352,13 @@ class TauriTavernStorageAdapter {
     }
 
     async clear(table) {
-        const ks = await this.keys(table);
-        for (const k of ks) {
-            await this._rawDel(this._fullKey(table, k));
-        }
-        await this._saveIndex(table, []);
+        return await this._enqueueTableWrite(table, async () => {
+            const ks = await this._loadIndex(table);
+            for (const k of ks) {
+                await this._rawDel(this._fullKey(table, k));
+            }
+            await this._saveIndex(table, []);
+        });
     }
 }
 

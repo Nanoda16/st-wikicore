@@ -491,9 +491,19 @@ export function createWikiEditorTab(app) {
         app.syncStatus();
     }
 
+    let renderSeq = 0;
+
     async function renderWikiEditor(container, payload = null) {
+        const mySeq = ++renderSeq;
+        const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+        const hadSearchFocus = Boolean(activeEl && activeEl.id === 'wc-wiki-search' && container.contains(activeEl));
+        const selStart = hadSearchFocus ? activeEl.selectionStart : null;
+        const selEnd = hadSearchFocus ? activeEl.selectionEnd : null;
+
         const head = await app.vcs.getHeadCommit();
+        if (mySeq !== renderSeq) return;
         const files = head ? await app.vcs.readTreeFiles(head.tree) : {};
+        if (mySeq !== renderSeq) return;
         const main = app.vaultManager.mainVault;
 
         // 若通过外部跳转（如体检直跳或双链跳转）指定了 pageId
@@ -624,11 +634,6 @@ export function createWikiEditorTab(app) {
         searchInput.addEventListener('input', (e) => {
             searchQuery = e.target.value;
             renderWikiEditor(container);
-            const refreshed = container.querySelector('#wc-wiki-search');
-            if (refreshed) {
-                refreshed.focus();
-                refreshed.setSelectionRange(searchQuery.length, searchQuery.length);
-            }
         });
         topBar.querySelectorAll('[data-cat]').forEach((btn) => {
             btn.addEventListener('click', () => {
@@ -999,10 +1004,11 @@ export function createWikiEditorTab(app) {
                 for (const h of CHARACTER_STANDARD_SECTIONS) ensureSection(parsed, h);
             }
 
-            // 其他可转交角色清单（排除旧版 -archive.md）
+            // 其他可转交角色清单（直接复用 WASM listPages 索引，避免全库重复解析 Markdown）
+            const titleByRel = new Map(allWikiPages.map((pg) => [pg.rel_path, pg.title]));
             const otherChars = Object.keys(files)
                 .filter((p) => p.startsWith('wiki/characters/') && !p.endsWith('-archive.md') && p !== selectedRelPath)
-                .map((p) => ({ relPath: p, name: parsePageMarkdown(files[p]).frontmatter.title || normalizePageId(p) }));
+                .map((p) => ({ relPath: p, name: titleByRel.get(p) || normalizePageId(p) }));
 
             const FOLD_THRESHOLD = 18;
             const VISIBLE_RECENT = 15;
@@ -1272,6 +1278,17 @@ export function createWikiEditorTab(app) {
         layout.appendChild(pane);
         rootWrap.appendChild(layout);
         container.appendChild(rootWrap);
+
+        // 异步重绘完成后再恢复搜索框焦点与光标位置，彻底防止手机端和桌面端输入时频繁失焦
+        if (hadSearchFocus) {
+            const refreshedSearch = container.querySelector('#wc-wiki-search');
+            if (refreshedSearch) {
+                refreshedSearch.focus({ preventScroll: true });
+                const endPos = selEnd ?? searchQuery.length;
+                const startPos = selStart ?? endPos;
+                try { refreshedSearch.setSelectionRange(startPos, endPos); } catch { /* ignore */ }
+            }
+        }
     }
 
     return renderWikiEditor;

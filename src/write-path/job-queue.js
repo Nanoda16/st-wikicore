@@ -1,8 +1,8 @@
 // 持久化断点异步编译队列与待审队列管理（防切后台丢任务、支持暂停/继续/取消与 WakeLock）
 
 import {
-    totalFloors,
-    computeFloorBoundaryAnchor
+    computeFloorBoundaryAnchor,
+    createFloorSpace
 } from '../engine/floors.js';
 import { generateId, sha256HexSync } from '../storage/mini-vcs.js';
 import { chatCompletion } from './api-client.js';
@@ -16,7 +16,11 @@ import {
     parseAndValidateChangeset
 } from './extractor.js';
 import { mergeChangeset, purgeFloorRangeFromFiles } from './merger.js';
-import { reconcileLedgerWithMarkdownDiff } from '../engine/loop-ledger.js';
+import {
+    LOOPS_LEDGER_PATH,
+    reconcileLedgerWithMarkdownDiff,
+    threeWayMergeLedgerJson
+} from '../engine/loop-ledger.js';
 import { evaluateReviewGate, runCombinedLint } from './rp-lint.js';
 import { parsePageMarkdown, serializePageMarkdown } from '../engine/markdown-ast.js';
 import {
@@ -30,19 +34,23 @@ import {
     executeUnhideAllByWikicore,
     inspectArcStatus,
     inspectLegacyArchiveStatus,
-    inspectProfileSynthesisStatus
+    inspectProfileSynthesisStatus,
+    runAutoMaintenanceHooks
 } from './vault-maintenance.js';
 
-// 待审合入时的三方合并（base=生成待审时的旧版，current=当前主库，incoming=待审的新版）：
+// 待审与并发合入时的类型感知三方合并（按文件类型分派：loops.json 走结构化账本合并，.md 走 Markdown AST 行级并集合并）：
 // - current 与 base 相同（没人动过）-> 直接用 incoming
 // - current 已等于 incoming -> 跳过
-// - 两边都改过同一页 -> 按小节做行级并集合并：保留 current 的全部行，
-//   把 incoming 中相对 base 新增、且 current 没有的行按小节追加进去。
-// 这样乱序/迟到审批也不会再用旧快照整页覆盖新内容。
-export function threeWayMergeFile(base, current, incoming) {
+// - 两边都改过同一页 -> 按类型合并，杜绝把 JSON 喂给 Markdown 解析器静默吞变更或拼坏语法。
+export function threeWayMergeFile(base, current, incoming, relPath = '') {
     if (incoming === undefined) return current;
     if (current === incoming) return current;
     if (current === base || current === undefined) return incoming;
+    const isLedgerJson = relPath === LOOPS_LEDGER_PATH
+        || (!relPath && typeof incoming === 'string' && incoming.trim().startsWith('{') && incoming.includes('"items"') && incoming.includes('"updatedThrough"'));
+    if (isLedgerJson) {
+        return threeWayMergeLedgerJson(base, current, incoming);
+    }
     try {
         const basePage = parsePageMarkdown(base || '');
         const curPage = parsePageMarkdown(current);
@@ -170,6 +178,7 @@ export class CompileJobQueue {
         const vaultJobs = activeVault ? this.jobs.filter((j) => !j.vaultId || j.vaultId === activeVault) : this.jobs;
         const vaultReviews = activeVault ? this.reviews.filter((r) => !r.vaultId || r.vaultId === activeVault) : this.reviews;
         const total = vaultJobs.length;
+        const pendingCount = vaultJobs.filter((j) => j.status === 'pending' || j.status === 'paused').length;
         const completed = vaultJobs.filter((j) => j.status === 'done' || j.status === 'review').length;
         const current = vaultJobs.find((j) => j.status === 'running') || null;
         const progress = this.activeTaskLabel && this.activeTaskProgress > 0
@@ -181,6 +190,7 @@ export class CompileJobQueue {
             activeTaskLabel: this.activeTaskLabel,
             jobs: vaultJobs,
             reviews: vaultReviews,
+            pendingCount,
             pendingReviewCount: vaultReviews.length,
             progress,
             completedCount: completed,
@@ -250,11 +260,12 @@ export class CompileJobQueue {
 
         const head = await this.vcs.getHeadCommit();
         const compiledThrough = Number(head?.compiledThrough ?? 0);
-        const validCount = totalFloors(messages); // 楼层口径 = chat 数组位置；/hide 楼也要计入，否则 compiledThrough 与切片下标错位
-        const batchSize = Math.max(2, Number(settings.runner.batchSize ?? 20));
+        const fs = createFloorSpace(head?.floorOffset || 0);
+        const maxLiveWikiFloor = fs.getLiveBounds(messages).maxLiveWikiFloor; // 逻辑坐标系口径，兼容 /hide 与搬家前史偏移
+        const batchSize = Math.max(2, Number(settings.runner.batchSize ?? 10));
         const bufferSize = Math.max(0, Number(settings.runner.bufferSize ?? 4));
 
-        if (validCount - compiledThrough < batchSize + bufferSize) {
+        if (maxLiveWikiFloor - compiledThrough < batchSize + bufferSize) {
             return false;
         }
 
@@ -351,6 +362,8 @@ export class CompileJobQueue {
         await this._acquireWakeLockIfNeeded();
         this._emit('start');
 
+        let compiledAny = false;
+        let switchedOut = false;
         try {
             while (!this.isPaused) {
                 const activeVaultId = this.vcs.activeVaultId;
@@ -384,7 +397,11 @@ export class CompileJobQueue {
                     nextJob.elapsedMs = result.elapsedMs;
                     nextJob.summary = result.summary;
                     await this._persist();
-                    if (result.switchedContext) break;
+                    if (!result.queuedForReview) compiledAny = true;
+                    if (result.switchedContext) {
+                        switchedOut = true;
+                        break;
+                    }
                 } catch (err) {
                     if (this.isPaused) {
                         nextJob.status = 'paused';
@@ -399,6 +416,11 @@ export class CompileJobQueue {
                 } finally {
                     this._abortController = null;
                 }
+            }
+
+            // 批次跑完且仍在同一聊天时，按用户勾选的后台静默自动维护开关顺序执行（共用本外层独占锁）
+            if (compiledAny && !this.isPaused && !switchedOut) {
+                await runAutoMaintenanceHooks(this, { allowNested: true });
             }
         } finally {
             this.isRunning = false;
@@ -434,11 +456,13 @@ export class CompileJobQueue {
             throw new Error('当前聊天已切换，取消执行旧聊天编译任务以防串库');
         }
 
-        // Step 0：切出只读 raw/chats/fXXXX-YYYY.md，同时按自定义闭合标签过滤清洗文本供副模型抽取
+        // Step 0：经由 FloorSpace 切出只读 raw/chats/fXXXX-YYYY.md，同时清洗文本供副模型抽取
         this._pushLog(`[${batchId}] Step 0: 生成只读原文切片 ${rawRelPath}`);
+        const floorOffset = Number(head.floorOffset || 0);
+        const fs = createFloorSpace(floorOffset);
         const stripTags = settings?.prompts?.stripTags;
-        const rawMarkdown = formatRawBatchMarkdown(messages, startFloor, endFloor, { sanitize: false });
-        const cleanedBatchForLlm = formatRawBatchMarkdown(messages, startFloor, endFloor, { sanitize: true, stripTags });
+        const rawMarkdown = formatRawBatchMarkdown(messages, startFloor, endFloor, { sanitize: false, floorOffset });
+        const cleanedBatchForLlm = formatRawBatchMarkdown(messages, startFloor, endFloor, { sanitize: true, stripTags, floorOffset });
 
         // Step 1：副 API 结构化抽取（带失败重试阶梯：拒答/截断时先回退纯净内置框架，再对半切分批次重试，绝不跳楼推进游标）
         const tStep1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -479,7 +503,7 @@ export class CompileJobQueue {
                 startFloor,
                 endFloor,
                 cleanedFullBatch: cleanedBatchForLlm,
-                formatSliceFn: (segStart, segEnd) => formatRawBatchMarkdown(messages, segStart, segEnd, { sanitize: true, stripTags }),
+                formatSliceFn: (segStart, segEnd) => formatRawBatchMarkdown(messages, segStart, segEnd, { sanitize: true, stripTags, floorOffset }),
                 callAndParseFn: callAndParse,
                 settings,
                 signal,
@@ -499,9 +523,9 @@ export class CompileJobQueue {
         // 只摘引用楼层落在区间内的行，别区间的事实一条不动。
         const isRecompileRange = endFloor <= Number(head.compiledThrough || 0);
         if (isRecompileRange) {
-            const purged = purgeFloorRangeFromFiles(currentFiles, startFloor, endFloor);
+            const purged = purgeFloorRangeFromFiles(currentFiles, startFloor, endFloor, { preserveOverwriteSections: true });
             if (purged.removed > 0) {
-                this._pushLog(`[${batchId}] 区间重编：已先摘除旧区间 ${purged.removed} 条带楼层标记的内容，再写入新结果`);
+                this._pushLog(`[${batchId}] 区间重编：已先摘除旧区间 ${purged.removed} 条历史追加记录（保留既有状态与待办账本），再写入新结果`);
                 currentFiles = purged.files;
             }
         }
@@ -538,8 +562,8 @@ export class CompileJobQueue {
             stagingVault: staging,
             currentFiles,
             nextFiles: merged.nextFiles,
-            changeset,
-            maxValidFloor: Math.max(endFloor, messages.length),
+            changeset: merged.normalizedChangeset || changeset,
+            maxValidFloor: Math.max(endFloor, fs.getLiveBounds(messages).maxLiveWikiFloor),
             canonicalAliases: settings?.prompts?.canonicalAliases || []
         });
 
@@ -603,7 +627,7 @@ export class CompileJobQueue {
             const allKeys = new Set([...Object.keys(liveFiles), ...Object.keys(merged.nextFiles)]);
             for (const k of allKeys) {
                 if (merged.nextFiles[k] === currentFiles[k]) continue;
-                reconciled[k] = threeWayMergeFile(currentFiles[k], liveFiles[k], merged.nextFiles[k]);
+                reconciled[k] = threeWayMergeFile(currentFiles[k], liveFiles[k], merged.nextFiles[k], k);
             }
             finalFilesToCommit = reconciled;
             effectiveParentId = liveHead.commitId;
@@ -613,7 +637,7 @@ export class CompileJobQueue {
         }
 
         // 无高风险 & 0 ERROR & 仍在同一聊天：自动晋升 StagingVault -> MainVault，生成新 Commit 与二进制快照
-        const boundaryAnchor = computeFloorBoundaryAnchor(messages, compiledThrough);
+        const boundaryAnchor = computeFloorBoundaryAnchor(messages, compiledThrough, floorOffset);
         const commit = await this.vcs.createCommit({
             vaultId: head.vaultId,
             parentId: effectiveParentId,
@@ -621,6 +645,7 @@ export class CompileJobQueue {
             filesMap: finalFilesToCommit,
             floorRange: [startFloor, endFloor],
             compiledThrough,
+            floorOffset,
             source,
             summary: `${batchId}：${(changeset.episode_summary || '增量编译入库').slice(0, 70)}`,
             changeset,
@@ -634,7 +659,7 @@ export class CompileJobQueue {
                 await this._onCommitPersisted(commit);
             }
             await this._autoHideAfterCompile(commit, batchId, { targetVaultId, targetChatId });
-            this._syncEmbeddingsBackground(commit.vaultId, merged.nextFiles, batchId);
+            this._syncEmbeddingsBackground(commit.vaultId, finalFilesToCommit, batchId);
         }
         this._pushLog(`[${batchId}] 编译完成并自动入库（${elapsedMs}ms，变更 ${merged.fileDiffs.length} 个文件）`);
         return {
@@ -676,41 +701,45 @@ export class CompileJobQueue {
 
         if (approvedDiffsMap && typeof approvedDiffsMap === 'object') {
             // UI 勾选模式：approvedDiffsMap 是用户确认后的文件全文（以待审生成时为底）。
-            // 仍须与当前主库三方合并，不能直接覆盖主库里更新的版本。
+            // 仍须与当前主库按文件类型三方合并，不能直接覆盖主库里更新的版本。
             const diffByPath = new Map((rev.fileDiffs || []).map((d) => [d.relPath, d]));
             for (const [relPath, content] of Object.entries(approvedDiffsMap)) {
                 if (content === null) { delete finalFiles[relPath]; continue; }
                 const d = diffByPath.get(relPath);
-                const merged = d ? threeWayMergeFile(d.before, baseFiles[relPath], content) : content;
+                const merged = d ? threeWayMergeFile(d.before, baseFiles[relPath], content, relPath) : content;
                 if (d && baseFiles[relPath] !== undefined && baseFiles[relPath] !== d.before && merged !== content) conflictPaths.push(relPath);
                 finalFiles[relPath] = merged;
             }
         } else if (Array.isArray(rev.fileDiffs) && rev.fileDiffs.length) {
             for (const d of rev.fileDiffs) {
-                const merged = threeWayMergeFile(d.before, baseFiles[d.relPath], d.after);
+                const merged = threeWayMergeFile(d.before, baseFiles[d.relPath], d.after, d.relPath);
                 if (baseFiles[d.relPath] !== undefined && baseFiles[d.relPath] !== d.before && merged !== d.after) conflictPaths.push(d.relPath);
                 if (merged === undefined) delete finalFiles[d.relPath];
                 else finalFiles[d.relPath] = merged;
             }
         } else if (rev.nextFiles) {
-            // 旧版待审项（存有整库快照）：逐文件三方合并兜底，避免整库 Object.assign 覆盖
+            // 旧版待审项（存有整库快照）：逐文件类型感知三方合并兜底，避免整库 Object.assign 覆盖
             for (const [relPath, content] of Object.entries(rev.nextFiles)) {
                 if (baseFiles[relPath] === content) continue;
-                finalFiles[relPath] = threeWayMergeFile(undefined, baseFiles[relPath], content);
+                finalFiles[relPath] = threeWayMergeFile(undefined, baseFiles[relPath], content, relPath);
             }
         }
 
         if (conflictPaths.length) {
-            this._pushLog(`[${rev.batchId}] 有 ${conflictPaths.length} 个文件与当前主库有分叉，已按小节并集合入：${conflictPaths.join('、')}`);
+            this._pushLog(`[${rev.batchId}] 有 ${conflictPaths.length} 个文件与当前主库有分叉，已按小节/账本结构并集合入：${conflictPaths.join('、')}`);
         }
 
         const nextCompiled = Math.max(Number(head?.compiledThrough || 0), Number(rev.compiledThrough || 0));
+        const headOffset = Number(head?.floorOffset || 0);
+        // 若用户在待审页手动改过角色页或取消勾选了 loops.json，强制以最终 Markdown 协调账本
+        const hasManualMarkdownEdit = Boolean(approvedDiffsMap && typeof approvedDiffsMap === 'object');
         const { filesMap: reconciledFiles } = reconcileLedgerWithMarkdownDiff(baseFiles, finalFiles, {
             removedPromiseMode: 'delete',
-            currentFloor: nextCompiled
+            currentFloor: nextCompiled,
+            forceMarkdownPriority: hasManualMarkdownEdit
         });
         const curMsgs = typeof this._messageProvider === 'function' ? this._messageProvider() : [];
-        const boundaryAnchor = computeFloorBoundaryAnchor(curMsgs, nextCompiled) || head?.boundaryAnchor || null;
+        const boundaryAnchor = computeFloorBoundaryAnchor(curMsgs, nextCompiled, headOffset) || head?.boundaryAnchor || null;
         const commit = await this.vcs.createCommit({
             vaultId: rev.vaultId || head?.vaultId,
             parentId: head?.commitId || rev.parentCommitId,
@@ -718,6 +747,7 @@ export class CompileJobQueue {
             filesMap: reconciledFiles,
             floorRange: rev.floorRange,
             compiledThrough: nextCompiled,
+            floorOffset: headOffset,
             source: rev.source || 'auto',
             summary: `[已审] ${rev.batchId}：${(rev.changeset?.episode_summary || '人工审核入库').slice(0, 64)}`,
             changeset: rev.changeset,

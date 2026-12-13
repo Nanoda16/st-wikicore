@@ -190,7 +190,11 @@ export async function runBatchExtractionPipeline({
                     forceSplitHere: step.forceInitialSplit,
                     splitReasonLog
                 });
-            } catch {
+            } catch (stepErr) {
+                // 用户取消或致命鉴权/路径错误立即早退，不再继续消耗后续恢复策略
+                if (signal?.aborted || stepErr?.status === 401 || stepErr?.status === 403 || stepErr?.status === 404) {
+                    throw stepErr;
+                }
                 // 当前策略未恢复，继续尝试队列中的下一级策略
             }
         }

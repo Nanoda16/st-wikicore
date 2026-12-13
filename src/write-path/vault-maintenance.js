@@ -5,6 +5,7 @@ import { resolveAutoHideKeepFloors } from '../config/defaults.js';
 import {
     applyAutoHideInHost,
     applyUnhideRangesInHost,
+    createFloorSpace,
     extractRangesFrom,
     formatAutoHideRanges
 } from '../engine/floors.js';
@@ -33,25 +34,49 @@ import {
     synthesizeCharacterProfile
 } from './profile-synthesizer.js';
 
-/** 统一管理长耗时维护任务的队列进度标签与忙碌态生命周期。 */
-async function runWithQueueTaskProgress(queue, initialLabel, fn) {
-    const wasRunning = queue.isRunning;
+/**
+ * 统一独占事务执行门面：
+ * - 排他锁：默认禁止与后台编译或其他维护任务并发踩踏同一 HEAD（仅允许内部自动钩子传 allowNested=true 复用外层锁）；
+ * - 取消信号：自动挂接 AbortController 并透传 signal；
+ * - 切聊护栏：捕获入场时的 (vaultId, chatId)，落盘前由 isStillSameContext() 校验，绝不跨聊串库。
+ */
+export async function runExclusiveVaultTask(queue, initialLabel, { allowNested = false } = {}, fn) {
+    if (!allowNested && (queue.isRunning || queue.vcs?.isWriting?.())) {
+        throw new Error('当前有编译或维护任务正在执行，请等待完成后再试');
+    }
+    const targetVaultId = queue.vcs?.activeVaultId || null;
+    const targetChatId = typeof queue._getCurrentChatId === 'function' ? queue._getCurrentChatId() : '';
+    const isStillSameContext = () => queue._isSameChatAndVault(targetVaultId, targetChatId);
+
+    const prevRunning = queue.isRunning;
+    const prevAbort = queue._abortController;
+    const localAbort = new AbortController();
     queue.isRunning = true;
+    queue._abortController = localAbort;
     queue.activeTaskLabel = initialLabel;
     queue.activeTaskProgress = 1;
     queue._emit('state');
     try {
-        return await fn();
+        return await fn({
+            signal: localAbort.signal,
+            targetVaultId,
+            targetChatId,
+            isStillSameContext
+        });
     } finally {
-        queue.isRunning = wasRunning;
+        queue._abortController = prevAbort || null;
+        queue.isRunning = allowNested ? prevRunning : false;
         queue.activeTaskLabel = '';
         queue.activeTaskProgress = 0;
         queue._emit('state');
     }
 }
 
-/** 统一维护任务落盘后处理：持久化聊天元数据指针并后台增量同步外接向量。 */
-async function finalizeMaintenanceCommit(queue, commit, filesMap, label, eventName) {
+/** 统一维护任务落盘后处理：仅当仍在同一聊天上下文时持久化元数据指针并后台增量同步外接向量。 */
+async function finalizeMaintenanceCommit(queue, commit, filesMap, label, eventName, { targetVaultId = null, targetChatId = '' } = {}) {
+    if (!queue._isSameChatAndVault(targetVaultId || commit?.vaultId, targetChatId || commit?.chatId || '')) {
+        return;
+    }
     if (typeof queue._onCommitPersisted === 'function') {
         await queue._onCommitPersisted(commit);
     }
@@ -74,8 +99,9 @@ export async function executeAutoHideAfterCompile(queue, commit, label = '', { t
     const stContext = queue.stContextProvider ? queue.stContextProvider() : null;
     if (!stContext || !Array.isArray(stContext.chat)) return null;
     const keepFloors = resolveAutoHideKeepFloors(settings);
+    const floorOffset = Number(commit?.floorOffset || 0);
     try {
-        const res = await applyAutoHideInHost(stContext, { compiledThrough, overlap: keepFloors });
+        const res = await applyAutoHideInHost(stContext, { compiledThrough, overlap: keepFloors, floorOffset });
         if (res.ok && res.hiddenCount > 0) {
             if (commit?.commitId) {
                 await queue.vcs.recordHiddenRanges(commit.commitId, res.ranges);
@@ -102,7 +128,8 @@ export async function executeHideCompiledFloorsNow(queue) {
         return { ok: false, hiddenCount: 0, ranges: [], reason: '未检测到酒馆聊天上下文' };
     }
     const keepFloors = resolveAutoHideKeepFloors(queue.settingsStore.get());
-    const res = await applyAutoHideInHost(stContext, { compiledThrough, overlap: keepFloors });
+    const floorOffset = Number(head?.floorOffset || 0);
+    const res = await applyAutoHideInHost(stContext, { compiledThrough, overlap: keepFloors, floorOffset });
     if (res.ok && res.hiddenCount > 0) {
         await queue.vcs.recordHiddenRanges(head.commitId, res.ranges);
         queue._pushLog(`手动隐藏已编译楼层：共 ${res.hiddenCount} 楼（酒馆 ${formatAutoHideRanges(res.ranges)}，保留最近 ${keepFloors} 楼不隐藏）`);
@@ -117,7 +144,9 @@ export async function executeUnhideAfterRollback(queue, targetCommit) {
     const pluginHidden = await queue.vcs.getVaultHiddenRanges(targetCommit.vaultId);
     if (!pluginHidden.length) return { ok: true, unhiddenCount: 0, ranges: [] };
     const keepFloors = resolveAutoHideKeepFloors(queue.settingsStore.get());
-    const keepHiddenBeforeIdx = Math.max(0, Number(targetCommit.compiledThrough || 0) - keepFloors);
+    const fs = createFloorSpace(targetCommit.floorOffset || 0);
+    const localThrough = fs.wikiFloorToLocalFloor(Number(targetCommit.compiledThrough || 0));
+    const keepHiddenBeforeIdx = Math.max(0, localThrough - keepFloors);
     const deltaRanges = extractRangesFrom(pluginHidden, keepHiddenBeforeIdx);
     if (!deltaRanges.length) return { ok: true, unhiddenCount: 0, ranges: [] };
     const res = await applyUnhideRangesInHost(stContext, deltaRanges);
@@ -149,28 +178,35 @@ export async function executeUnhideAllByWikicore(queue) {
 
 // ==================== 2. 预算归档与旧归档页合并 ====================
 
-export async function executeCompactionPass(queue, { budgets = {} } = {}) {
-    const head = await queue.vcs.getHeadCommit();
-    if (!head) return { report: [], commit: null };
-    const files = await queue.vcs.readTreeFiles(head.tree);
-    const { files: nextFiles, report } = compactVaultFiles(files, budgets);
-    if (!report.length) {
-        queue._pushLog('预算整理：没有页面超预算，未做任何变更');
-        return { report, commit: null };
-    }
-    const commit = await queue.vcs.createCommit({
-        vaultId: head.vaultId,
-        parentId: head.commitId,
-        filesMap: nextFiles,
-        floorRange: [0, Number(head.compiledThrough || 0)],
-        compiledThrough: Number(head.compiledThrough || 0),
-        source: 'compaction',
-        summary: `预算整理：${report.map((r) => `${r.title} 搬归档 ${r.moved} 条`).join('；').slice(0, 64)}`,
-        activate: true
+export async function executeCompactionPass(queue, { budgets = {}, allowNested = false } = {}) {
+    return await runExclusiveVaultTask(queue, '预算归档整理', { allowNested }, async ({ targetVaultId, targetChatId, isStillSameContext }) => {
+        const head = await queue.vcs.getHeadCommit();
+        if (!head) return { report: [], commit: null };
+        const files = await queue.vcs.readTreeFiles(head.tree);
+        const { files: nextFiles, report } = compactVaultFiles(files, budgets);
+        if (!report.length) {
+            queue._pushLog('预算整理：没有页面超预算，未做任何变更');
+            return { report, commit: null };
+        }
+        if (!isStillSameContext()) {
+            queue._pushLog('预算整理取消：检测到聊天已切换，跳过落盘以防串库');
+            return { report: [], commit: null, switchedContext: true };
+        }
+        const commit = await queue.vcs.createCommit({
+            vaultId: head.vaultId,
+            parentId: head.commitId,
+            chatId: targetChatId || head.chatId || '',
+            filesMap: nextFiles,
+            floorRange: [0, Number(head.compiledThrough || 0)],
+            compiledThrough: Number(head.compiledThrough || 0),
+            source: 'compaction',
+            summary: `预算整理：${report.map((r) => `${r.title} 搬归档 ${r.moved} 条`).join('；').slice(0, 64)}`,
+            activate: true
+        });
+        queue._pushLog(`预算整理完成：${report.length} 页已整理（无损搬家，可单独回滚此 commit）`);
+        await finalizeMaintenanceCommit(queue, commit, nextFiles, '预算整理', 'compaction-done', { targetVaultId, targetChatId });
+        return { report, commit };
     });
-    queue._pushLog(`预算整理完成：${report.length} 页已整理（无损搬家，可单独回滚此 commit）`);
-    await finalizeMaintenanceCommit(queue, commit, nextFiles, '预算整理', 'compaction-done');
-    return { report, commit };
 }
 
 export async function inspectLegacyArchiveStatus(queue) {
@@ -181,29 +217,36 @@ export async function inspectLegacyArchiveStatus(queue) {
     return { count: paths.length, paths };
 }
 
-export async function executeMergeArchivesPass(queue) {
-    const head = await queue.vcs.getHeadCommit();
-    if (!head) return { report: [], commit: null };
-    const files = await queue.vcs.readTreeFiles(head.tree);
-    const { files: nextFiles, report } = mergeArchivesIntoMainPages(files);
-    if (!report.length) {
-        queue._pushLog('归档合并：当前没有可合并的旧版归档页');
-        return { report, commit: null };
-    }
-    const totalRestored = report.reduce((acc, r) => acc + r.restored, 0);
-    const commit = await queue.vcs.createCommit({
-        vaultId: head.vaultId,
-        parentId: head.commitId,
-        filesMap: nextFiles,
-        floorRange: head.floorRange || [0, Number(head.compiledThrough || 0)],
-        compiledThrough: Number(head.compiledThrough || 0),
-        source: 'merge-archive',
-        summary: `合并旧归档页回主页：${report.length} 名角色（恢复 ${totalRestored} 条）`,
-        activate: true
+export async function executeMergeArchivesPass(queue, { allowNested = false } = {}) {
+    return await runExclusiveVaultTask(queue, '合并旧归档页', { allowNested }, async ({ targetVaultId, targetChatId, isStillSameContext }) => {
+        const head = await queue.vcs.getHeadCommit();
+        if (!head) return { report: [], commit: null };
+        const files = await queue.vcs.readTreeFiles(head.tree);
+        const { files: nextFiles, report } = mergeArchivesIntoMainPages(files);
+        if (!report.length) {
+            queue._pushLog('归档合并：当前没有可合并的旧版归档页');
+            return { report, commit: null };
+        }
+        if (!isStillSameContext()) {
+            queue._pushLog('归档合并取消：检测到聊天已切换，跳过落盘以防串库');
+            return { report: [], commit: null, switchedContext: true };
+        }
+        const totalRestored = report.reduce((acc, r) => acc + r.restored, 0);
+        const commit = await queue.vcs.createCommit({
+            vaultId: head.vaultId,
+            parentId: head.commitId,
+            chatId: targetChatId || head.chatId || '',
+            filesMap: nextFiles,
+            floorRange: head.floorRange || [0, Number(head.compiledThrough || 0)],
+            compiledThrough: Number(head.compiledThrough || 0),
+            source: 'merge-archive',
+            summary: `合并旧归档页回主页：${report.length} 名角色（恢复 ${totalRestored} 条）`,
+            activate: true
+        });
+        queue._pushLog(`已将 ${report.length} 个旧归档页无损合回人物主页（共 ${totalRestored} 条，可在时光机回滚）`);
+        await finalizeMaintenanceCommit(queue, commit, nextFiles, '归档合并', 'compaction-done', { targetVaultId, targetChatId });
+        return { report, commit };
     });
-    queue._pushLog(`已将 ${report.length} 个旧归档页无损合回人物主页（共 ${totalRestored} 条，可在时光机回滚）`);
-    await finalizeMaintenanceCommit(queue, commit, nextFiles, '归档合并', 'compaction-done');
-    return { report, commit };
 }
 
 // ==================== 3. 整卷归档与宏观待办审计 ====================
@@ -218,7 +261,7 @@ export async function inspectArcStatus(queue, { episodesPerArc = null } = {}) {
     return { ...plan, episodesPerArc: perArc };
 }
 
-export async function executeArcCompilationPass(queue, { episodesPerArc = null } = {}) {
+export async function executeArcCompilationPass(queue, { episodesPerArc = null, allowNested = false } = {}) {
     const head = await queue.vcs.getHeadCommit();
     if (!head) throw new Error('当前未初始化记忆库，请先初始化或启动冷启动向导');
     const settings = queue.settingsStore.get();
@@ -235,13 +278,18 @@ export async function executeArcCompilationPass(queue, { episodesPerArc = null }
     if (!(await queue.settingsStore.hasConfiguredApi())) {
         throw new Error('整卷归档需要副模型 API，请先在 API 页签配好再结卷');
     }
-    const extractProfile = queue.settingsStore.getProfileForTask('extract');
+    const extractProfile = queue.settingsStore.getProfileForTask('polish') || queue.settingsStore.getProfileForTask('extract');
     const apiKey = await queue.settingsStore.getApiKey(extractProfile?.id);
     const nextFiles = { ...files };
     const report = [];
 
-    return await runWithQueueTaskProgress(queue, `整卷归档 (0/${plan.readyGroups.length})`, async () => {
+    return await runExclusiveVaultTask(queue, `整卷归档 (0/${plan.readyGroups.length})`, { allowNested }, async ({ signal, targetVaultId, targetChatId, isStillSameContext }) => {
         for (let gi = 0; gi < plan.readyGroups.length; gi++) {
+            if (signal.aborted) throw new Error('整卷归档已取消');
+            if (!isStillSameContext()) {
+                queue._pushLog('[整卷归档] 检测到聊天已切换，中止归档以防串库');
+                return { report: [], commit: null, plan, switchedContext: true };
+            }
             const group = plan.readyGroups[gi];
             queue.activeTaskLabel = `整卷归档 (${gi + 1}/${plan.readyGroups.length}) · F${group.startFloor}–F${group.endFloor}`;
             queue.activeTaskProgress = Math.round(((gi + 0.5) / plan.readyGroups.length) * 100);
@@ -259,7 +307,8 @@ export async function executeArcCompilationPass(queue, { episodesPerArc = null }
                     connectionMode: settings.api.connectionMode,
                     stContext,
                     useStProxy: settings.api.useStProxy,
-                    fetchImpl: queue.fetchImpl
+                    fetchImpl: queue.fetchImpl,
+                    signal
                 })
             });
             nextFiles[built.relPath] = built.markdown;
@@ -270,49 +319,58 @@ export async function executeArcCompilationPass(queue, { episodesPerArc = null }
 
         // 搭车整卷归档做一次低频宏观待办清理：对照本卷摘要批量核销或作废翻篇旧账，异常绝不阻断结卷
         let arcCleanedLoops = 0;
-        try {
-            const ledger = loadOrBootstrapLedger(nextFiles);
-            const pendingLoops = (ledger.items || []).filter((x) => x.status === 'open' || x.status === 'progressed' || x.status === 'dormant');
-            if (pendingLoops.length > 0) {
-                const combinedSummary = report.map((r) => `【F${r.startFloor}–F${r.endFloor}】\n${r.summary || ''}`).join('\n\n');
-                const stContext = queue.stContextProvider ? queue.stContextProvider() : null;
-                const auditMsgs = buildArcLoopAuditMessages({
-                    arcSummary: combinedSummary,
-                    arcRange: [report[0].startFloor, report[report.length - 1].endFloor],
-                    openLoops: pendingLoops,
-                    settings,
-                    stContext
-                });
-                const rawAudit = await chatCompletion({
-                    profile: extractProfile,
-                    apiKey,
-                    messages: auditMsgs,
-                    responseFormatJson: true,
-                    connectionMode: settings.api.connectionMode,
-                    stContext,
-                    useStProxy: settings.api.useStProxy,
-                    fetchImpl: queue.fetchImpl
-                });
-                const auditDecisions = parseArcLoopAuditResult(rawAudit);
-                if (auditDecisions.length > 0) {
-                    const applied = applyLoopAuditDecisions(ledger, auditDecisions, {
-                        floorRange: [report[0].startFloor, report[report.length - 1].endFloor]
+        if (!signal.aborted && isStillSameContext()) {
+            try {
+                const ledger = loadOrBootstrapLedger(nextFiles);
+                const pendingLoops = (ledger.items || []).filter((x) => x.status === 'open' || x.status === 'progressed' || x.status === 'dormant');
+                if (pendingLoops.length > 0) {
+                    const combinedSummary = report.map((r) => `【F${r.startFloor}–F${r.endFloor}】\n${r.summary || ''}`).join('\n\n');
+                    const stContext = queue.stContextProvider ? queue.stContextProvider() : null;
+                    const auditMsgs = buildArcLoopAuditMessages({
+                        arcSummary: combinedSummary,
+                        arcRange: [report[0].startFloor, report[report.length - 1].endFloor],
+                        openLoops: pendingLoops,
+                        settings,
+                        stContext
                     });
-                    arcCleanedLoops = applied.filter((x) => x.action === 'resolved' || x.action === 'expired').length;
-                    if (applied.length > 0) {
-                        nextFiles[LOOPS_LEDGER_PATH] = serializeLedger(ledger);
-                        syncLedgerToMarkdownFiles(ledger, nextFiles);
-                        queue._pushLog(`[整卷归档] 宏观待办审计完成：清理 ${arcCleanedLoops} 条已完结/作废旧项`);
+                    const rawAudit = await chatCompletion({
+                        profile: extractProfile,
+                        apiKey,
+                        messages: auditMsgs,
+                        responseFormatJson: true,
+                        connectionMode: settings.api.connectionMode,
+                        stContext,
+                        useStProxy: settings.api.useStProxy,
+                        fetchImpl: queue.fetchImpl,
+                        signal
+                    });
+                    const auditDecisions = parseArcLoopAuditResult(rawAudit);
+                    if (auditDecisions.length > 0) {
+                        const applied = applyLoopAuditDecisions(ledger, auditDecisions, {
+                            floorRange: [report[0].startFloor, report[report.length - 1].endFloor]
+                        });
+                        arcCleanedLoops = applied.filter((x) => x.action === 'resolved' || x.action === 'expired').length;
+                        if (applied.length > 0) {
+                            nextFiles[LOOPS_LEDGER_PATH] = serializeLedger(ledger);
+                            syncLedgerToMarkdownFiles(ledger, nextFiles);
+                            queue._pushLog(`[整卷归档] 宏观待办审计完成：清理 ${arcCleanedLoops} 条已完结/作废旧项`);
+                        }
                     }
                 }
+            } catch (auditErr) {
+                queue._pushLog(`[整卷归档] 宏观待办审计跳过（不影响结卷）：${auditErr?.message || auditErr}`);
             }
-        } catch (auditErr) {
-            queue._pushLog(`[整卷归档] 宏观待办审计跳过（不影响结卷）：${auditErr?.message || auditErr}`);
+        }
+
+        if (!isStillSameContext()) {
+            queue._pushLog('[整卷归档] 落盘前检测到聊天已切换，跳过提交以防串库');
+            return { report: [], commit: null, plan, switchedContext: true };
         }
 
         const commit = await queue.vcs.createCommit({
             vaultId: head.vaultId,
             parentId: head.commitId,
+            chatId: targetChatId || head.chatId || '',
             filesMap: nextFiles,
             floorRange: [report[0].startFloor, report[report.length - 1].endFloor],
             compiledThrough: Number(head.compiledThrough || 0),
@@ -321,7 +379,7 @@ export async function executeArcCompilationPass(queue, { episodesPerArc = null }
             activate: true
         });
         queue._pushLog(`整卷归档完成：${report.length} 卷已落库（可去时光机单独回滚此笔）`);
-        await finalizeMaintenanceCommit(queue, commit, nextFiles, '整卷归档', 'arc-done');
+        await finalizeMaintenanceCommit(queue, commit, nextFiles, '整卷归档', 'arc-done', { targetVaultId, targetChatId });
         return { report, commit, plan };
     });
 }
@@ -343,7 +401,8 @@ export async function executeProfileSynthesisPass(queue, {
     maxCharacters = 15,
     onlyStale = false,
     callModelOverride = null,
-    onProgress = null
+    onProgress = null,
+    allowNested = false
 } = {}) {
     const head = await queue.vcs.getHeadCommit();
     if (!head) throw new Error('当前未初始化记忆库，请先初始化或启动冷启动向导');
@@ -362,14 +421,22 @@ export async function executeProfileSynthesisPass(queue, {
         return { report: [], commit: null };
     }
 
-    let callModel = callModelOverride;
-    if (!callModel) {
+    const needDefaultModel = !callModelOverride;
+    let profile = null;
+    let apiKey = '';
+    if (needDefaultModel) {
         if (!(await queue.settingsStore.hasConfiguredApi())) {
             throw new Error('人物画像综合刷新需要副模型 API，请先在 API 页签配好再运行');
         }
-        const profile = queue.settingsStore.getProfileForTask('polish') || queue.settingsStore.getProfileForTask('extract');
-        const apiKey = await queue.settingsStore.getApiKey(profile?.id);
-        callModel = async ({ messages }) => chatCompletion({
+        profile = queue.settingsStore.getProfileForTask('polish') || queue.settingsStore.getProfileForTask('extract');
+        apiKey = await queue.settingsStore.getApiKey(profile?.id);
+    }
+
+    const nextFiles = { ...files };
+    const report = [];
+
+    return await runExclusiveVaultTask(queue, `人物画像刷新 (0/${targetPaths.length})`, { allowNested }, async ({ signal, targetVaultId, targetChatId, isStillSameContext }) => {
+        const callModel = callModelOverride || (async ({ messages }) => chatCompletion({
             profile,
             apiKey,
             messages,
@@ -377,15 +444,16 @@ export async function executeProfileSynthesisPass(queue, {
             connectionMode: settings.api.connectionMode,
             stContext: queue.stContextProvider ? queue.stContextProvider() : null,
             useStProxy: settings.api.useStProxy,
-            fetchImpl: queue.fetchImpl
-        });
-    }
+            fetchImpl: queue.fetchImpl,
+            signal
+        }));
 
-    const nextFiles = { ...files };
-    const report = [];
-
-    return await runWithQueueTaskProgress(queue, `人物画像刷新 (0/${targetPaths.length})`, async () => {
         for (let i = 0; i < targetPaths.length; i++) {
+            if (signal.aborted) throw new Error('人物画像刷新已取消');
+            if (!isStillSameContext()) {
+                queue._pushLog('[画像综合] 检测到聊天已切换，中止刷新以防串库');
+                return { report: [], commit: null, switchedContext: true };
+            }
             const rp = targetPaths[i];
             const shortName = rp.split('/').pop().replace(/\.md$/, '');
             queue.activeTaskLabel = `人物画像刷新 (${i + 1}/${targetPaths.length}) · ${shortName}`;
@@ -421,13 +489,20 @@ export async function executeProfileSynthesisPass(queue, {
         if (!report.length) {
             return { report, commit: null };
         }
+        if (!isStillSameContext()) {
+            queue._pushLog('[画像综合] 落盘前检测到聊天已切换，跳过提交以防串库');
+            return { report: [], commit: null, switchedContext: true };
+        }
+        // 保留既有置顶与休眠标记，防止画像模型简化文本时静默取消置顶或唤醒休眠约定
         const { filesMap: finalFiles } = reconcileLedgerWithMarkdownDiff(files, nextFiles, {
             removedPromiseMode: 'resolve',
-            currentFloor: Number(head.compiledThrough || 0)
+            currentFloor: Number(head.compiledThrough || 0),
+            preserveExistingFlags: true
         });
         const commit = await queue.vcs.createCommit({
             vaultId: head.vaultId,
             parentId: head.commitId,
+            chatId: targetChatId || head.chatId || '',
             filesMap: finalFiles,
             floorRange: head.floorRange || [0, Number(head.compiledThrough || 0)],
             compiledThrough: Number(head.compiledThrough || 0),
@@ -436,7 +511,53 @@ export async function executeProfileSynthesisPass(queue, {
             activate: true
         });
         queue._pushLog(`人物画像综合刷新完成：共更新 ${report.length} 名角色（独立提交，可在时光机回滚）`);
-        await finalizeMaintenanceCommit(queue, commit, finalFiles, '画像刷新', 'profile-sync-done');
+        await finalizeMaintenanceCommit(queue, commit, finalFiles, '画像刷新', 'profile-sync-done', { targetVaultId, targetChatId });
         return { report, commit };
     });
+}
+
+// ==================== 5. 统一后台静默自动维护钩子（后置低优先级，共用独占锁与切聊护栏） ====================
+
+export async function runAutoMaintenanceHooks(queue, { allowNested = true } = {}) {
+    const settings = queue.settingsStore.get();
+    const runner = settings?.runner || {};
+    if (!settings?.enabled || runner.mode === 'frozen') return { ran: [] };
+    if (!runner.autoArcCompile && !runner.autoProfileSynthesis) return { ran: [] };
+    if (queue.isPaused) return { ran: [] };
+    if (!(await queue.settingsStore.hasConfiguredApi())) return { ran: [] };
+
+    const ran = [];
+    if (runner.autoArcCompile) {
+        try {
+            const arcStatus = await inspectArcStatus(queue);
+            if (arcStatus.readyGroups?.length > 0) {
+                queue._pushLog(`[自动维护] 检测到 ${arcStatus.readyGroups.length} 卷已满阈值，开始后台静默整卷归档…`);
+                const res = await executeArcCompilationPass(queue, { allowNested });
+                if (res?.commit) ran.push('arc');
+                if (res?.switchedContext) return { ran, switchedContext: true };
+            }
+        } catch (err) {
+            queue._pushLog(`[自动维护] 后台整卷归档跳过（不影响正文）：${err?.message || err}`);
+        }
+    }
+
+    if (runner.autoProfileSynthesis && !queue.isPaused) {
+        try {
+            const synthStatus = await inspectProfileSynthesisStatus(queue);
+            if (synthStatus.staleCount > 0) {
+                queue._pushLog(`[自动维护] 检测到 ${synthStatus.staleCount} 位角色画像待刷新，开始后台静默综合整理…`);
+                const res = await executeProfileSynthesisPass(queue, {
+                    onlyStale: true,
+                    maxCharacters: 6,
+                    allowNested
+                });
+                if (res?.commit) ran.push('profile-sync');
+                if (res?.switchedContext) return { ran, switchedContext: true };
+            }
+        } catch (err) {
+            queue._pushLog(`[自动维护] 后台人物画像刷新跳过（不影响正文）：${err?.message || err}`);
+        }
+    }
+
+    return { ran };
 }

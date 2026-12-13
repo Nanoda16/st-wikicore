@@ -243,6 +243,8 @@ export function createDefaultSettings() {
             arcRemindEpisodes: 8,
             autoHideCompiledFloors: true,
             autoHideKeepFloors: 4,
+            autoArcCompile: false,
+            autoProfileSynthesis: false,
             wakeLock: false
         },
 
@@ -308,6 +310,7 @@ export function createDefaultSettings() {
         injection: {
             secretMode: 'gm', // 'gm' | 'pov'
             takeoverWindow: true,
+            injectEpisodeSummaries: true, // 关闭后仅注入人物/世界百科、未了之事与原话核对，适合与其他总结类记忆插件共存
             overlap: 4,
             historyCap: 28000,
             pinnedBudget: 3500,

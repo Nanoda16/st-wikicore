@@ -33,6 +33,7 @@ export function createApiTab(app) {
     let chatTestStatus = null;
     let embedTestStatus = null;
     let decTestStatus = null;
+    let openChatAdvanced = false;
     let openEmbedPanel = false;
     let openDecisionPanel = false;
     let openAdvancedPanel = false;
@@ -81,9 +82,15 @@ export function createApiTab(app) {
             : embedCachedModels;
 
         const headCommit = await app.vcs.getHeadCommit().catch(() => null);
-        const headFiles = headCommit ? await app.vcs.readTreeFiles(headCommit.tree).catch(() => ({})) : {};
+        // 仅按需读取 wiki/ 路径计算向量索引覆盖率，绝不把全库 raw/chats/* 读入内存
+        const wikiTreePaths = headCommit?.tree
+            ? Object.keys(headCommit.tree).filter((p) => p.startsWith('wiki/') && p.endsWith('.md'))
+            : [];
+        const headWikiFiles = (headCommit && wikiTreePaths.length)
+            ? await app.vcs.readTreePaths(headCommit.tree, wikiTreePaths).catch(() => ({}))
+            : {};
         const embStatus = app.embeddingIndex
-            ? await app.embeddingIndex.getStatus(headCommit?.vaultId, headFiles).catch(() => null)
+            ? await app.embeddingIndex.getStatus(headCommit?.vaultId, headWikiFiles).catch(() => null)
             : null;
 
         const connModeLabel = {
@@ -94,7 +101,7 @@ export function createApiTab(app) {
 
         container.innerHTML = '';
 
-        // ==================== 1. 首屏主区：主力副模型接口（日常整理记忆用） ====================
+        // ==================== 1. 首屏主区：主力副模型接口（选接口 -> 改内容 -> 改高级参数 -> 保存同卡闭环） ====================
         const mainSec = document.createElement('section');
         mainSec.className = 'wc-section';
         const chatReady = Boolean(chatProfile?.baseUrl && chatProfile?.model);
@@ -103,9 +110,21 @@ export function createApiTab(app) {
                 <h3 class="wc-section-title">主力副模型接口（整理记忆用）</h3>
                 <span class="wc-tag ${chatReady ? 'wc-tag-ok' : ''}">${chatReady ? esc(chatProfile.model) : '待填写模型'}</span>
             </div>
+            <div class="wc-row" style="justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                <div class="wc-row" style="gap:6px;flex:1;min-width:200px;">
+                    <span class="wc-label" style="margin:0;white-space:nowrap;">选择接口</span>
+                    <select class="wc-select wc-grow" id="wc-chat-profile-select" aria-label="选择要编辑的对话接口">
+                        ${chatProfiles.map((p) => `<option value="${esc(p.id)}" ${p.id === chatProfile?.id ? 'selected' : ''}>${esc(p.name)}${p.model ? ` · ${esc(p.model)}` : ''}</option>`).join('')}
+                    </select>
+                </div>
+                <div class="wc-row" style="gap:6px;">
+                    <button type="button" class="wc-btn wc-btn-sm" id="wc-new-chat-profile-btn">新建接口</button>
+                    <button type="button" class="wc-btn wc-btn-sm wc-btn-danger" id="wc-del-chat-profile-btn" ${chatProfiles.length <= 1 ? 'disabled' : ''}>删除</button>
+                </div>
+            </div>
             ${settings.api.connectionMode !== 'direct' ? `
                 <div class="wc-banner" data-tone="warn">
-                    <span>当前连接方式为「${esc(connModeLabel)}」，以下直连表单仅在切回「自定义直连」时生效（可在下方高级设置切换）。</span>
+                    <span>当前连接方式为「${esc(connModeLabel)}」，以下直连表单仅在切回「自定义直连」时生效（可在下方全局连接设置切换）。</span>
                 </div>
             ` : ''}
             ${chatProfile ? `
@@ -145,21 +164,52 @@ export function createApiTab(app) {
                         </select>
                     </div>
                 ` : ''}
-            ` : '<div class="wc-muted">暂无对话接口，请在下方「高级接口设置」中新建。</div>'}
+                <details class="wc-disclosure" id="wc-chat-adv-details" ${openChatAdvanced ? 'open' : ''}>
+                    <summary>当前接口别名与高级参数（温度 / Max Tokens / 超时 / 重试）</summary>
+                    <div class="wc-disclosure-body">
+                        <div class="wc-grid-2">
+                            <label class="wc-field">
+                                <span class="wc-label">接口别名</span>
+                                <input class="wc-input" id="wc-chat-name" value="${esc(chatProfile.name)}" />
+                            </label>
+                            <label class="wc-field">
+                                <span class="wc-label">Temperature / Max Tokens</span>
+                                <div class="wc-row-nowrap">
+                                    <input class="wc-input" id="wc-chat-temp" type="number" step="0.05" min="0" max="2" value="${chatProfile.temperature ?? 0.2}" style="max-width:90px;" />
+                                    <input class="wc-input" id="wc-chat-maxtok" type="number" step="256" min="256" value="${chatProfile.maxTokens ?? 8192}" />
+                                </div>
+                            </label>
+                        </div>
+                        <div class="wc-grid-3">
+                            <label class="wc-field">
+                                <span class="wc-label">超时 (ms)</span>
+                                <input class="wc-input" id="wc-chat-timeout" type="number" step="5000" min="5000" value="${chatProfile.timeoutMs ?? 90000}" />
+                            </label>
+                            <label class="wc-field">
+                                <span class="wc-label">失败重试次数</span>
+                                <input class="wc-input" id="wc-chat-retries" type="number" min="0" max="5" value="${chatProfile.retries ?? 2}" />
+                            </label>
+                            <label class="wc-field">
+                                <span class="wc-label">并发度</span>
+                                <input class="wc-input" id="wc-chat-conc" type="number" min="1" max="3" value="${chatProfile.concurrency ?? 1}" />
+                            </label>
+                        </div>
+                    </div>
+                </details>
+            ` : '<div class="wc-muted">暂无对话接口，请点击上方「新建接口」。</div>'}
         `;
 
         const collectChatForm = async () => {
             if (!chatProfile) return null;
-            const advSecEl = container.querySelector('#wc-api-advanced-sec');
-            const name = advSecEl?.querySelector('#wc-chat-name')?.value?.trim() || chatProfile.name || '默认接口';
+            const name = mainSec.querySelector('#wc-chat-name')?.value?.trim() || chatProfile.name || '默认接口';
             const baseUrl = mainSec.querySelector('#wc-chat-url').value.trim();
             const key = mainSec.querySelector('#wc-chat-key').value.trim();
             const model = mainSec.querySelector('#wc-chat-model').value.trim();
-            const temperature = Number(advSecEl?.querySelector('#wc-chat-temp')?.value ?? chatProfile.temperature ?? 0.2);
-            const maxTokens = Math.max(256, Number(advSecEl?.querySelector('#wc-chat-maxtok')?.value ?? chatProfile.maxTokens ?? 8192));
-            const timeoutMs = Math.max(5000, Number(advSecEl?.querySelector('#wc-chat-timeout')?.value ?? chatProfile.timeoutMs ?? 90000));
-            const retries = Math.max(0, Number(advSecEl?.querySelector('#wc-chat-retries')?.value ?? chatProfile.retries ?? 2));
-            const concurrency = Math.max(1, Number(advSecEl?.querySelector('#wc-chat-conc')?.value ?? chatProfile.concurrency ?? 1));
+            const temperature = Number(mainSec.querySelector('#wc-chat-temp')?.value ?? chatProfile.temperature ?? 0.2);
+            const maxTokens = Math.max(256, Number(mainSec.querySelector('#wc-chat-maxtok')?.value ?? chatProfile.maxTokens ?? 8192));
+            const timeoutMs = Math.max(5000, Number(mainSec.querySelector('#wc-chat-timeout')?.value ?? chatProfile.timeoutMs ?? 90000));
+            const retries = Math.max(0, Number(mainSec.querySelector('#wc-chat-retries')?.value ?? chatProfile.retries ?? 2));
+            const concurrency = Math.max(1, Number(mainSec.querySelector('#wc-chat-conc')?.value ?? chatProfile.concurrency ?? 1));
             await app.settingsStore.update((draft) => {
                 const target = draft.api.profiles.find((p) => p.id === chatProfile.id);
                 if (target) {
@@ -171,6 +221,58 @@ export function createApiTab(app) {
             app.syncStatus();
             return { name, baseUrl, key, model, timeoutMs };
         };
+
+        mainSec.querySelector('#wc-chat-adv-details')?.addEventListener('toggle', (e) => {
+            openChatAdvanced = e.target.open;
+        });
+        mainSec.querySelector('#wc-chat-profile-select')?.addEventListener('change', (e) => {
+            selectedChatId = e.target.value;
+            chatTestStatus = null;
+            chatModelFilter = '';
+            renderApi(container);
+        });
+        mainSec.querySelector('#wc-new-chat-profile-btn')?.addEventListener('click', async () => {
+            const newId = generateId('prof');
+            await app.settingsStore.update((draft) => {
+                const cnt = draft.api.profiles.filter((p) => classifyApiProfile(p, draft.api.activeProfiles) === 'chat').length;
+                draft.api.profiles.push({
+                    id: newId,
+                    kind: 'chat',
+                    name: `对话接口 ${cnt + 1}`,
+                    baseUrl: 'https://api.openai.com/v1',
+                    model: '',
+                    cachedModels: [],
+                    temperature: 0.2,
+                    maxTokens: 8192,
+                    timeoutMs: 90000,
+                    retries: 2,
+                    concurrency: 1
+                });
+                return draft;
+            });
+            selectedChatId = newId;
+            chatTestStatus = null;
+            showToast('已新建对话接口，可直接在本卡片填写地址与模型并保存');
+            renderApi(container);
+        });
+        mainSec.querySelector('#wc-del-chat-profile-btn')?.addEventListener('click', async () => {
+            if (!chatProfile || chatProfiles.length <= 1) return;
+            if (!window.confirm(`确认删除对话接口「${chatProfile.name}」？`)) return;
+            await app.settingsStore.update((draft) => {
+                draft.api.profiles = draft.api.profiles.filter((p) => p.id !== chatProfile.id);
+                const rem = draft.api.profiles.filter((p) => classifyApiProfile(p, draft.api.activeProfiles) === 'chat');
+                const fallbackId = rem[0]?.id || '';
+                if (draft.api.activeProfiles.extract === chatProfile.id) draft.api.activeProfiles.extract = fallbackId;
+                if (draft.api.activeProfiles.polish === chatProfile.id) draft.api.activeProfiles.polish = fallbackId;
+                if (draft.api.activeProfiles.decision === chatProfile.id) draft.api.activeProfiles.decision = '';
+                return draft;
+            });
+            await app.settingsStore.deleteApiKey(chatProfile.id);
+            selectedChatId = '';
+            chatTestStatus = null;
+            showToast('已删除对话接口');
+            renderApi(container);
+        });
 
         mainSec.querySelector('#wc-toggle-chat-key')?.addEventListener('click', (ev) => {
             showChatKey = !showChatKey;
@@ -709,14 +811,14 @@ export function createApiTab(app) {
         });
         container.appendChild(decSec);
 
-        // ==================== 4. 高级接口设置（全部折叠，留给折腾党） ====================
+        // ==================== 4. 全局连接方式、任务分工与配置备份（不再与卡片 1 跨区耦合） ====================
         const advSec = document.createElement('section');
         advSec.className = 'wc-section';
         advSec.id = 'wc-api-advanced-sec';
         advSec.innerHTML = `
             <details class="wc-disclosure" id="wc-api-adv-details" ${openAdvancedPanel ? 'open' : ''}>
                 <summary>
-                    <span>高级接口设置（连接方式、多接口切换、超时并发与配置备份）</span>
+                    <span>全局连接方式、任务分工与配置备份</span>
                     <span class="wc-tag" style="margin-left:auto;">${esc(connModeLabel)} · ${chatProfiles.length} 个对话接口</span>
                 </summary>
                 <div class="wc-disclosure-body">
@@ -738,47 +840,8 @@ export function createApiTab(app) {
                         <input type="checkbox" id="wc-st-proxy" ${settings.api.useStProxy ? 'checked' : ''} />
                         <span>经酒馆后端 /proxy 转发请求（手机跨域报错时开启）</span>
                     </label>
-                    <hr style="border:none;border-top:1px solid var(--wc-border);margin:6px 0;" />
-                    <div class="wc-row" style="justify-content:space-between;">
-                        <div class="wc-row" style="gap:6px;">
-                            <span class="wc-label" style="margin:0;">当前编辑对话接口</span>
-                            <select class="wc-select" id="wc-chat-profile-select" style="width:auto;min-width:160px;">
-                                ${chatProfiles.map((p) => `<option value="${esc(p.id)}" ${p.id === chatProfile?.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
-                            </select>
-                        </div>
-                        <div class="wc-row" style="gap:6px;">
-                            <button type="button" class="wc-btn wc-btn-sm" id="wc-new-chat-profile-btn">新建对话接口</button>
-                            <button type="button" class="wc-btn wc-btn-sm wc-btn-danger" id="wc-del-chat-profile-btn" ${chatProfiles.length <= 1 ? 'disabled' : ''}>删除</button>
-                        </div>
-                    </div>
-                    ${chatProfile ? `
-                        <div class="wc-grid-2">
-                            <label class="wc-field">
-                                <span class="wc-label">接口别名</span>
-                                <input class="wc-input" id="wc-chat-name" value="${esc(chatProfile.name)}" />
-                            </label>
-                            <label class="wc-field">
-                                <span class="wc-label">Temperature / Max Tokens</span>
-                                <div class="wc-row-nowrap">
-                                    <input class="wc-input" id="wc-chat-temp" type="number" step="0.05" min="0" max="2" value="${chatProfile.temperature ?? 0.2}" style="max-width:90px;" />
-                                    <input class="wc-input" id="wc-chat-maxtok" type="number" step="256" min="256" value="${chatProfile.maxTokens ?? 8192}" />
-                                </div>
-                            </label>
-                        </div>
-                        <div class="wc-grid-3">
-                            <label class="wc-field">
-                                <span class="wc-label">超时 (ms)</span>
-                                <input class="wc-input" id="wc-chat-timeout" type="number" step="5000" min="5000" value="${chatProfile.timeoutMs ?? 90000}" />
-                            </label>
-                            <label class="wc-field">
-                                <span class="wc-label">失败重试次数</span>
-                                <input class="wc-input" id="wc-chat-retries" type="number" min="0" max="5" value="${chatProfile.retries ?? 2}" />
-                            </label>
-                            <label class="wc-field">
-                                <span class="wc-label">并发度</span>
-                                <input class="wc-input" id="wc-chat-conc" type="number" min="1" max="3" value="${chatProfile.concurrency ?? 1}" />
-                            </label>
-                        </div>
+                    ${chatProfiles.length > 0 ? `
+                        <hr style="border:none;border-top:1px solid var(--wc-border);margin:6px 0;" />
                         <div class="wc-grid-2">
                             <label class="wc-field">
                                 <span class="wc-label">日常结构化抽取绑定</span>
@@ -821,50 +884,6 @@ export function createApiTab(app) {
         });
         advSec.querySelector('#wc-st-proxy')?.addEventListener('change', (e) => {
             app.settingsStore.setPath('api.useStProxy', e.target.checked);
-        });
-        advSec.querySelector('#wc-chat-profile-select')?.addEventListener('change', (e) => {
-            selectedChatId = e.target.value;
-            chatTestStatus = null;
-            renderApi(container);
-        });
-        advSec.querySelector('#wc-new-chat-profile-btn')?.addEventListener('click', async () => {
-            const newId = generateId('prof');
-            await app.settingsStore.update((draft) => {
-                const cnt = draft.api.profiles.filter((p) => classifyApiProfile(p, draft.api.activeProfiles) === 'chat').length;
-                draft.api.profiles.push({
-                    id: newId,
-                    kind: 'chat',
-                    name: `对话接口 ${cnt + 1}`,
-                    baseUrl: 'https://api.openai.com/v1',
-                    model: '',
-                    cachedModels: [],
-                    temperature: 0.2,
-                    maxTokens: 8192,
-                    timeoutMs: 90000,
-                    retries: 2,
-                    concurrency: 1
-                });
-                return draft;
-            });
-            selectedChatId = newId;
-            showToast('已新建对话接口，可在顶部填入地址与模型');
-            renderApi(container);
-        });
-        advSec.querySelector('#wc-del-chat-profile-btn')?.addEventListener('click', async () => {
-            if (!chatProfile || chatProfiles.length <= 1) return;
-            if (!window.confirm(`确认删除对话接口「${chatProfile.name}」？`)) return;
-            await app.settingsStore.update((draft) => {
-                draft.api.profiles = draft.api.profiles.filter((p) => p.id !== chatProfile.id);
-                const rem = draft.api.profiles.filter((p) => classifyApiProfile(p, draft.api.activeProfiles) === 'chat');
-                const fallbackId = rem[0]?.id || '';
-                if (draft.api.activeProfiles.extract === chatProfile.id) draft.api.activeProfiles.extract = fallbackId;
-                if (draft.api.activeProfiles.polish === chatProfile.id) draft.api.activeProfiles.polish = fallbackId;
-                if (draft.api.activeProfiles.decision === chatProfile.id) draft.api.activeProfiles.decision = '';
-                return draft;
-            });
-            await app.settingsStore.deleteApiKey(chatProfile.id);
-            selectedChatId = '';
-            renderApi(container);
         });
         advSec.querySelector('#wc-bind-extract')?.addEventListener('change', (e) => app.settingsStore.setPath('api.activeProfiles.extract', e.target.value));
         advSec.querySelector('#wc-bind-polish')?.addEventListener('change', (e) => app.settingsStore.setPath('api.activeProfiles.polish', e.target.value));

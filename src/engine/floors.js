@@ -21,9 +21,68 @@ export function isCompilableMessage(msg) {
     return true;
 }
 
-// 全部楼层数（数组位置口径，compiledThrough 与批次区间都用这个口径）
+// 全部楼层数（数组位置口径，当前聊天实有条数）
 export function totalFloors(messages) {
     return Array.isArray(messages) ? messages.length : 0;
+}
+
+export function normalizeFloorOffset(offset = 0) {
+    return Math.max(0, Math.floor(Number(offset) || 0));
+}
+
+// 统一坐标系边界：隔离「酒馆当前聊天数组下标（0-based）」与「Wiki 逻辑楼层（1-based，可叠加搬家前史偏移）」。
+// 所有领域层只认逻辑楼层 wikiFloor；宿主数组访问统一经本对象转换，杜绝散落加减法。
+export function createFloorSpace(floorOffset = 0) {
+    const offset = normalizeFloorOffset(floorOffset);
+    return Object.freeze({
+        offset,
+        toWikiFloor(chatIndex) {
+            const idx = Math.floor(Number(chatIndex));
+            return idx >= 0 ? offset + idx + 1 : 0;
+        },
+        toChatIndex(wikiFloor) {
+            const wf = Math.floor(Number(wikiFloor) || 0);
+            if (wf <= offset) return null;
+            return wf - offset - 1;
+        },
+        localFloorToWikiFloor(localFloor) {
+            const lf = Math.max(0, Math.floor(Number(localFloor) || 0));
+            return offset + lf;
+        },
+        wikiFloorToLocalFloor(wikiFloor) {
+            const wf = Math.max(0, Math.floor(Number(wikiFloor) || 0));
+            return Math.max(0, wf - offset);
+        },
+        getLiveBounds(messages) {
+            const liveCount = Array.isArray(messages) ? messages.length : 0;
+            return {
+                offset,
+                liveCount,
+                minLiveWikiFloor: liveCount > 0 ? offset + 1 : offset,
+                maxLiveWikiFloor: offset + liveCount
+            };
+        },
+        locateLiveMessage(messages, wikiFloor) {
+            const wf = Math.floor(Number(wikiFloor) || 0);
+            const msgs = Array.isArray(messages) ? messages : [];
+            if (wf <= 0) return { kind: 'out_of_range', chatIndex: -1, msg: null };
+            if (wf <= offset) return { kind: 'archived', chatIndex: -1, msg: null };
+            const idx = wf - offset - 1;
+            if (idx < 0 || idx >= msgs.length) return { kind: 'out_of_range', chatIndex: idx, msg: null };
+            return { kind: 'live', chatIndex: idx, msg: msgs[idx] || null };
+        },
+        sliceLiveByWikiRange(messages, startWikiFloor, endWikiFloor) {
+            const msgs = Array.isArray(messages) ? messages : [];
+            const s = Math.max(offset + 1, Math.floor(Number(startWikiFloor) || 1));
+            const e = Math.min(offset + msgs.length, Math.floor(Number(endWikiFloor) || 0));
+            const out = [];
+            for (let wf = s; wf <= e; wf++) {
+                const idx = wf - offset - 1;
+                out.push({ wikiFloor: wf, chatIndex: idx, msg: msgs[idx] });
+            }
+            return out;
+        }
+    });
 }
 
 // 可编译楼层数（仅用于展示/预扫统计，不参与 compiledThrough 计算）
@@ -33,12 +92,14 @@ export function countCompilableFloors(messages) {
 }
 
 // 计算需要自动隐藏（/hide）的连续 0-based 索引区间：
-// - 只隐藏已入库楼层中超出最近 overlap 缓冲的部分（hideThrough = min(compiledThrough, total) - overlap），
+// - 只隐藏当前聊天已入库楼层中超出最近 overlap 缓冲的部分，搬家前史区间自动排除，
 // - 自动跳过已经隐藏（is_system === true）的楼层，合并为紧凑连续段避免重复操作。
-export function computeAutoHideRanges(messages, { compiledThrough = 0, overlap = 4 } = {}) {
+export function computeAutoHideRanges(messages, { compiledThrough = 0, overlap = 4, floorOffset = 0 } = {}) {
     const msgs = Array.isArray(messages) ? messages : [];
     const safeOverlap = Math.max(0, Number(overlap) || 0);
-    const maxCompiled = Math.min(msgs.length, Math.max(0, Number(compiledThrough) || 0));
+    const fs = createFloorSpace(floorOffset);
+    const localCompiled = fs.wikiFloorToLocalFloor(compiledThrough);
+    const maxCompiled = Math.min(msgs.length, localCompiled);
     const hideThroughFloor = Math.max(0, Math.min(maxCompiled - safeOverlap, msgs.length - safeOverlap));
 
     const ranges = [];
@@ -152,122 +213,134 @@ function fnv1aHex(str) {
     return h.toString(16).padStart(8, '0');
 }
 
-export function computeFloorBoundaryAnchor(messages, compiledThrough = 0) {
-    const floor = Math.floor(Number(compiledThrough) || 0);
-    if (!Array.isArray(messages) || floor <= 0 || floor > messages.length) return null;
-    const msg = messages[floor - 1];
-    if (!msg || typeof msg !== 'object') return null;
-    const sigOf = (f) => {
-        const m = messages[f - 1];
-        if (!m || typeof m !== 'object') return '';
-        const name = String(m.name || '').trim();
-        const sendDate = String(m.send_date ?? '').trim();
-        const headText = String(m.mes ?? m.content ?? '').replace(/\s+/g, ' ').trim().slice(0, 80);
-        return fnv1aHex(`${name}|${sendDate}|${headText}`);
-    };
-    const sig = sigOf(floor);
-    // 额外采样稀疏检查点指纹（每 20 楼采样一次，上限 24 个），用于精准判断删楼/分支的真实分叉楼层
-    const step = Math.max(20, Math.ceil(floor / 24));
-    const checkpoints = [];
-    for (let f = step; f < floor; f += step) {
-        const cs = sigOf(f);
-        if (cs) checkpoints.push({ floor: f, sig: cs });
-    }
-    checkpoints.push({ floor, sig });
-    return { floor, sig, checkpoints };
+function computeFloorSigAt(messages, chatIndex) {
+    const m = Array.isArray(messages) ? messages[chatIndex] : null;
+    if (!m || typeof m !== 'object') return '';
+    const name = String(m.name || '').trim();
+    const sendDate = String(m.send_date ?? '').trim();
+    const headText = String(m.mes ?? m.content ?? '').replace(/\s+/g, ' ').trim().slice(0, 80);
+    return fnv1aHex(`${name}|${sendDate}|${headText}`);
 }
 
-export function detectFloorShift(messages, boundaryAnchor, compiledThrough = 0) {
+export function computeFloorBoundaryAnchor(messages, compiledThrough = 0, floorOffset = 0) {
+    const fs = createFloorSpace(floorOffset);
+    const localThrough = fs.wikiFloorToLocalFloor(compiledThrough);
+    if (!Array.isArray(messages) || localThrough <= 0 || localThrough > messages.length) return null;
+    const msg = messages[localThrough - 1];
+    if (!msg || typeof msg !== 'object') return null;
+
+    const floor = fs.localFloorToWikiFloor(localThrough);
+    const sig = computeFloorSigAt(messages, localThrough - 1);
+    // 额外采样稀疏检查点指纹（每 20 楼采样一次，上限 24 个），用于精准判断删楼/分支的真实分叉楼层
+    const step = Math.max(20, Math.ceil(localThrough / 24));
+    const checkpoints = [];
+    for (let lf = step; lf < localThrough; lf += step) {
+        const cs = computeFloorSigAt(messages, lf - 1);
+        if (cs) checkpoints.push({ floor: fs.localFloorToWikiFloor(lf), sig: cs });
+    }
+    checkpoints.push({ floor, sig });
+    return { floor, offset: fs.offset, sig, checkpoints };
+}
+
+export function detectFloorShift(messages, boundaryAnchor, compiledThrough = 0, floorOffset = 0) {
     const msgs = Array.isArray(messages) ? messages : [];
+    const fs = createFloorSpace(floorOffset);
     const expectedFloor = Math.max(
         Math.floor(Number(boundaryAnchor?.floor) || 0),
         Math.floor(Number(compiledThrough) || 0)
     );
-    if (expectedFloor <= 0) {
-        return { shifted: false, expectedFloor: 0, currentTotal: msgs.length, safeFloor: 0, reason: '' };
+    const expectedLocalFloor = fs.wikiFloorToLocalFloor(expectedFloor);
+    const liveTotalWikiFloor = fs.localFloorToWikiFloor(msgs.length);
+
+    if (expectedLocalFloor <= 0) {
+        return { shifted: false, expectedFloor, currentTotal: liveTotalWikiFloor, safeFloor: expectedFloor, reason: '' };
     }
-    const sigOf = (f) => {
-        const m = msgs[f - 1];
-        if (!m || typeof m !== 'object') return '';
-        const name = String(m.name || '').trim();
-        const sendDate = String(m.send_date ?? '').trim();
-        const headText = String(m.mes ?? m.content ?? '').replace(/\s+/g, ' ').trim().slice(0, 80);
-        return fnv1aHex(`${name}|${sendDate}|${headText}`);
-    };
     const checkpoints = Array.isArray(boundaryAnchor?.checkpoints) && boundaryAnchor.checkpoints.length
         ? boundaryAnchor.checkpoints
         : (boundaryAnchor?.floor > 0 && boundaryAnchor?.sig ? [{ floor: boundaryAnchor.floor, sig: boundaryAnchor.sig }] : []);
 
-    // 计算当前聊天仍完全吻合的最高检查点安全水位线
-    let lastMatchedCheckpoint = 0;
-    let firstMismatchFloor = 0;
+    // 计算当前聊天仍完全吻合的最高检查点安全水位线（区分「末尾删楼超出长度」与「现存楼层内容指纹真正失配」）
+    let lastMatchedLocal = 0;
+    let firstContentMismatchFloor = 0;
     for (const cp of checkpoints) {
-        if (cp.floor > msgs.length) {
-            if (!firstMismatchFloor) firstMismatchFloor = msgs.length + 1;
+        const cpLocal = fs.wikiFloorToLocalFloor(cp.floor);
+        if (cpLocal <= 0) continue;
+        if (cpLocal > msgs.length) {
             break;
         }
-        if (sigOf(cp.floor) === cp.sig) {
-            lastMatchedCheckpoint = cp.floor;
+        if (computeFloorSigAt(msgs, cpLocal - 1) === cp.sig) {
+            lastMatchedLocal = cpLocal;
         } else {
-            if (!firstMismatchFloor) firstMismatchFloor = cp.floor;
+            if (!firstContentMismatchFloor) firstContentMismatchFloor = cp.floor;
             break;
         }
     }
 
-    if (msgs.length < expectedFloor) {
-        const safeFloor = firstMismatchFloor > 0 ? Math.min(msgs.length, lastMatchedCheckpoint || msgs.length) : msgs.length;
+    if (msgs.length < expectedLocalFloor) {
+        // 仅当现存楼层里确实出现内容指纹失配时才退回 lastMatchedLocal（含 0，不 falsy 短路）；纯粹末尾删楼安全水位即为 msgs.length
+        const safeLocal = firstContentMismatchFloor > 0 ? Math.min(msgs.length, lastMatchedLocal) : msgs.length;
         return {
             shifted: true,
             expectedFloor,
-            currentTotal: msgs.length,
-            safeFloor,
-            reason: `当前仅剩 ${msgs.length} 楼，小于已编译进度 F${expectedFloor}`
+            currentTotal: liveTotalWikiFloor,
+            safeFloor: fs.localFloorToWikiFloor(safeLocal),
+            reason: fs.offset > 0
+                ? `当前聊天仅剩 ${msgs.length} 楼（累计 F${liveTotalWikiFloor}），小于已编译进度 F${expectedFloor}`
+                : `当前仅剩 ${msgs.length} 楼，小于已编译进度 F${expectedFloor}`
         };
     }
-    if (firstMismatchFloor > 0) {
+    if (firstContentMismatchFloor > 0) {
         return {
             shifted: true,
             expectedFloor,
-            currentTotal: msgs.length,
-            safeFloor: lastMatchedCheckpoint,
-            reason: `第 F${firstMismatchFloor} 楼内容指纹已变化（可能删除了中间旧楼或切换至平行分支）`
+            currentTotal: liveTotalWikiFloor,
+            safeFloor: fs.localFloorToWikiFloor(lastMatchedLocal),
+            reason: `第 F${firstContentMismatchFloor} 楼内容指纹已变化（可能删除了中间旧楼或切换至平行分支）`
         };
     }
-    return { shifted: false, expectedFloor, currentTotal: msgs.length, safeFloor: expectedFloor, reason: '' };
+    return { shifted: false, expectedFloor, currentTotal: liveTotalWikiFloor, safeFloor: expectedFloor, reason: '' };
 }
 
 /** 根据当前聊天消息与当前 Vault 全部历史 Commit，给出两级对齐计划：有匹配祖先快照走回滚，无备份走按楼精准摘除。 */
 export function planFloorDriftAlignment(messages, headCommit, vaultCommits = []) {
     const msgs = Array.isArray(messages) ? messages : [];
+    const floorOffset = normalizeFloorOffset(headCommit?.floorOffset || 0);
+    const fs = createFloorSpace(floorOffset);
     const compiledThrough = Number(headCommit?.compiledThrough ?? 0);
-    const shift = detectFloorShift(msgs, headCommit?.boundaryAnchor, compiledThrough);
+    const maxLiveWikiFloor = fs.getLiveBounds(msgs).maxLiveWikiFloor;
+    const shift = detectFloorShift(msgs, headCommit?.boundaryAnchor, compiledThrough, floorOffset);
     if (!shift.shifted) {
         return { needed: false, shift, mode: 'none', ancestorCommit: null, safeFloor: compiledThrough };
     }
 
-    // 优先在同 Vault 历史 Commit 中寻找与当前聊天完全吻合的最高进度祖先快照
+    // 优先在同 Vault、同坐标系的历史 Commit 中寻找与当前聊天完全吻合的最高进度祖先快照
     const candidates = (vaultCommits || [])
-        .filter((c) => c && c.commitId !== headCommit?.commitId && Number(c.compiledThrough ?? 0) <= msgs.length)
+        .filter((c) => (
+            c
+            && c.commitId !== headCommit?.commitId
+            && normalizeFloorOffset(c.floorOffset || 0) === floorOffset
+            && Number(c.compiledThrough ?? 0) <= maxLiveWikiFloor
+        ))
         .sort((a, b) => (Number(b.compiledThrough || 0) - Number(a.compiledThrough || 0)) || ((b.timestamp || 0) - (a.timestamp || 0)));
 
     for (const cand of candidates) {
         const cFloor = Number(cand.compiledThrough ?? 0);
-        if (cFloor === 0) {
-            return { needed: true, shift, mode: 'rollback_ancestor', ancestorCommit: cand, safeFloor: 0 };
+        if (fs.wikiFloorToLocalFloor(cFloor) === 0) {
+            return { needed: true, shift, mode: 'rollback_ancestor', ancestorCommit: cand, safeFloor: cFloor };
         }
-        const check = detectFloorShift(msgs, cand.boundaryAnchor, cFloor);
+        const check = detectFloorShift(msgs, cand.boundaryAnchor, cFloor, floorOffset);
         if (!check.shifted) {
             return { needed: true, shift, mode: 'rollback_ancestor', ancestorCommit: cand, safeFloor: cFloor };
         }
     }
 
-    // 所有旧备份均已清空或不匹配：切到按楼层精准摘除兜底方案
+    // 所有旧备份均已清空或不匹配：切到按楼层精准摘除兜底方案（不越界触碰搬家前史）
     return {
         needed: true,
         shift,
         mode: 'purge_no_backup',
         ancestorCommit: null,
-        safeFloor: Math.max(0, Math.min(msgs.length, shift.safeFloor))
+        safeFloor: Math.max(floorOffset, Math.min(maxLiveWikiFloor, shift.safeFloor))
     };
 }
 
@@ -376,12 +449,12 @@ export async function applyUnhideRangesInHost(stContext, rawRanges = []) {
 }
 
 // 在酒馆宿主中把已总结楼层设为隐藏态（兼容 ST 原生 hideChatMessageRange / /hide 命令 / 直接改 is_system + saveChat）
-export async function applyAutoHideInHost(stContext, { compiledThrough = 0, overlap = 4 } = {}) {
+export async function applyAutoHideInHost(stContext, { compiledThrough = 0, overlap = 4, floorOffset = 0 } = {}) {
     if (!stContext || !Array.isArray(stContext.chat) || stContext.chat.length === 0) {
         return { ok: false, hiddenCount: 0, ranges: [], hideThroughFloor: 0, method: 'no-context' };
     }
 
-    const plan = computeAutoHideRanges(stContext.chat, { compiledThrough, overlap });
+    const plan = computeAutoHideRanges(stContext.chat, { compiledThrough, overlap, floorOffset });
     if (plan.hiddenCount === 0) {
         return { ok: true, ...plan, method: 'noop' };
     }

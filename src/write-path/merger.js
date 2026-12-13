@@ -43,8 +43,8 @@ const CATEGORY_DIR = {
     arc: 'wiki/arcs'
 };
 
-// 规范化地点粒度：将“某小学·夜间操场 / 某小学 夜间操场 / 某公寓卧室”等细分子区域归并到一级主地点，防止地点词条爆炸
-const SUB_LOCATION_SUFFIX_RE = /(?:[·•/／\s-]+(?:夜间|白天|清晨|傍晚|深夜)?(?:操场|教室|走廊|楼顶|天台|门口|正门|后门|玄关|客厅|卧室|厨房|浴室|卫生间|厕所|阳台|书房|地下室|地下书库|二楼|二层|一楼|一层|三楼|三层|屋顶|院子|后院|大厅|偏殿|厢房|房间|\d+年\d+班.*))$/;
+// 规范化地点粒度：将“某地点·夜间操场 / 某公寓卧室”等细分子区域归并到一级主地点，防止地点词条爆炸
+const SUB_LOCATION_SUFFIX_RE = /(?:[·•/／\s-]+(?:夜间|白天|清晨|傍晚|深夜)?(?:操场|教室|走廊|楼顶|天台|门口|正门|后门|玄关|客厅|卧室|厨房|浴室|卫生间|厕所|阳台|书房|地下室|二楼|二层|一楼|一层|三楼|三层|屋顶|院子|后院|大厅|偏殿|厢房|房间|\d+年\d+班.*))$/;
 
 function normalizeLocationName(rawName, existingLocationTitles = []) {
     let s = String(rawName || '').trim();
@@ -64,8 +64,8 @@ function normalizeLocationName(rawName, existingLocationTitles = []) {
     if (stripped.length >= 3) {
         return stripped;
     }
-    // 3. 处理无分隔符紧贴的“XX小学四年2班教室 / XX公寓卧室”
-    const tightStripped = s.replace(/(?:四年\d+班.*|教室|操场|卧室|厨房|客厅|玄关|浴室|走廊|卫生间)$/, '').trim();
+    // 3. 处理无分隔符紧贴的细分子区域后缀（如“XX公寓卧室 / XX学校教室”）
+    const tightStripped = s.replace(/(?:\d+年\d+班.*|教室|操场|卧室|厨房|客厅|玄关|浴室|走廊|卫生间)$/, '').trim();
     if (tightStripped.length >= 4) {
         return tightStripped;
     }
@@ -175,16 +175,15 @@ const STATE_FIELD_ALIASES = Object.freeze({
     身份: '状态', identity: '状态', form: '状态', 形态: '状态',
     health: '身体状况', 身体: '身体状况', 体况: '身体状况', 伤情: '身体状况', 健康: '身体状况',
     location: '所在地', 位置: '所在地', 住所: '所在地', 住处: '所在地',
-    goal: '目标', 计划: '目标', 志向: '目标', 报名: '目标', 考试报名: '目标', 研修会: '目标',
-    progress: '进度', 战绩: '进度', 棋力: '进度', 棋力档位: '进度', 棋力升档进度: '进度',
-    升档进度: '进度', 棋力与战绩: '进度', '战绩/升档进度': '进度', 资产: '进度', 资产现金: '进度',
-    赌约: '进度', 暂存约定: '进度', 约定数: '进度',
-    持有牌: '进度', 持有物: '进度', 账册: '进度', 同意书: '进度', 约定: '进度'
+    goal: '目标', 计划: '目标', 志向: '目标', 报名: '目标',
+    progress: '进度', 战绩: '进度', 资产: '进度', 资产现金: '进度', 持有物: '进度', 约定: '进度'
 });
 export function canonicalStateField(field) {
     const raw = String(field || '状态').trim();
     const mapped = STATE_FIELD_ALIASES[raw.toLowerCase()] || STATE_FIELD_ALIASES[raw];
     if (mapped) return mapped;
+    // 通用后缀归口：任何“XX进度 / XX约定”收口到「进度」，避免模型自造碎片键
+    if (/进度$|约定/.test(raw)) return '进度';
     // 含斜杠或过长的临时复合键名统一收口到「状态」，防止新僵尸键蔓延
     if (raw.includes('/') || raw.length > 6) return '状态';
     return raw;
@@ -278,7 +277,7 @@ export async function mergeChangeset({
     let ledgerTouched = Boolean(nextFiles[LOOPS_LEDGER_PATH]);
 
     const loadOrCreateEntity = (rawName, category = 'character', meta = {}) => {
-        const name = resolveName(rawName);
+        const name = resolveName(rawName, category);
         if (!name || isBlacklisted(name)) return null;
         const pid = normalizePageId(name);
         let relPath = pageIdToPath.get(pid);
@@ -366,13 +365,15 @@ export async function mergeChangeset({
         addSourceIfMissing(entry.page, rawRelPath);
     }
 
-    // 2. 处理 events —— 核心代码级防全知推导 & 非事实物理隔离
+    // 2. 处理 events —— 核心代码级防全知推导 & 非事实物理隔离，同步保留纠偏楼层供下游体检一致校验
     const timelineLines = [];
+    const normalizedEvents = [];
     for (const ev of changeset.events || []) {
         const fl = normalizeBatchFloor(ev.floor, floorRange);
         const cite = makeCiteTag(rawRelPath, fl);
         const witnesses = Array.from(new Set((ev.witnesses || []).map(resolveName).filter((n) => n && !isBlacklisted(n))));
         const actors = Array.from(new Set((ev.actors || []).map(resolveName).filter((n) => n && !isBlacklisted(n))));
+        normalizedEvents.push({ ...ev, floor: fl, actors, witnesses });
         const actorSet = new Set(actors);
         const summaryStr = String(ev.summary || '');
 
@@ -421,7 +422,7 @@ export async function mergeChangeset({
     // 3. 处理 entity_ops（精准定位到指定小节并受 🔒 锁保护）
     const riskSignals = [];
     for (const op of changeset.entity_ops || []) {
-        const canonical = resolveName(op.entity);
+        const canonical = resolveName(op.entity, op.category || '');
         if (!canonical || isBlacklisted(canonical)) continue;
         const entry = loadOrCreateEntity(canonical, op.category || 'character', { first_floor: op.floor || floorRange[1] });
         if (!entry) continue;
@@ -891,17 +892,18 @@ export async function mergeChangeset({
         protectedLogs,
         riskSignals,
         changeLog,
-        overBudgetPages
+        overBudgetPages,
+        normalizedChangeset: { ...changeset, events: normalizedEvents }
     };
 }
 
-// 区间重编前的「按楼层清旧」：把引用楼层落在 [startFloor, endFloor] 内的旧事实行
-// 从所有 Wiki 页面中摘除，再由新 changeset 重新写回。
-// 判定只认行内的楼层标记（[F38] / cite 的 #F0038 / [F1-F20 归档]），对不上的行一条不碰，
-// 因此重写一个区间不会误伤其他区间的事实。
-// 例外：归档汇总行（如 [F1-F20 归档]）只有当其楼层范围完全落在重编区间内才删除，
-// 部分重叠时保留（无法拆分汇总行，宁可留旧也不误删别区间的事实）。
-export function purgeFloorRangeFromFiles(files, startFloor, endFloor) {
+// 区间重编与无备份删楼对齐前的「按楼层清旧」：
+// - preserveOverwriteSections=true（区间重编）：只摘除历史追加类小节（已知事实/非事实记录/认知边界/事件年表/幕摘要），
+//   保留「当前状态 / 人际关系 / 秘密 / 未兑现约定」与 loops.json，防止重编跳过状态写回时把旧状态蒸发；
+// - preserveOverwriteSections=false（删楼漂移对齐）：全量清理超界小节与 loops.json。
+const RECOMPILE_OVERWRITE_SECTIONS = new Set(['当前状态', '人际关系', '秘密', '未兑现约定', '未回收伏笔', '已回收伏笔']);
+
+export function purgeFloorRangeFromFiles(files, startFloor, endFloor, { preserveOverwriteSections = false } = {}) {
     const out = { ...files };
     let removed = 0;
     const inRange = (n) => n >= startFloor && n <= endFloor;
@@ -920,6 +922,7 @@ export function purgeFloorRangeFromFiles(files, startFloor, endFloor) {
         const page = parsePageMarkdown(out[relPath]);
         let touched = false;
         for (const sec of page.sections) {
+            if (preserveOverwriteSections && RECOMPILE_OVERWRITE_SECTIONS.has(sec.heading)) continue;
             const lines = String(sec.content || '').split('\n');
             const kept = lines.filter((line) => {
                 if (!line.trim()) return true;
@@ -935,8 +938,8 @@ export function purgeFloorRangeFromFiles(files, startFloor, endFloor) {
         }
         if (touched) out[relPath] = serializePageMarkdown(page);
     }
-    // 同步清理统一待办账本 loops.json 中创建于重编/删除区间的条目（并恢复被误关的旧条目）
-    if (out[LOOPS_LEDGER_PATH]) {
+    // 删楼漂移对齐时同步清理统一待办账本 loops.json；区间重编保护既有账本不蒸发
+    if (!preserveOverwriteSections && out[LOOPS_LEDGER_PATH]) {
         const ledger = loadOrBootstrapLedger(out);
         const ledgerChanged = purgeLedgerFloorRange(ledger, startFloor, endFloor);
         if (ledgerChanged > 0) {

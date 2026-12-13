@@ -22,7 +22,7 @@ import { WorkspaceDialog, showToast } from './src/ui/workspace-dialog.js';
 import { CompileJobQueue } from './src/write-path/job-queue.js';
 import { purgeFloorRangeFromFiles } from './src/write-path/merger.js';
 import { reconcileLedgerWithMarkdownDiff } from './src/engine/loop-ledger.js';
-import { totalFloors } from './src/engine/floors.js';
+import { createFloorSpace, totalFloors } from './src/engine/floors.js';
 
 function getSillyTavernContext() {
     if (typeof window !== 'undefined' && typeof window.SillyTavern?.getContext === 'function') {
@@ -114,6 +114,7 @@ export async function bootstrapWikiCoreApp({
     let needsColdStart = false;
     let chatBindGen = 0; // 切聊代次锁：快速连续切换聊天时丢弃过期绑定，防并发重建 WASM 互踩
     let lastPromptedDriftKey = '';
+    let isPromptingDrift = false;
 
     const app = {
         storage,
@@ -172,7 +173,8 @@ export async function bootstrapWikiCoreApp({
             const settings = settingsStore.get();
             const head = await vcs.getHeadCommit();
             const msgs = getMessages();
-            const validFloors = totalFloors(msgs); // 含 /hide 楼：楼层口径统一为 chat 数组位置
+            const floorSpace = createFloorSpace(head?.floorOffset || 0);
+            const validFloors = floorSpace.getLiveBounds(msgs).maxLiveWikiFloor; // 逻辑坐标系口径，兼容 /hide 与搬家前史偏移
             const compiledThrough = Number(head?.compiledThrough ?? 0);
             const qState = jobQueue.getState();
             const hasApi = await settingsStore.hasConfiguredApi();
@@ -262,11 +264,14 @@ export async function bootstrapWikiCoreApp({
             return res;
         },
         async promptAndAlignFloorDrift({ forcePrompt = false } = {}) {
+            if (isPromptingDrift) return;
+            const myGen = chatBindGen;
+            isPromptingDrift = true;
             try {
                 const msgs = getMessages();
                 if (!msgs.length) return;
                 const plan = await vcs.inspectFloorDrift(msgs);
-                if (!plan.needed) return;
+                if (myGen !== chatBindGen || !plan.needed) return;
                 const driftKey = `${plan.head?.commitId || ''}:${msgs.length}:${plan.safeFloor}`;
                 if (!forcePrompt && driftKey === lastPromptedDriftKey) return;
                 lastPromptedDriftKey = driftKey;
@@ -276,6 +281,7 @@ export async function bootstrapWikiCoreApp({
                     : `检测到已编译楼层发生删楼或分支切换（${plan.shift.reason}）。\n\n未找到可用历史备份，是否按楼层精准摘除 F${plan.safeFloor + 1}–F${oldThrough} 之后的记忆并退回进度到 F${plan.safeFloor}？（注：人物当前状态与关系等覆写槽位建议稍后检查或重编最近一批）`;
                 jobQueue._pushLog(`⚠ ${plan.shift.reason}`);
                 if (typeof window !== 'undefined' && typeof window.confirm === 'function' && window.confirm(msgText)) {
+                    if (myGen !== chatBindGen) return;
                     const res = await vcs.alignToFloorDrift(msgs, { purgeFn: purgeFloorRangeFromFiles });
                     if (res.ok && res.commit) {
                         await persistMetadataPointer(vcs.buildMetadataPointer(res.commit));
@@ -288,7 +294,9 @@ export async function bootstrapWikiCoreApp({
                 } else {
                     showToast(`检测到楼层偏移（${plan.shift.reason}），可随时去时光机回滚或重编区间`, 'warn');
                 }
-            } catch { /* ignore */ }
+            } catch { /* ignore */ } finally {
+                isPromptingDrift = false;
+            }
         }
     };
 

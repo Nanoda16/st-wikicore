@@ -1,6 +1,7 @@
 // 标准 Obsidian Vault .zip 纯前端内存打包导出与导入 Diff 合并（零外部服务、物理剥离 secrets）
 
 import { zipSync, unzipSync, strToU8, strFromU8 } from '../../vendor/fflate.mjs';
+import { normalizeFloorOffset } from '../engine/floors.js';
 import { CORE_META_PATHS, buildCoreMetaPageAst, serializePageMarkdown } from '../engine/markdown-ast.js';
 import {
     LOOPS_LEDGER_PATH,
@@ -179,8 +180,13 @@ function resolveImportedCompiledThrough({ manifest = null, finalFiles = {}, head
     return zipFloor > 0 ? zipFloor : headFloor;
 }
 
-// 导入前预演计算：识别是否「仅 Wiki 包」、默认自动保留当前 HEAD 的 raw/ 原文层与缺失的核心 _meta 文件，并恢复游标与精准 diff
-export async function previewObsidianZipImport(zipBytes, vcs, { preserveExistingRaw = 'auto', preserveMissingMeta = true } = {}) {
+// 导入前预演计算：识别是否「仅 Wiki 包」、支持原聊天恢复与新聊天搬家继承（FloorSpace offset），缓存文件哈希避免二次计算
+export async function previewObsidianZipImport(zipBytes, vcs, {
+    preserveExistingRaw = 'auto',
+    preserveMissingMeta = true,
+    currentChatFloors = null,
+    migrateToNewChat = 'auto'
+} = {}) {
     const { incomingFiles, incomingRawCount, incomingWikiCount, manifest, importMode } = unpackZipForImport(zipBytes);
     const head = await vcs.getHeadCommit();
     const oldTree = head?.tree || {};
@@ -229,13 +235,34 @@ export async function previewObsidianZipImport(zipBytes, vcs, { preserveExisting
         }
     }
 
-    const restoredCompiledThrough = resolveImportedCompiledThrough({
-        manifest,
-        finalFiles,
-        head,
-        importMode,
-        preservedRawCount
-    });
+    const zipFloor = Math.max(
+        Math.max(0, Math.floor(Number(manifest?.compiledThrough) || 0)),
+        inferMaxFloorFromFiles(finalFiles)
+    );
+    const headFloor = Math.max(0, Math.floor(Number(head?.compiledThrough) || 0));
+    const headOffset = normalizeFloorOffset(head?.floorOffset || 0);
+    const safeCurrentFloors = currentChatFloors === null || currentChatFloors === undefined
+        ? null
+        : Math.max(0, Math.floor(Number(currentChatFloors) || 0));
+    // 当前聊天楼数明显小于包内历史进度且当前库尚未开始编译时，判定为「新聊天搬家续写」场景
+    const migrationRecommended = Boolean(
+        zipFloor > 0
+        && safeCurrentFloors !== null
+        && safeCurrentFloors < zipFloor
+        && headFloor <= headOffset
+    );
+    const migrationApplied = migrateToNewChat === true
+        || (migrateToNewChat === 'auto' && migrationRecommended);
+    const appliedFloorOffset = migrationApplied ? zipFloor : headOffset;
+    const restoredCompiledThrough = migrationApplied
+        ? zipFloor
+        : resolveImportedCompiledThrough({
+            manifest,
+            finalFiles,
+            head,
+            importMode,
+            preservedRawCount
+        });
 
     // 若外部在 Obsidian 中编辑了人物页或 foreshadowing.md 而未改动 ZIP 内的 loops.json，
     // 先从包内 loops.json 生成基准投影再对比协调，确保外部 Markdown 编辑不会被旧账本覆盖，而未修改包保持零额外 diff。
@@ -253,8 +280,10 @@ export async function previewObsidianZipImport(zipBytes, vcs, { preserveExisting
     }
 
     const diff = { added: [], modified: [], removed: [] };
+    const fileHashes = {};
     for (const [rel, content] of Object.entries(finalFiles)) {
         const h = sha256HexSync(content);
+        fileHashes[rel] = h;
         if (!oldTree[rel]) diff.added.push(rel);
         else if (oldTree[rel] !== h) diff.modified.push(rel);
     }
@@ -267,6 +296,7 @@ export async function previewObsidianZipImport(zipBytes, vcs, { preserveExisting
     return {
         head,
         finalFiles,
+        fileHashes,
         diff,
         manifest,
         importMode,
@@ -274,21 +304,49 @@ export async function previewObsidianZipImport(zipBytes, vcs, { preserveExisting
         incomingRawCount,
         preservedRawCount,
         preservedMetaPaths,
+        zipFloor,
+        migrationRecommended,
+        migrationApplied,
+        appliedFloorOffset,
         restoredCompiledThrough
     };
 }
 
-// 解包 Obsidian .zip，识别新增/修改/删除文件（仅 Wiki 包默认自动保留 HEAD 现有 raw/ 原文与缺失核心 _meta），走 StagingVault 体检并生成 import Commit
-export async function importObsidianZip(zipBytes, vcs, vaultManager, { preserveExistingRaw = 'auto', preserveMissingMeta = true } = {}) {
-    const preview = await previewObsidianZipImport(zipBytes, vcs, { preserveExistingRaw, preserveMissingMeta });
-    const { head, finalFiles, diff, preservedRawCount, preservedMetaPaths, importMode, restoredCompiledThrough } = preview;
+// 解包 Obsidian .zip，识别新增/修改/删除文件（支持复用预演对象避免二次解压与重复哈希，并自动设置搬家 floorOffset）
+export async function importObsidianZip(zipBytes, vcs, vaultManager, {
+    preserveExistingRaw = 'auto',
+    preserveMissingMeta = true,
+    currentChatFloors = null,
+    migrateToNewChat = 'auto',
+    preview = null
+} = {}) {
+    const resolvedPreview = (preview && preview.finalFiles && typeof preview.finalFiles === 'object')
+        ? preview
+        : await previewObsidianZipImport(zipBytes, vcs, {
+            preserveExistingRaw,
+            preserveMissingMeta,
+            currentChatFloors,
+            migrateToNewChat
+        });
+    const {
+        head,
+        finalFiles,
+        fileHashes = {},
+        diff,
+        preservedRawCount,
+        preservedMetaPaths,
+        importMode,
+        migrationApplied = false,
+        appliedFloorOffset = 0,
+        restoredCompiledThrough
+    } = resolvedPreview;
 
     // 影子库体检
     await vaultManager.init();
     const staging = vaultManager.createStagingVault();
     const rawHashes = {};
     for (const [rel, content] of Object.entries(finalFiles)) {
-        if (rel.startsWith('raw/')) rawHashes[rel] = sha256HexSync(content);
+        if (rel.startsWith('raw/')) rawHashes[rel] = fileHashes[rel] || sha256HexSync(content);
     }
     vaultManager.loadFilesIntoVault(staging, finalFiles, rawHashes);
     const lintReport = staging.runLint(true);
@@ -298,6 +356,7 @@ export async function importObsidianZip(zipBytes, vcs, vaultManager, { preserveE
         : (head?.floorRange || [0, 0]);
 
     const summaryExtras = [];
+    if (migrationApplied && appliedFloorOffset > 0) summaryExtras.push(`搬家继承前史 F1–F${appliedFloorOffset}`);
     if (preservedRawCount) summaryExtras.push(`保留原 raw ${preservedRawCount} 份`);
     if (preservedMetaPaths.length) summaryExtras.push(`保留核心 _meta ${preservedMetaPaths.length} 份`);
     if (restoredCompiledThrough > 0) summaryExtras.push(`进度 F${restoredCompiledThrough}`);
@@ -308,11 +367,23 @@ export async function importObsidianZip(zipBytes, vcs, vaultManager, { preserveE
         filesMap: finalFiles,
         floorRange,
         compiledThrough: restoredCompiledThrough,
+        floorOffset: appliedFloorOffset,
         source: 'import',
-        summary: `Obsidian ZIP 导入（+${diff.added.length} / ~${diff.modified.length} / -${diff.removed.length}${summaryExtras.length ? `，${summaryExtras.join('，')}` : ''}）`,
+        summary: `百科 ZIP 导入（+${diff.added.length} / ~${diff.modified.length} / -${diff.removed.length}${summaryExtras.length ? `，${summaryExtras.join('，')}` : ''}）`,
         stagingVault: staging,
         activate: true
     });
 
-    return { commit, finalFiles, diff, lintReport, preservedRawCount, preservedMetaPaths, importMode, restoredCompiledThrough };
+    return {
+        commit,
+        finalFiles,
+        diff,
+        lintReport,
+        preservedRawCount,
+        preservedMetaPaths,
+        importMode,
+        migrationApplied,
+        appliedFloorOffset,
+        restoredCompiledThrough
+    };
 }

@@ -11,7 +11,7 @@ import {
     startColdStartWizard
 } from '../migrate/cold-start.js';
 import { showToast } from './workspace-dialog.js';
-import { totalFloors } from '../engine/floors.js';
+import { createFloorSpace } from '../engine/floors.js';
 import { resolveAutoHideKeepFloors } from '../config/defaults.js';
 
 function esc(s) {
@@ -49,7 +49,8 @@ export function createRunnerTab(app) {
         if (mySeq !== renderSeq) return;
         const qState = app.jobQueue.getState();
         const messages = app.getMessages();
-        const validFloors = totalFloors(messages);
+        const floorSpace = createFloorSpace(head?.floorOffset || 0);
+        const validFloors = floorSpace.getLiveBounds(messages).maxLiveWikiFloor;
         const compiledThrough = Number(head?.compiledThrough ?? 0);
         const backlog = Math.max(0, validFloors - compiledThrough);
         const stats = app.vaultManager.mainVault ? app.vaultManager.mainVault.stats() : { page_count: 0 };
@@ -322,7 +323,7 @@ export function createRunnerTab(app) {
                 </div>
             </div>
             <details class="wc-disclosure" id="wc-adv-details" ${showAdvanced ? 'open' : ''}>
-                <summary>高级调度参数与冷启动</summary>
+                <summary>高级调度参数、后台静默维护与冷启动</summary>
                 <div class="wc-disclosure-body">
                     <div class="wc-grid-3">
                         <label class="wc-field">
@@ -336,6 +337,20 @@ export function createRunnerTab(app) {
                         <label class="wc-field">
                             <span class="wc-label">结卷幕数阈值</span>
                             <input class="wc-input" type="number" id="wc-arc-remind" min="2" value="${settings.runner.arcRemindEpisodes}" />
+                        </label>
+                    </div>
+                    <div class="wc-muted" id="wc-auto-trigger-hint" style="font-size:12px;line-height:1.5;">
+                        自动编译触发门槛：每累计新增满 <strong>${Math.max(2, Number(settings.runner.batchSize) || 10) + Math.max(0, Number(settings.runner.bufferSize) || 0)}</strong> 楼（跨度 ${Math.max(2, Number(settings.runner.batchSize) || 10)} + 缓冲 ${Math.max(0, Number(settings.runner.bufferSize) || 0)}）时编译前 ${Math.max(2, Number(settings.runner.batchSize) || 10)} 楼，下次预计在 <strong>F${compiledThrough + Math.max(2, Number(settings.runner.batchSize) || 10) + Math.max(0, Number(settings.runner.bufferSize) || 0)}</strong> 自动启动。
+                    </div>
+                    <div class="wc-hide-config-box">
+                        <div class="wc-label" style="margin-bottom:2px;">后台静默自动维护（开启后在批次编译完成时顺手执行，会额外消耗副模型额度）</div>
+                        <label class="wc-check-row" style="min-height:34px;">
+                            <input type="checkbox" id="wc-auto-arc-compile" ${settings.runner.autoArcCompile ? 'checked' : ''} />
+                            <span>满卷时后台静默执行整卷归档与宏观伏笔清理</span>
+                        </label>
+                        <label class="wc-check-row" style="min-height:34px;">
+                            <input type="checkbox" id="wc-auto-profile-synth" ${settings.runner.autoProfileSynthesis ? 'checked' : ''} />
+                            <span>人物关系或状态过时时后台静默综合刷新画像</span>
                         </label>
                     </div>
                     <div class="wc-row" style="justify-content:space-between;">
@@ -419,16 +434,35 @@ export function createRunnerTab(app) {
             showColdWizard = !showColdWizard;
             renderRunner(container);
         });
-        const bindNum = (sel, path) => {
-            compileSection.querySelector(sel).addEventListener('change', async (e) => {
-                const v = Math.max(0, Number(e.target.value) || 0);
+        const updateTriggerHint = () => {
+            const hintEl = compileSection.querySelector('#wc-auto-trigger-hint');
+            if (!hintEl) return;
+            const n = Math.max(2, Number(compileSection.querySelector('#wc-batch-size')?.value) || 2);
+            const b = Math.max(0, Number(compileSection.querySelector('#wc-buffer-size')?.value) || 0);
+            hintEl.innerHTML = `自动编译触发门槛：每累计新增满 <strong>${n + b}</strong> 楼（跨度 ${n} + 缓冲 ${b}）时编译前 ${n} 楼，下次预计在 <strong>F${compiledThrough + n + b}</strong> 自动启动。`;
+        };
+        const bindNum = (sel, path, minVal = 0) => {
+            const input = compileSection.querySelector(sel);
+            input?.addEventListener('input', updateTriggerHint);
+            input?.addEventListener('change', async (e) => {
+                const v = Math.max(minVal, Math.floor(Number(e.target.value) || minVal));
+                e.target.value = String(v);
+                updateTriggerHint();
                 await app.settingsStore.setPath(path, v);
                 showToast('参数已保存');
             });
         };
-        bindNum('#wc-batch-size', 'runner.batchSize');
-        bindNum('#wc-buffer-size', 'runner.bufferSize');
-        bindNum('#wc-arc-remind', 'runner.arcRemindEpisodes');
+        bindNum('#wc-batch-size', 'runner.batchSize', 2);
+        bindNum('#wc-buffer-size', 'runner.bufferSize', 0);
+        bindNum('#wc-arc-remind', 'runner.arcRemindEpisodes', 2);
+        compileSection.querySelector('#wc-auto-arc-compile')?.addEventListener('change', async (e) => {
+            await app.settingsStore.setPath('runner.autoArcCompile', e.target.checked);
+            showToast(e.target.checked ? '已开启：满卷时后台静默整卷归档' : '已关闭：整卷归档改为手动触发');
+        });
+        compileSection.querySelector('#wc-auto-profile-synth')?.addEventListener('change', async (e) => {
+            await app.settingsStore.setPath('runner.autoProfileSynthesis', e.target.checked);
+            showToast(e.target.checked ? '已开启：角色过时时后台静默刷新画像' : '已关闭：人物画像改为手动刷新');
+        });
         compileSection.querySelector('#wc-auto-hide-compiled').addEventListener('change', async (e) => {
             await app.settingsStore.setPath('runner.autoHideCompiledFloors', e.target.checked);
             showToast(e.target.checked ? '已开启：总结入库后自动隐藏已编译楼层' : '已关闭：编译后不再自动隐藏楼层');

@@ -2,7 +2,7 @@
 
 import { DEFAULT_PROMPTS, DEFAULT_STRIP_TAGS, LOCKED_EXTRACTION_SCHEMA, resolveExtractDetailPreset } from '../config/defaults.js';
 import { hash8 } from '../storage/mini-vcs.js';
-import { isCompilableMessage } from '../engine/floors.js';
+import { createFloorSpace, isCompilableMessage } from '../engine/floors.js';
 import { loadOrBootstrapLedger, selectLoopsForAudit } from '../engine/loop-ledger.js';
 import { parsePageMarkdown, parseSectionBullets } from '../engine/markdown-ast.js';
 import { composeMessagesWithStPreset } from './st-preset-bridge.js';
@@ -61,9 +61,14 @@ export function sanitizeRpMessageForCompile(rawText, { maxCharsPerFloor = 3600, 
         const pattern = clean.endsWith('*')
             ? `${escapeRegExp(clean.slice(0, -1))}[a-zA-Z0-9_-]*`
             : escapeRegExp(clean);
-        // 先剥离成对闭合块（支持未闭合残留到文末的 think 标签）
+        // 先剥离成对闭合块
         const pairRe = new RegExp(`<(${pattern})\\b[^>]*>[\\s\\S]*?<\\/\\1>`, 'gi');
         s = s.replace(pairRe, '');
+        // 对思考链类标签（think/thinking/thought 等），若出现未闭合开标签则一并截去到文末，防止思考正文泄漏进抽取输入
+        if (/^think/i.test(clean) || /^thought/i.test(clean)) {
+            const unclosedRe = new RegExp(`<(${pattern})\\b[^>]*>[\\s\\S]*$`, 'gi');
+            s = s.replace(unclosedRe, '');
+        }
         // 再剥离自闭合标签，如 <StatusPlaceHolderImpl/>
         const selfCloseRe = new RegExp(`<${pattern}\\b[^>]*\\/?>`, 'gi');
         s = s.replace(selfCloseRe, '');
@@ -83,20 +88,21 @@ export function sanitizeRpMessageForCompile(rawText, { maxCharsPerFloor = 3600, 
     return s;
 }
 
-// Step 0：将选定楼层切片序列化为只读 raw/chats/fXXXX-YYYY.md
-export function formatRawBatchMarkdown(messages, startFloor, endFloor, { sanitize = false, stripTags = DEFAULT_STRIP_TAGS } = {}) {
+// Step 0：将选定逻辑楼层区间切片序列化为只读 raw/chats/fXXXX-YYYY.md（通过 FloorSpace 映射当前聊天数组下标）
+export function formatRawBatchMarkdown(messages, startFloor, endFloor, { sanitize = false, stripTags = DEFAULT_STRIP_TAGS, floorOffset = 0 } = {}) {
     const lines = [
         `# Raw Chat Slice ${makeBatchId(startFloor, endFloor)}`,
         ''
     ];
-    for (let floor = startFloor; floor <= endFloor; floor++) {
-        const msg = messages[floor - 1]; // 1-based 楼层号对应 0-based 数组下标
+    const fs = createFloorSpace(floorOffset);
+    const slice = fs.sliceLiveByWikiRange(messages, startFloor, endFloor);
+    for (const { wikiFloor, msg } of slice) {
         if (!isCompilableMessage(msg)) continue; // /hide 楼（is_system）也是正常对话，必须编译；只跳过空消息与酒馆注释
         const speaker = String(msg.name || (msg.is_user ? '主角' : '角色')).trim();
         const uid = computeMessageUid(msg);
         const rawBody = String(msg.mes || msg.content || '').trim();
         const body = sanitize ? sanitizeRpMessageForCompile(rawBody, { stripTags }) : rawBody;
-        lines.push(`## F${padFloor(floor)} | ${speaker} | ${uid}`);
+        lines.push(`## F${padFloor(wikiFloor)} | ${speaker} | ${uid}`);
         lines.push(body);
         lines.push('');
     }
@@ -428,20 +434,22 @@ export function parseAndValidateChangeset(rawText, fallbackBatchId = '') {
             }))
         : [];
 
+    const fsBatchStamp = Date.now().toString(36).slice(-4);
     const foreshadowing_ops = Array.isArray(obj.foreshadowing_ops)
         ? obj.foreshadowing_ops
             .filter((f) => f && typeof f === 'object' && (f.text || f.id))
-            .map((f) => {
+            .map((f, idx) => {
                 const rawOp = String(f.op || 'open').trim().toLowerCase();
                 const normOp = /^(expire|expired|abandoned|abandon|cancel|cancelled|invalid|obsolete|dropped|void|已作废|已失效|作废|失效|取消)$/.test(rawOp)
                     ? 'expire'
                     : (/^(resolve|resolved|fulfilled|fulfill|close|closed|done|complete|completed|settled|已回收|已完成|已兑现|已解决|回收|兑现|完成)$/.test(rawOp)
                         ? 'resolve'
                         : 'open');
-                const cleanId = String(f.id || `fs-${Date.now().toString(36).slice(-4)}`).trim().replace(/^\[+|\]+$/g, '');
+                const fallbackId = `fs-${fsBatchStamp}${idx > 0 ? `-${idx}` : ''}`;
+                const cleanId = String(f.id || fallbackId).trim().replace(/^\[+|\]+$/g, '');
                 return {
                     op: normOp,
-                    id: cleanId || `fs-${Date.now().toString(36).slice(-4)}`,
+                    id: cleanId || fallbackId,
                     scope: String(f.scope || '').trim().toLowerCase(),
                     text: String(f.text || '').trim(),
                     floor: Number(f.floor) || 0

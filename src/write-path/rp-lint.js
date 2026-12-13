@@ -7,7 +7,8 @@ export function runRpLint({
     currentFiles = {},
     nextFiles = {},
     changeset = null,
-    maxValidFloor = 0
+    maxValidFloor = 0,
+    canonicalAliases = []
 } = {}) {
     const issues = [];
     const riskSignals = [];
@@ -20,6 +21,7 @@ export function runRpLint({
     const statusById = new Map();
     const titleById = new Map();
     const aliasOwners = new Map(); // lowerAlias -> [{ pageId, title }]
+    const aliasToPageId = new Map(); // lowerName -> pageId
 
     for (const [relPath, content] of Object.entries(nextFiles)) {
         if (!relPath.startsWith('wiki/') || !relPath.endsWith('.md')) continue;
@@ -28,15 +30,28 @@ export function runRpLint({
         const fm = parsed.frontmatter;
         const title = fm.title || pid;
         titleById.set(pid, title);
+        aliasToPageId.set(String(title).trim().toLowerCase(), pid);
         if (fm.status) {
             statusById.set(pid, fm.status.toLowerCase());
         }
-        // 记录所有别名以检测撞车
+        // 记录所有别名以检测撞车与死亡角色别名反查
         for (const a of fm.aliases || []) {
             const key = String(a || '').trim().toLowerCase();
             if (!key) continue;
             if (!aliasOwners.has(key)) aliasOwners.set(key, []);
             aliasOwners.get(key).push({ pageId: pid, title, alias: a });
+            if (!aliasToPageId.has(key)) aliasToPageId.set(key, pid);
+        }
+    }
+
+    // 合入用户配置的强制正名别名表
+    for (const rule of canonicalAliases || []) {
+        const canonical = String(rule?.canonical || '').trim();
+        if (!canonical) continue;
+        const canonicalPid = aliasToPageId.get(canonical.toLowerCase()) || normalizePageId(canonical);
+        for (const a of rule?.aliases || []) {
+            const k = String(a || '').trim().toLowerCase();
+            if (k) aliasToPageId.set(k, canonicalPid);
         }
     }
 
@@ -142,7 +157,8 @@ export function runRpLint({
 
             if (ev.reality === 'fact') {
                 for (const actor of ev.actors || []) {
-                    const pid = normalizePageId(actor);
+                    const actorKey = String(actor || '').trim().toLowerCase();
+                    const pid = aliasToPageId.get(actorKey) || normalizePageId(actor);
                     const curStatus = statusById.get(pid) || prevStatusById.get(pid);
                     if (curStatus === 'dead') {
                         addIssue(
@@ -221,7 +237,7 @@ export function resolveLinkTarget(target, resolver) {
 
 export function runCombinedLint({ stagingVault, currentFiles, nextFiles, changeset = null, maxValidFloor = 0, canonicalAliases = [] }) {
     const wasmLint = stagingVault.runLint(true);
-    const rpLint = runRpLint({ currentFiles, nextFiles, changeset, maxValidFloor });
+    const rpLint = runRpLint({ currentFiles, nextFiles, changeset, maxValidFloor, canonicalAliases });
 
     // 断链后处理：别名可解析的直接消解；不可解析的降级 WARNING（指向未建页不是致命错误，
     // 且体检跑的是全库，历史断链若计 ERROR 会滚雪球卡死每一批新批次）

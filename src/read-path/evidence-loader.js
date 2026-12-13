@@ -3,6 +3,7 @@
 // 严格 POV 出端门禁、去水文句子裁剪（总计 200-300 token）以及防旧文风模仿隔离信封。
 
 import { DEFAULT_STRIP_TAGS } from '../config/defaults.js';
+import { createFloorSpace } from '../engine/floors.js';
 import { findRawPathForFloor, parseFloorBlockFromRawMarkdown } from '../engine/raw-slice.js';
 import { computeMessageUid, sanitizeRpMessageForCompile } from '../write-path/extractor.js';
 import { estimateTokens } from './view-renderer.js';
@@ -34,31 +35,38 @@ export function hasVerbatimEvidenceIntent(userQuery = '') {
     return VERBATIM_INTENT_RE.test(String(userQuery || ''));
 }
 
-/** 核验 raw 切片记录的消息指纹是否仍与当前聊天窗口对应楼层一致，防删楼/编辑/换 Swipe 锚点漂移。 */
-export function verifyFloorUidMatchesLiveChat(rawUid = '', floorNum = 0, allMessages = []) {
+/** 核验 raw 切片记录的消息指纹是否仍与当前聊天窗口对应楼层一致；属于搬家封存前史时直接放行。 */
+export function verifyFloorUidMatchesLiveChat(rawUid = '', floorNum = 0, allMessages = [], floorOffset = 0) {
     const fl = Math.floor(Number(floorNum) || 0);
+    const fs = createFloorSpace(floorOffset);
+    const loc = fs.locateLiveMessage(allMessages, fl);
+    if (loc.kind === 'archived') {
+        return { ok: true, checkedLive: false, archived: true, reason: '' };
+    }
     if (!Array.isArray(allMessages) || allMessages.length === 0) {
-        return { ok: true, checkedLive: false, reason: '' };
+        return { ok: true, checkedLive: false, archived: false, reason: '' };
     }
-    if (fl <= 0 || fl > allMessages.length) {
-        return { ok: false, checkedLive: true, reason: `第 F${fl} 楼已超出当前聊天总楼数（${allMessages.length} 楼）` };
+    if (loc.kind === 'out_of_range') {
+        const bounds = fs.getLiveBounds(allMessages);
+        return { ok: false, checkedLive: true, archived: false, reason: `第 F${fl} 楼已超出当前聊天范围（累计至 F${bounds.maxLiveWikiFloor}）` };
     }
-    const liveMsg = allMessages[fl - 1];
+    const liveMsg = loc.msg;
     if (!liveMsg || typeof liveMsg !== 'object') {
-        return { ok: false, checkedLive: true, reason: `第 F${fl} 楼在当前聊天中为空` };
+        return { ok: false, checkedLive: true, archived: false, reason: `第 F${fl} 楼在当前聊天中为空` };
     }
     if (!rawUid) {
-        return { ok: true, checkedLive: true, reason: '' };
+        return { ok: true, checkedLive: true, archived: false, reason: '' };
     }
     const liveUid = computeMessageUid(liveMsg);
     if (liveUid !== rawUid) {
         return {
             ok: false,
             checkedLive: true,
+            archived: false,
             reason: `第 F${fl} 楼内容或 Swipe 已变动，旧原文锚点失效，已回退 Wiki 事实`
         };
     }
-    return { ok: true, checkedLive: true, reason: '' };
+    return { ok: true, checkedLive: true, archived: false, reason: '' };
 }
 
 function extractDialogueQuotes(text = '') {
@@ -176,6 +184,7 @@ export async function loadFloorEvidenceQuotes({
     tree = {},
     readTreePathsFn = null,
     allMessages = [],
+    floorOffset = 0,
     queryText = '',
     secretMode = 'gm',
     povVisibleFloors = null,
@@ -224,14 +233,16 @@ export async function loadFloorEvidenceQuotes({
             blocked.push({ floor: fl, reason: `未在 ${rp} 中解析出第 F${fl} 楼内容` });
             continue;
         }
-        const verify = verifyFloorUidMatchesLiveChat(parsed.uid, fl, allMessages);
+        const verify = verifyFloorUidMatchesLiveChat(parsed.uid, fl, allMessages, floorOffset);
         if (!verify.ok) {
             blocked.push({ floor: fl, reason: verify.reason });
             continue;
         }
+        // 严格 POV 门禁：当传入 Set 哪怕为空集，也严格要求可见锚点命中，杜绝空集短路放行
         const hasPovVisibility = secretMode !== 'pov'
-            || !povVisibleFloors
-            || povVisibleFloors.has(fl);
+            || (povVisibleFloors === null
+                ? true
+                : (povVisibleFloors instanceof Set ? povVisibleFloors.has(fl) : false));
         const remainBudget = Math.max(60, Math.min(perFloorBudget, maxTotalTokens - totalTokens));
         const extracted = extractEvidenceSnippet(parsed.body, {
             queryText,

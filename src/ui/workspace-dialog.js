@@ -34,9 +34,9 @@ export function showToast(message, tone = 'default') {
     el.setAttribute('aria-live', 'polite');
     if (tone && tone !== 'default') el.dataset.tone = tone;
     el.textContent = String(message || '');
-    // 关键：挂载到当前处于 Top Layer 的 <dialog open> 内部，防止被原生 showModal() 遮挡看不见！
-    const openDialog = document.querySelector('dialog.wc-workspace[open]');
-    const host = openDialog || document.body;
+    // 关键：挂载到当前最顶层处于 Top Layer 的 <dialog open> 内部，防止被主工作台或二级详情弹窗遮挡！
+    const openDialogs = Array.from(document.querySelectorAll('dialog[open]'));
+    const host = openDialogs[openDialogs.length - 1] || document.body;
     host.appendChild(el);
     setTimeout(() => el.remove(), 3200);
 }

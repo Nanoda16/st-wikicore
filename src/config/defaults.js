@@ -249,7 +249,6 @@ export function createDefaultSettings() {
             autoHideKeepFloors: 4,
             autoArcCompile: false,
             autoProfileSynthesis: false,
-            autoTimelineOrganize: false,
             wakeLock: false
         },
 

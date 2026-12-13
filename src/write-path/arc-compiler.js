@@ -342,6 +342,7 @@ export function applyTimelineIndexPatch(sourceEvents = [], items = []) {
 
     const flashbacks = [];
     const events = [];
+    const annotations = [];
     for (let i = 0; i < src.length; i++) {
         const raw = String(src[i] || '').trim();
         if (!raw) continue;
@@ -351,6 +352,17 @@ export function applyTimelineIndexPatch(sourceEvents = [], items = []) {
             continue;
         }
         const decorated = decorateTimelineBullet(raw, patch);
+        const flMatch = raw.match(/^\[F0*(\d+)\]/i);
+        const floor = flMatch ? Number(flMatch[1]) : 0;
+        if (floor > 0 && (patch.kind === 'flashback' || patch.time || patch.parallel)) {
+            annotations.push({
+                floor,
+                kind: patch.kind,
+                time: sanitizeTimelineTagText(patch.time),
+                parallel: patch.kind !== 'flashback' && Boolean(patch.parallel),
+                sourceLine: raw
+            });
+        }
         if (patch.kind === 'flashback') {
             flashbacks.push(decorated);
         } else {
@@ -360,9 +372,218 @@ export function applyTimelineIndexPatch(sourceEvents = [], items = []) {
     return {
         flashbacks,
         events,
+        annotations,
         mode: 'index',
         matchedCount: patchMap.size
     };
+}
+
+/** 从带标签的时间线条目中提取结构化标注（兼容旧协议返回或已整理年表回填人物页）。 */
+export function extractTimelineAnnotationsFromLines(flashbacks = [], events = []) {
+    const out = [];
+    const parseOne = (line, forceFlashback = false) => {
+        const s = String(line || '').trim();
+        const fm = s.match(/^\[F0*(\d+)\](.*)$/i);
+        if (!fm) return;
+        const floor = Number(fm[1]);
+        const rest = (fm[2] || '').trim();
+        if (!floor) return;
+
+        const fbTag = rest.match(/^\[过往回忆(?:·([^\]]+))?\]/);
+        if (forceFlashback || fbTag) {
+            out.push({
+                floor,
+                kind: 'flashback',
+                time: sanitizeTimelineTagText(fbTag?.[1] || ''),
+                parallel: false,
+                sourceLine: s
+            });
+            return;
+        }
+        const parTag = rest.match(/^\[同步视角(?:·([^\]]+))?\]/);
+        if (parTag) {
+            out.push({
+                floor,
+                kind: 'event',
+                time: sanitizeTimelineTagText(parTag[1] || ''),
+                parallel: true,
+                sourceLine: s
+            });
+            return;
+        }
+        const timeTag = rest.match(/^\[([^\]\n]{1,28})\]/);
+        if (timeTag) {
+            const inner = timeTag[1].trim();
+            if (!/^(?:dream|rumor|lie|hallucination|置顶)$/i.test(inner)) {
+                out.push({
+                    floor,
+                    kind: 'event',
+                    time: sanitizeTimelineTagText(inner),
+                    parallel: false,
+                    sourceLine: s
+                });
+            }
+        }
+    };
+    for (const l of Array.isArray(flashbacks) ? flashbacks : []) parseOne(l, true);
+    for (const l of Array.isArray(events) ? events : []) parseOne(l, false);
+    return out;
+}
+
+function extractMatchBigrams(rawLine = '') {
+    const clean = String(rawLine || '')
+        .replace(/^\[F\d+(?:[-–]F?\d+)?\]\s*/i, '')
+        .replace(/^(?:\[[^\]\n]{1,32}\]\s*)+/, '')
+        .replace(/\s+cite:\S+/g, '')
+        .trim();
+    const grams = new Set();
+    const runs = clean.match(/[\u4e00-\u9fa5]{2,}|[a-zA-Z0-9]{2,}/g) || [];
+    for (const run of runs) {
+        if (/^[a-zA-Z0-9]+$/.test(run)) {
+            grams.add(run.toLowerCase());
+        } else {
+            for (let i = 0; i + 2 <= run.length; i++) {
+                grams.add(run.slice(i, i + 2));
+            }
+        }
+    }
+    return grams;
+}
+
+function scoreBigramOverlap(aSet, bSet) {
+    if (!aSet.size || !bSet.size) return { hits: 0, ratio: 0 };
+    let hits = 0;
+    for (const g of aSet) {
+        if (bSet.has(g)) hits++;
+    }
+    return { hits, ratio: hits / Math.min(aSet.size, bSet.size) };
+}
+
+/** 将时间线梳理出的时间坐标、同步视角与过往回忆，按 [Fxxx] + 内容重合精准同步回写到对应人物页（严守整页锁与小节锁）。 */
+export function syncTimelineAnnotationsToCharacters(filesMap = {}, annotations = []) {
+    const byFloor = new Map();
+    for (const ann of Array.isArray(annotations) ? annotations : []) {
+        const floor = Number(ann?.floor || 0);
+        if (!floor) continue;
+        const kind = ann.kind === 'flashback' ? 'flashback' : 'event';
+        const time = sanitizeTimelineTagText(ann.time || '');
+        const parallel = kind !== 'flashback' && Boolean(ann.parallel);
+        if (kind !== 'flashback' && !time && !parallel) continue;
+        if (!byFloor.has(floor)) byFloor.set(floor, []);
+        byFloor.get(floor).push({
+            floor,
+            kind,
+            time,
+            parallel,
+            grams: extractMatchBigrams(ann.sourceLine || '')
+        });
+    }
+
+    const updatedFiles = {};
+    let updatedCharacters = 0;
+    let taggedFacts = 0;
+    let movedFlashbacks = 0;
+    if (byFloor.size === 0) {
+        return { updatedFiles, updatedCharacters, taggedFacts, movedFlashbacks };
+    }
+
+    for (const [relPath, content] of Object.entries(filesMap || {})) {
+        if (!relPath.startsWith('wiki/characters/') || !relPath.endsWith('.md') || relPath.endsWith('-archive.md')) continue;
+        if (typeof content !== 'string' || !content.trim()) continue;
+
+        const page = parsePageMarkdown(content);
+        if (isPageLocked(page) || isSectionLocked(page, '已知事实')) continue;
+        const knownSec = page.sections.find((s) => s.heading === '已知事实');
+        if (!knownSec) continue;
+        const oldKnown = parseSectionBullets(knownSec.content || '');
+        if (oldKnown.length === 0) continue;
+
+        const canMoveHistory = !isSectionLocked(page, '过往历程');
+        const nextKnown = [];
+        const newlyMovedHistory = [];
+        let pageChanged = false;
+        let pageTagged = 0;
+        let pageMoved = 0;
+
+        for (const bullet of oldKnown) {
+            const fm = bullet.match(/^\[F0*(\d+)\]/i);
+            const floor = fm ? Number(fm[1]) : 0;
+            const cands = floor ? byFloor.get(floor) : null;
+            if (!cands || cands.length === 0) {
+                nextKnown.push(bullet);
+                continue;
+            }
+
+            const bGrams = extractMatchBigrams(bullet);
+            let best = null;
+            for (const c of cands) {
+                const ov = scoreBigramOverlap(bGrams, c.grams);
+                if (!best || ov.hits > best.hits || (ov.hits === best.hits && ov.ratio > best.ratio)) {
+                    best = { cand: c, hits: ov.hits, ratio: ov.ratio };
+                }
+            }
+
+            if (best && best.cand.kind === 'flashback') {
+                // 移入过往历程要求明确内容重合，防止同楼层现实主线被误移
+                if (canMoveHistory && (best.hits >= 2 || best.ratio >= 0.18)) {
+                    const decorated = decorateTimelineBullet(bullet, { kind: 'flashback', time: best.cand.time });
+                    newlyMovedHistory.push(decorated);
+                    pageChanged = true;
+                    pageMoved += 1;
+                    continue;
+                }
+                nextKnown.push(bullet);
+                continue;
+            }
+
+            const eventCands = cands.filter((c) => c.kind === 'event');
+            const sharedTimes = Array.from(new Set(eventCands.map((c) => c.time).filter(Boolean)));
+            const singleSharedTime = sharedTimes.length === 1 && eventCands.length === cands.length ? sharedTimes[0] : '';
+
+            let patchToApply = null;
+            if (best && best.cand.kind === 'event') {
+                if (best.cand.parallel) {
+                    if (cands.length === 1 || best.hits >= 2 || best.ratio >= 0.15) {
+                        patchToApply = { kind: 'event', time: best.cand.time, parallel: true };
+                    } else if (singleSharedTime) {
+                        patchToApply = { kind: 'event', time: singleSharedTime, parallel: false };
+                    }
+                } else if (best.cand.time && (best.hits >= 1 || singleSharedTime)) {
+                    patchToApply = { kind: 'event', time: best.cand.time, parallel: false };
+                }
+            } else if (singleSharedTime) {
+                patchToApply = { kind: 'event', time: singleSharedTime, parallel: false };
+            }
+
+            if (patchToApply) {
+                const decorated = decorateTimelineBullet(bullet, patchToApply);
+                if (decorated !== bullet) {
+                    nextKnown.push(decorated);
+                    pageChanged = true;
+                    pageTagged += 1;
+                    continue;
+                }
+            }
+            nextKnown.push(bullet);
+        }
+
+        if (!pageChanged) continue;
+
+        knownSec.content = formatSectionBullets(organizeTimelineBullets(nextKnown));
+        if (newlyMovedHistory.length > 0 && canMoveHistory) {
+            const histSec = ensureSection(page, '过往历程');
+            const oldHist = parseSectionBullets(histSec.content || '');
+            const mergedHist = Array.from(new Set([...oldHist, ...newlyMovedHistory]));
+            histSec.content = formatSectionBullets(mergedHist);
+        }
+
+        updatedFiles[relPath] = serializePageMarkdown(page);
+        updatedCharacters += 1;
+        taggedFacts += pageTagged;
+        movedFlashbacks += pageMoved;
+    }
+
+    return { updatedFiles, updatedCharacters, taggedFacts, movedFlashbacks };
 }
 
 export function buildTimelineOrganizeMessages({
@@ -443,7 +664,12 @@ export function parseTimelineOrganizeResult(rawText, sourceEvents = null) {
     const flashbacks = cleanLines(obj.flashbacks);
     const events = cleanLines(obj.events);
     if (flashbacks.length === 0 && events.length === 0) return null;
-    return { flashbacks, events, mode: 'legacy' };
+    return {
+        flashbacks,
+        events,
+        annotations: extractTimelineAnnotationsFromLines(flashbacks, events),
+        mode: 'legacy'
+    };
 }
 
 /** 将模型梳理后的回忆与年表安全写回 timeline.md（支持 recent 近期窗口与 all 全量分批替换，严格防缩水与遵守锁保护）。 */

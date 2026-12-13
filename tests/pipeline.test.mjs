@@ -4936,6 +4936,43 @@ async function run() {
         assert.equal(directPatch.flashbacks.length, 1);
         assert.equal(directPatch.events.length, 1);
 
+        // 31.7 时间线标注精准同步回写人物页（同楼层多事件不误标 + 旧回忆迁移至过往历程 + 同时间平行视角聚拢 + 遵守锁保护）
+        const { syncTimelineAnnotationsToCharacters } = await import('../src/write-path/arc-compiler.js');
+        const charFilesForSync = {
+            'wiki/characters/林雪.md': [
+                '---', 'title: 林雪', 'category: character', 'tier: core', '---',
+                '## 已知事实',
+                '- [F101] 林雪在剑阁演武场与掌门对弈 cite:raw/chats/f0101-0120.md#F0101',
+                '- [F102] 林雪次日晨起独自去后山练剑 cite:raw/chats/f0101-0120.md#F0102',
+                '- [F103] 林雪在城南酒肆收到同期飞鸽传书 cite:raw/chats/f0101-0120.md#F0103',
+                '- [F105] 林雪五年前雪夜拾得断剑残片 cite:raw/chats/f0101-0120.md#F0105',
+                '- [F105] 林雪当夜在客栈擦拭长剑准备启程 cite:raw/chats/f0101-0120.md#F0105',
+                '## 过往历程'
+            ].join('\n'),
+            'wiki/characters/锁页甲.md': [
+                '---', 'title: 锁页甲', 'category: character', 'locked: true', '---',
+                '## 已知事实',
+                '- [F105] 五年前雪夜拾得断剑残片'
+            ].join('\n')
+        };
+        const syncOut = syncTimelineAnnotationsToCharacters(charFilesForSync, [
+            { floor: 101, kind: 'event', time: '第5天·夜', parallel: false, sourceLine: '[F101] 林雪在剑阁演武场与掌门对弈' },
+            { floor: 103, kind: 'event', time: '第5天·夜', parallel: true, sourceLine: '[F103] 林雪在城南酒肆收到同期飞鸽传书' },
+            { floor: 105, kind: 'flashback', time: '五年前', parallel: false, sourceLine: '[F105] 五年前雪夜拾得断剑残片' }
+        ]);
+        assert.equal(syncOut.updatedCharacters, 1, '仅修改未锁定的林雪页，锁定页严禁触碰');
+        assert.equal(syncOut.taggedFacts, 2, '应为 F101 补标时间、为 F103 补标同步视角');
+        assert.equal(syncOut.movedFlashbacks, 1, '仅移走 F105 真正重合的回忆条，同楼层现实事件绝不误移');
+        const syncedLx = syncOut.updatedFiles['wiki/characters/林雪.md'];
+        const syncedKnown = (syncedLx.split('## 已知事实')[1] || '').split('## 过往历程')[0] || '';
+        const syncedHist = syncedLx.split('## 过往历程')[1] || '';
+        assert.ok(syncedKnown.includes('[F101][第5天·夜] 林雪在剑阁演武场与掌门对弈 cite:raw/chats/f0101-0120.md#F0101'));
+        assert.ok(syncedKnown.includes('[F103][同步视角·第5天·夜] 林雪在城南酒肆收到同期飞鸽传书 cite:raw/chats/f0101-0120.md#F0103'));
+        assert.ok(syncedKnown.indexOf('[F103]') > syncedKnown.indexOf('[F101]') && syncedKnown.indexOf('[F103]') < syncedKnown.indexOf('[F102]'), '回写人物页后同时间平行视角应在已知事实中自动聚拢');
+        assert.ok(syncedKnown.includes('[F105] 林雪当夜在客栈擦拭长剑准备启程'), '同楼层 F105 的现实事件必须留在已知事实不被误移');
+        assert.ok(!syncedKnown.includes('断剑残片') && syncedHist.includes('[F105][过往回忆·五年前] 林雪五年前雪夜拾得断剑残片 cite:raw/chats/f0101-0120.md#F0105'), '确认的旧回忆应精准移入人物过往历程并保留 cite');
+        assert.equal(syncOut.updatedFiles['wiki/characters/锁页甲.md'], undefined, '整页锁定的角色绝不可被修改');
+
         console.log('[Phase3-Timeline] orthogonal flashback/parallel split + story_time clustering + timeline organizer pass tests passed');
     }
 

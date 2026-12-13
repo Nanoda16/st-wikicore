@@ -25,9 +25,11 @@ import {
     buildTimelineOrganizeMessages,
     chunkTimelineEvents,
     compileArcGroup,
+    extractTimelineAnnotationsFromLines,
     parseArcLoopAuditResult,
     parseTimelineOrganizeResult,
-    planArcGroups
+    planArcGroups,
+    syncTimelineAnnotationsToCharacters
 } from './arc-compiler.js';
 import {
     compactVaultFiles,
@@ -593,6 +595,7 @@ export async function executeTimelineOrganizePass(queue, {
         );
 
         let organizedCombined = null;
+        let collectedAnnotations = [];
         if (chunks.length === 1) {
             const seg = chunks[0];
             queue.activeTaskProgress = 35;
@@ -617,6 +620,9 @@ export async function executeTimelineOrganizePass(queue, {
                 queue._pushLog(`[${taskPrefix}] 模型返回未能解析出有效 JSON 指令，已安全跳过`);
                 return { changed: false, commit: null };
             }
+            collectedAnnotations = Array.isArray(organizedCombined.annotations)
+                ? organizedCombined.annotations
+                : extractTimelineAnnotationsFromLines(organizedCombined.flashbacks, organizedCombined.events);
         } else {
             // 多批模式（覆盖全量梳理与 >chunkSize 条的近期梳理）：逐批轻量索引标注并单批防缩水校验，某批异常时原样保留该批不丢记录
             const collectedFlashbacks = [...oldFlashbacks];
@@ -654,6 +660,10 @@ export async function executeTimelineOrganizePass(queue, {
                             if (!collectedFlashbacks.includes(fb)) collectedFlashbacks.push(fb);
                         }
                         collectedEvents.push(...parsedChunk.events);
+                        const chunkAnns = Array.isArray(parsedChunk.annotations)
+                            ? parsedChunk.annotations
+                            : extractTimelineAnnotationsFromLines(parsedChunk.flashbacks, parsedChunk.events);
+                        if (chunkAnns.length > 0) collectedAnnotations.push(...chunkAnns);
                         successChunks += 1;
                     }
                 } catch (chunkErr) {
@@ -687,11 +697,23 @@ export async function executeTimelineOrganizePass(queue, {
             queue._pushLog(`[${taskPrefix}] 检测到模型缩减条目过多（输入 ${applied.inputCount ?? targetEvents.length} 条，仅返回 ${applied.outputCount ?? 0} 条），已触发防丢失拦截跳过`);
             return { changed: false, commit: null, rejectedShrink: true };
         }
-        if (!applied.changed) {
-            queue._pushLog(`[${taskPrefix}] 当前时间线结构已很清晰，无需变更`);
+
+        // 将本次识别出的剧情时间、同步视角与过往回忆，以及已有年表中的已标坐标，精准同步回写到对应人物页
+        const existingAnns = extractTimelineAnnotationsFromLines(oldFlashbacks, targetEvents);
+        const charSync = syncTimelineAnnotationsToCharacters(files, [...existingAnns, ...collectedAnnotations]);
+
+        if (!applied.changed && charSync.updatedCharacters === 0) {
+            queue._pushLog(`[${taskPrefix}] 当前时间线与人物档案均无需变更`);
             return { changed: false, commit: null };
         }
-        const nextFiles = { ...files, [TIMELINE_PATH]: applied.markdown };
+        const nextFiles = {
+            ...files,
+            ...(applied.changed ? { [TIMELINE_PATH]: applied.markdown } : {}),
+            ...charSync.updatedFiles
+        };
+        const charSummaryPart = charSync.updatedCharacters > 0
+            ? ` · 回写 ${charSync.updatedCharacters} 位角色（补标 ${charSync.taggedFacts} 条 / 移入回忆 ${charSync.movedFlashbacks} 条）`
+            : '';
         const commit = await queue.vcs.createCommit({
             vaultId: head.vaultId,
             parentId: head.commitId,
@@ -700,11 +722,11 @@ export async function executeTimelineOrganizePass(queue, {
             floorRange: head.floorRange || [0, compiledThrough],
             compiledThrough,
             source: 'timeline-organize',
-            summary: `${chunks.length > 1 ? `${taskPrefix}（${chunks.length}批）` : taskPrefix}：过往回忆 ${applied.flashbackCount} 条 · 主线与平行视角 ${applied.eventCount} 条`,
+            summary: `${chunks.length > 1 ? `${taskPrefix}（${chunks.length}批）` : taskPrefix}：过往回忆 ${applied.flashbackCount} 条 · 年表 ${applied.eventCount} 条${charSummaryPart}`,
             activate: true
         });
         queue.activeTaskProgress = 100;
-        queue._pushLog(`${taskPrefix}完成：过往回忆 ${applied.flashbackCount} 条，事件年表 ${applied.eventCount} 条（可在时光机单独回滚）`);
+        queue._pushLog(`${taskPrefix}完成：过往回忆 ${applied.flashbackCount} 条，事件年表 ${applied.eventCount} 条${charSummaryPart}（可在时光机单独回滚）`);
         await finalizeMaintenanceCommit(queue, commit, nextFiles, taskPrefix, 'timeline-organize-done', { targetVaultId, targetChatId });
         return {
             changed: true,
@@ -712,7 +734,10 @@ export async function executeTimelineOrganizePass(queue, {
             mode: useAllMode ? 'all' : 'recent',
             chunksTotal: chunks.length,
             flashbackCount: applied.flashbackCount,
-            eventCount: applied.eventCount
+            eventCount: applied.eventCount,
+            updatedCharacters: charSync.updatedCharacters,
+            taggedFacts: charSync.taggedFacts,
+            movedFlashbacks: charSync.movedFlashbacks
         };
     });
 }
@@ -723,24 +748,11 @@ export async function runAutoMaintenanceHooks(queue, { allowNested = true } = {}
     const settings = queue.settingsStore.get();
     const runner = settings?.runner || {};
     if (!settings?.enabled || runner.mode === 'frozen') return { ran: [] };
-    if (!runner.autoArcCompile && !runner.autoProfileSynthesis && !runner.autoTimelineOrganize) return { ran: [] };
+    if (!runner.autoArcCompile && !runner.autoProfileSynthesis) return { ran: [] };
     if (queue.isPaused) return { ran: [] };
     if (!(await queue.settingsStore.hasConfiguredApi())) return { ran: [] };
 
     const ran = [];
-    if (runner.autoTimelineOrganize && !queue.isPaused) {
-        try {
-            const res = await executeTimelineOrganizePass(queue, {
-                allowNested,
-                minEvents: 8,
-                minNewFloors: 20
-            });
-            if (res?.commit) ran.push('timeline-organize');
-            if (res?.switchedContext) return { ran, switchedContext: true };
-        } catch (err) {
-            queue._pushLog(`[自动维护] 后台时间线梳理跳过（不影响正文）：${err?.message || err}`);
-        }
-    }
 
     if (runner.autoArcCompile && !queue.isPaused) {
         try {

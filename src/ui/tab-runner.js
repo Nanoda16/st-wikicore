@@ -352,10 +352,6 @@ export function createRunnerTab(app) {
                             <input type="checkbox" id="wc-auto-profile-synth" ${settings.runner.autoProfileSynthesis ? 'checked' : ''} />
                             <span>人物关系或状态过时时后台静默综合刷新画像</span>
                         </label>
-                        <label class="wc-check-row" style="min-height:34px;">
-                            <input type="checkbox" id="wc-auto-timeline-org" ${settings.runner.autoTimelineOrganize ? 'checked' : ''} />
-                            <span>时间线推进时后台静默划分过往回忆与同步平行视角</span>
-                        </label>
                     </div>
                     <div class="wc-row" style="justify-content:space-between;">
                         <label class="wc-check-row" style="min-height:36px;">
@@ -466,10 +462,6 @@ export function createRunnerTab(app) {
         compileSection.querySelector('#wc-auto-profile-synth')?.addEventListener('change', async (e) => {
             await app.settingsStore.setPath('runner.autoProfileSynthesis', e.target.checked);
             showToast(e.target.checked ? '已开启：角色过时时后台静默刷新画像' : '已关闭：人物画像改为手动刷新');
-        });
-        compileSection.querySelector('#wc-auto-timeline-org')?.addEventListener('change', async (e) => {
-            await app.settingsStore.setPath('runner.autoTimelineOrganize', e.target.checked);
-            showToast(e.target.checked ? '已开启：时间线推进时后台静默划分回忆与同步视角' : '已关闭：时间线梳理改为手动触发');
         });
         compileSection.querySelector('#wc-auto-hide-compiled').addEventListener('change', async (e) => {
             await app.settingsStore.setPath('runner.autoHideCompiledFloors', e.target.checked);
@@ -584,14 +576,14 @@ export function createRunnerTab(app) {
                 <div class="wc-maint-row">
                     <div class="wc-maint-info">
                         <div class="wc-row" style="gap:8px;">
-                            <strong>时间线智能梳理</strong>
-                            <span class="wc-tag">回忆与平行视角</span>
+                            <strong>老档时间线回填与回忆分流</strong>
+                            <span class="wc-tag">同步回写人物页</span>
                         </div>
-                        <div class="wc-muted">将年表中的过往回忆分入前史区，并按剧情时间聚拢同步进行的平行视角（千楼老存档可选全量分批梳理）</div>
+                        <div class="wc-muted">梳理年表中的剧情时间、同步视角与过往回忆，并精准回写到对应人物页让主模型生效；新编译楼层已自动带标签</div>
                     </div>
                     <div class="wc-row">
-                        <button type="button" class="wc-btn wc-btn-sm" id="wc-timeline-org-btn" ${qState.isRunning || !head || !hasApi ? 'disabled' : ''}>梳理近期</button>
-                        <button type="button" class="wc-btn wc-btn-sm" id="wc-timeline-org-all-btn" ${qState.isRunning || !head || !hasApi ? 'disabled' : ''}>全量分批梳理</button>
+                        <button type="button" class="wc-btn wc-btn-sm" id="wc-timeline-org-btn" ${qState.isRunning || !head || !hasApi ? 'disabled' : ''}>回填近期</button>
+                        <button type="button" class="wc-btn wc-btn-sm" id="wc-timeline-org-all-btn" ${qState.isRunning || !head || !hasApi ? 'disabled' : ''}>全量回填老档</button>
                     </div>
                 </div>
                 ${legacyArchiveCount > 0 ? `
@@ -652,23 +644,26 @@ export function createRunnerTab(app) {
         const triggerTimelineOrg = async (mode) => {
             const isAll = mode === 'all';
             const confirmMsg = isAll
-                ? '将按每批 60 条自动分批调用副模型，以轻量索引方式梳理全部历史 wiki/_meta/timeline.md，划分过往回忆并聚拢同步平行视角。原文与 cite 溯源一字不改，结果走独立提交可一键回滚。确定开始？'
-                : '将以轻量索引方式梳理最近 120 条（每批 60 条）wiki/_meta/timeline.md，原文与 cite 溯源一字不改，结果走独立提交可一键回滚。确定开始？';
+                ? '将按每批 60 条自动分批调用副模型，以轻量索引方式梳理全部历史时间线，并将剧情时间、同步视角与过往回忆精准同步回写到对应人物页。正文与 cite 溯源一字不改，结果走独立提交可一键回滚。确定开始？'
+                : '将以轻量索引方式梳理最近 120 条（每批 60 条）时间线，并将剧情时间、同步视角与过往回忆同步回写到对应人物页。正文与 cite 溯源一字不改，结果走独立提交可一键回滚。确定开始？';
             if (!window.confirm(confirmMsg)) return;
             showLogPanel = true;
             try {
                 const res = await app.jobQueue.runTimelineOrganizePass({ mode, chunkSize: 60, minEvents: 2, minNewFloors: 0 });
                 if (res?.changed) {
-                    showToast(`${isAll ? '时间线全量梳理' : '时间线梳理'}完成，回忆 ${res.flashbackCount} 条 · 年表 ${res.eventCount} 条`, 'ok');
+                    const syncMsg = res.updatedCharacters > 0
+                        ? ` · 回写 ${res.updatedCharacters} 位角色（补标 ${res.taggedFacts || 0} / 移入回忆 ${res.movedFlashbacks || 0}）`
+                        : '';
+                    showToast(`${isAll ? '老档全量回填' : '近期回填'}完成，回忆 ${res.flashbackCount} 条 · 年表 ${res.eventCount} 条${syncMsg}`, 'ok');
                 } else if (res?.skippedLocked) {
                     showToast('timeline.md 已锁定，未作修改');
                 } else if (res?.rejectedShrink) {
                     showToast('模型缩减条目过多，已触发防丢失拦截跳过', 'warn');
                 } else {
-                    showToast('当前时间线结构已很清晰，无需调整');
+                    showToast('当前时间线与人物档案均无需调整');
                 }
             } catch (err) {
-                showToast(`时间线梳理失败：${err?.message || err}`, 'danger');
+                showToast(`时间线回填失败：${err?.message || err}`, 'danger');
             }
             renderRunner(container);
         };

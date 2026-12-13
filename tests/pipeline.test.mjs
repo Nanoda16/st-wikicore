@@ -4649,6 +4649,123 @@ async function run() {
         console.log('[Phase3-Decouple] FloorSpace migration + POV guard + ledger 3-way merge + snapshot heal + retries=0 + Tauri nested u8 + exclusive lock + episode toggle tests passed');
     }
 
+    // 31. Phase 3 时间线正交建模（过往回忆分流 + 同时间坐标平行视角确定性聚拢 + 后台智能时间线梳理）
+    {
+        const { parseAndValidateChangeset: parseTl } = await import('../src/write-path/extractor.js');
+        const { mergeChangeset: mergeTl, organizeTimelineBullets, extractTimelineStoryTimeKey } = await import('../src/write-path/merger.js');
+        const {
+            buildTimelineOrganizeMessages,
+            parseTimelineOrganizeResult,
+            applyTimelineOrganizationToPage
+        } = await import('../src/write-path/arc-compiler.js');
+        const { executeTimelineOrganizePass } = await import('../src/write-path/vault-maintenance.js');
+        const { MiniVCS: MiniVCSTl } = await import('../src/storage/mini-vcs.js');
+        const { MemoryStorageAdapter: MemTl } = await import('../src/storage/adapter.js');
+        const { SettingsStore: SettingsTl } = await import('../src/config/settings-store.js');
+        const { CompileJobQueue: QueueTl } = await import('../src/write-path/job-queue.js');
+
+        // 31.1 真实性与时间性正交拆分 + 向后兼容旧 reality="flashback"
+        const parsedEvs = parseTl(JSON.stringify({
+            batch_id: 'F0001-F0020',
+            story_time: { start: '第3天·夜', end: '第4天·晨' },
+            locations: ['青云峰'],
+            episode_summary: '测试时间线',
+            active_cast: ['林雪'],
+            events: [
+                { floor: 10, reality: 'fact', temporal: 'present', story_time: '第3天·夜', actors: ['林雪'], witnesses: ['林雪'], summary: '林雪在书阁查账' },
+                { floor: 12, reality: 'fact', temporal: 'present', story_time: '第4天·晨', actors: ['林雪'], witnesses: ['林雪'], summary: '林雪晨起赴约' },
+                { floor: 15, reality: 'fact', temporal: 'parallel', story_time: '第3天·夜', actors: ['陆沉'], witnesses: ['陆沉'], summary: '陆沉同期在后山拦截黑衣人' },
+                { floor: 18, reality: 'flashback', story_time: '三年前·冬', actors: ['林雪'], witnesses: ['林雪'], summary: '三年前林雪在雪夜拾得残玉' },
+                { floor: 19, reality: 'dream', actors: ['林雪'], witnesses: ['林雪'], summary: '林雪梦见宗门覆灭' }
+            ],
+            entity_ops: [],
+            new_entities: [],
+            foreshadowing_ops: [],
+            loop_audit: [],
+            conflicts: []
+        }), 'F0001-F0020');
+
+        assert.equal(parsedEvs.events[2].temporal, 'parallel');
+        assert.equal(parsedEvs.events[3].reality, 'fact', '旧 reality=flashback 应兼容归一为 fact + temporal=flashback');
+        assert.equal(parsedEvs.events[3].temporal, 'flashback');
+        assert.equal(parsedEvs.events[4].reality, 'dream', '虚构梦境仍保持 dream');
+
+        // 31.2 合并器分流：真实回忆进角色「过往历程」与 timeline「过往回忆与前史补完」，梦境守在「非事实记录」，同时间平行视角自动聚拢
+        const tlMerged = await mergeTl({
+            currentFiles: {
+                'wiki/_meta/timeline.md': '---\ntitle: 编年史时间线\ncategory: _meta\n---\n## 过往回忆与前史补完\n\n## 事件年表\n'
+            },
+            changeset: parsedEvs,
+            rawRelPath: 'raw/chats/f0001-0020.md',
+            rawMarkdown: 'raw',
+            floorRange: [1, 20],
+            settings: {}
+        });
+        const lxPage = tlMerged.nextFiles['wiki/characters/林雪.md'];
+        const lxParsed = parsePageMarkdown(lxPage);
+        const lxHistorySec = lxParsed.sections.find((s) => s.heading === '过往历程')?.content || '';
+        const lxNonFactSec = lxParsed.sections.find((s) => s.heading === '非事实记录')?.content || '';
+        assert.ok(lxHistorySec.includes('[过往回忆·三年前·冬]') && lxHistorySec.includes('残玉'), '真实回忆应写入角色过往历程');
+        assert.ok(lxNonFactSec.includes('[dream]') && !lxNonFactSec.includes('残玉'), '梦境留在非事实记录，真实回忆不得混入非事实区');
+
+        const tlPage = tlMerged.nextFiles['wiki/_meta/timeline.md'];
+        assert.ok(tlPage.includes('## 过往回忆与前史补完') && tlPage.includes('[F18][过往回忆·三年前·冬]'), 'timeline 应独立分出过往回忆区');
+        const evPart = tlPage.split('## 事件年表')[1] || '';
+        const idxF10 = evPart.indexOf('[F10]');
+        const idxF15 = evPart.indexOf('[F15]');
+        const idxF12 = evPart.indexOf('[F12]');
+        assert.ok(idxF10 >= 0 && idxF15 > idxF10 && idxF15 < idxF12, 'F15 的同步视角（第3天·夜）应自动聚拢到 F10（第3天·夜）之后、F12（第4天·晨）之前');
+
+        // 31.3 确定性时间键提取与聚拢纯函数
+        assert.equal(extractTimelineStoryTimeKey('[F315][同步视角·第3天·夜] 测试'), '第3天夜');
+        const orgOut = organizeTimelineBullets([
+            '[F10][第1天·夜] A线事',
+            '[F20][第2天·晨] 次日事',
+            '[F30][同步视角·第1天·夜] B线同期事'
+        ]);
+        assert.deepEqual(orgOut.map((l) => l.slice(0, 5)), ['[F10]', '[F30]', '[F20]']);
+
+        // 31.4 后台智能时间线梳理（保留 cite 与防缩水保护 + 独立 Commit 落盘）
+        const tlStorage = new MemTl();
+        const tlVcs = new MiniVCSTl(tlStorage, vaultManager);
+        const tlSettings = new SettingsTl(tlStorage);
+        await tlSettings.load();
+        await tlVcs.createCommit({
+            vaultId: 'tl_org_vault',
+            filesMap: tlMerged.nextFiles,
+            floorRange: [1, 20],
+            compiledThrough: 20,
+            activate: true
+        });
+        const tlQueue = new QueueTl({ storage: tlStorage, settingsStore: tlSettings, vcs: tlVcs, vaultManager });
+        const orgMsgs = buildTimelineOrganizeMessages({ timelineMarkdown: tlPage, settings: tlSettings.get() });
+        assert.ok(orgMsgs.some((m) => m.content.includes('待梳理事件年表')));
+        const badShrink = applyTimelineOrganizationToPage(
+            '---\ntitle: 年表\ncategory: _meta\n---\n## 事件年表\n- [F1] a\n- [F2] b\n- [F3] c\n- [F4] d\n- [F5] e\n- [F6] f\n',
+            { flashbacks: [], events: ['[F1] a'] }
+        );
+        assert.equal(badShrink.rejectedShrink, true, '模型大幅缩水丢条目必须被防丢失护栏拦截');
+
+        const passRes = await executeTimelineOrganizePass(tlQueue, {
+            minEvents: 2,
+            minNewFloors: 0,
+            callModelOverride: async () => JSON.stringify({
+                flashbacks: ['[F18][过往回忆·三年前·冬] 三年前林雪在雪夜拾得残玉 cite:raw/chats/f0001-0020.md#F0018'],
+                events: [
+                    '[F10][第3天·夜] 林雪在书阁查账 cite:raw/chats/f0001-0020.md#F0010',
+                    '[F15][同步视角·第3天·夜] 陆沉同期在后山拦截黑衣人 cite:raw/chats/f0001-0020.md#F0015',
+                    '[F12][第4天·晨] 林雪晨起赴约（经梳理归档） cite:raw/chats/f0001-0020.md#F0012'
+                ]
+            })
+        });
+        assert.equal(passRes.changed, true);
+        assert.ok(passRes.commit && passRes.commit.source === 'timeline-organize');
+        const parsedOrg = parseTimelineOrganizeResult('{"flashbacks":[],"events":["[F1] test"]}');
+        assert.equal(parsedOrg.events.length, 1);
+
+        console.log('[Phase3-Timeline] orthogonal flashback/parallel split + story_time clustering + timeline organizer pass tests passed');
+    }
+
     vaultManager.dispose();
     console.log('[M2] ALL PIPELINE & ANTI-HALLUCINATION TESTS PASSED ✓');
 }

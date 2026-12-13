@@ -172,10 +172,6 @@ export function createInjectionTab(app) {
                 <input type="checkbox" id="wc-takeover-win" ${inj.takeoverWindow ? 'checked' : ''} />
                 <span>接管阶梯式原文窗口裁剪（保护主模型 Prompt Cache）</span>
             </label>
-            <label class="wc-check-row" style="min-height:32px;">
-                <input type="checkbox" id="wc-inject-ep-summaries" ${inj.injectEpisodeSummaries !== false ? 'checked' : ''} />
-                <span>注入幕摘要与整卷归档（与其他总结类记忆插件共存时可关闭，仅保留人物/世界百科、伏笔与原话核对）</span>
-            </label>
         `;
         quickSec.querySelectorAll('[data-inj-preset]').forEach((b) => {
             b.addEventListener('click', async () => {
@@ -205,10 +201,6 @@ export function createInjectionTab(app) {
         });
         quickSec.querySelector('#wc-takeover-win').addEventListener('change', (e) => {
             app.settingsStore.setPath('injection.takeoverWindow', e.target.checked);
-        });
-        quickSec.querySelector('#wc-inject-ep-summaries').addEventListener('change', (e) => {
-            app.settingsStore.setPath('injection.injectEpisodeSummaries', e.target.checked);
-            showToast(e.target.checked ? '已开启：注入幕摘要与整卷归档' : '已关闭剧情摘要注入，仅保留人物/世界百科与伏笔');
         });
         container.appendChild(quickSec);
 
@@ -385,10 +377,15 @@ export function createInjectionTab(app) {
         budgetSec.innerHTML = `
             <details class="wc-disclosure" id="wc-budget-details" ${openBudgetPanel ? 'open' : ''}>
                 <summary>
-                    <span>高级：上下文预算、人物分级与待办休眠跨度</span>
-                    <span class="wc-tag" style="margin-left:auto;">${esc(budgetSummary)}</span>
+                    <span>高级：上下文预算、人物分级与注入范围</span>
+                    <span class="wc-tag" style="margin-left:auto;">${esc(budgetSummary)}${inj.injectEpisodeSummaries === false ? ' · 跳过摘要' : ''}</span>
                 </summary>
                 <div class="wc-disclosure-body">
+                    <label class="wc-check-row" style="min-height:34px;">
+                        <input type="checkbox" id="wc-character-only-mode" ${inj.injectEpisodeSummaries === false ? 'checked' : ''} />
+                        <span>只保留角色与设定相关内容（跳过剧情摘要，适合与其他记忆插件共存）</span>
+                    </label>
+                    <hr style="border:none;border-top:1px solid var(--wc-border);margin:6px 0;" />
                     <div class="wc-grid-2">
                         ${renderNumberWithRefs({ id: 'wc-num-recall', label: '动态召回总预算 recallBudget', unit: 'tok', value: inj.recallBudget, min: 200, step: 500, refs: [4000, 10000, 24000, 64000, 128000] })}
                         ${renderNumberWithRefs({ id: 'wc-num-hcap', label: '原文窗口硬上限 historyCap', unit: 'tok', value: inj.historyCap, min: 1000, step: 1000, refs: [16000, 28000, 64000, 128000] })}
@@ -427,6 +424,12 @@ export function createInjectionTab(app) {
             </details>
         `;
         budgetSec.querySelector('#wc-budget-details').addEventListener('toggle', (e) => { openBudgetPanel = e.target.open; });
+        budgetSec.querySelector('#wc-character-only-mode')?.addEventListener('change', async (e) => {
+            const skipSummaries = e.target.checked;
+            await app.settingsStore.setPath('injection.injectEpisodeSummaries', !skipSummaries);
+            showToast(skipSummaries ? '已开启：只保留角色与设定相关内容（跳过剧情摘要）' : '已恢复：正常注入剧情摘要与全部百科');
+            renderInjection(container);
+        });
         bindNumField(budgetSec, 'wc-num-recall', 'injection.recallBudget', { min: 200 });
         bindNumField(budgetSec, 'wc-num-hcap', 'injection.historyCap', { min: 1000 });
         bindNumField(budgetSec, 'wc-num-pinned', 'injection.pinnedBudget', { min: 200 });

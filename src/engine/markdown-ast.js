@@ -521,7 +521,10 @@ export function buildCoreMetaPageAst(relPath, {
                 updated_through: 0
             },
             intro: '',
-            sections: [{ heading: '事件年表', locked: false, content: '' }]
+            sections: [
+                { heading: '过往回忆与前史补完', locked: false, content: '' },
+                { heading: '事件年表', locked: false, content: '' }
+            ]
         };
     }
     if (relPath === 'wiki/_meta/foreshadowing.md') {

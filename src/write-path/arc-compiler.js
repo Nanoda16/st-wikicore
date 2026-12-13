@@ -9,8 +9,17 @@
 // - 归档是一笔独立 commit（见 CompileJobQueue.runArcCompilationPass），错了单独回滚，不伤正文。
 
 import { DEFAULT_PROMPTS } from '../config/defaults.js';
-import { parsePageMarkdown, serializePageMarkdown, formatSectionBullets } from '../engine/markdown-ast.js';
-import { padFloor } from './extractor.js';
+import {
+    ensureSection,
+    formatSectionBullets,
+    isPageLocked,
+    isSectionLocked,
+    parsePageMarkdown,
+    parseSectionBullets,
+    serializePageMarkdown
+} from '../engine/markdown-ast.js';
+import { padFloor, repairTruncatedJson } from './extractor.js';
+import { organizeTimelineBullets } from './merger.js';
 import { composeMessagesWithStPreset } from './st-preset-bridge.js';
 
 export const ARC_DIR = 'wiki/arcs';
@@ -140,10 +149,10 @@ stage: 'arc'
 });
 }
 
-// 清洗归档模型回文：去 <think> 推理段与 ``` 围栏，取正文。
+// 清洗归档模型回文：去 <think|thinking|thought> 推理段与 ``` 围栏，取正文。
 export function cleanArcText(rawText) {
 let s = String(rawText || '').trim();
-s = s.replace(/<(?:think|thinking)>[\s\S]*?<\/(?:think|thinking)>/gi, '').trim();
+s = s.replace(/<(?:think|thinking|thought)>[\s\S]*?<\/(?:think|thinking|thought)>/gi, '').trim();
 const fence = s.match(/```(?:markdown|md)?\s*([\s\S]*?)```/i);
 if (fence) s = fence[1].trim();
 else if (/^```/i.test(s)) s = s.replace(/^```[^\n]*\n?/i, '').replace(/\s*```$/i, '').trim();
@@ -256,4 +265,119 @@ export function parseArcLoopAuditResult(rawText) {
     } catch {
         return [];
     }
+}
+
+// ==================== 编年史时间线智能梳理（划分过往回忆 + 整合同步平行视角） ====================
+
+export function buildTimelineOrganizeMessages({ timelineMarkdown = '', settings = null, stContext = null } = {}) {
+    const parsed = parsePageMarkdown(timelineMarkdown || '');
+    const fbSec = parsed.sections.find((s) => s.heading === '过往回忆与前史补完');
+    const evSec = parsed.sections.find((s) => s.heading === '事件年表');
+    const fbLines = fbSec ? parseSectionBullets(fbSec.content || '') : [];
+    const evLines = evSec ? parseSectionBullets(evSec.content || '') : [];
+    // 保留最近最多 120 条事件供梳理，避免极长存档撑爆输出窗口
+    const recentEvents = evLines.slice(-120);
+    const customRules = (settings?.prompts?.customRules || '').trim() || '（无额外自定义约束）';
+
+    const userContent = [
+        '你是长篇角色扮演编年史时间线整理器。',
+        '请整理下方【待梳理事件年表】与【已有过往回忆】，解决两类常见问题：',
+        '1. 若事件年表中混入了回忆/插叙/前史事件（提到过去发生的事），请移入 flashbacks 数组，并用 [F原楼层][过往回忆·剧情时间] 标注；',
+        '2. 若不同楼层记述了同一剧情时间段内同步进行的平行视角，请在 events 数组中为它们统一标注相同的剧情时间坐标（如 [F310][第3天·夜] 与 [F315][同步视角·第3天·夜]），按故事内真实时间顺序排列；',
+        '3. 严禁编造新事件，严禁删除原有关键事实，务必完整保留每条原有的 [Fxxx] 楼层号与末尾 cite:... 溯源标签。',
+        '',
+        '严格输出单个 JSON 对象：',
+        '{"flashbacks":["[F500][过往回忆·三年前] ... cite:..."],"events":["[F310][第3天·夜] ... cite:...","[F315][同步视角·第3天·夜] ... cite:..."]}',
+        '',
+        '【用户自定义约束】',
+        customRules,
+        '',
+        '【已有过往回忆与前史补完】',
+        fbLines.map((l) => `- ${l}`).join('\n') || '（无）',
+        '',
+        '【待梳理事件年表】',
+        recentEvents.map((l) => `- ${l}`).join('\n') || '（无）'
+    ].join('\n');
+
+    return composeMessagesWithStPreset({
+        baseSystemContent: '你是长篇编年史时间线整理器，只输出合法 JSON 对象，不加解释。',
+        userTaskContent: userContent,
+        settings,
+        stContext,
+        stage: 'extract'
+    });
+}
+
+export function parseTimelineOrganizeResult(rawText) {
+    let obj = null;
+    try {
+        obj = typeof rawText === 'string' ? repairTruncatedJson(rawText) : rawText;
+    } catch {
+        return null;
+    }
+    if (!obj || typeof obj !== 'object') return null;
+    const cleanLines = (arr) => (Array.isArray(arr) ? arr : [])
+        .map((x) => String(x || '').replace(/^\s*[-*]\s+/, '').trim())
+        .filter(Boolean);
+    const flashbacks = cleanLines(obj.flashbacks);
+    const events = cleanLines(obj.events);
+    if (flashbacks.length === 0 && events.length === 0) return null;
+    return { flashbacks, events };
+}
+
+/** 将模型梳理后的回忆与年表安全写回 timeline.md（遵守整页锁/小节锁，保留超出窗口的更早历史条目）。 */
+export function applyTimelineOrganizationToPage(timelineMarkdown = '', organized = null, { compiledThrough = 0 } = {}) {
+    if (!organized) return { changed: false, skippedLocked: false, markdown: timelineMarkdown, flashbackCount: 0, eventCount: 0 };
+    const page = parsePageMarkdown(timelineMarkdown || '');
+    if (isPageLocked(page)) {
+        return { changed: false, skippedLocked: true, markdown: timelineMarkdown, flashbackCount: 0, eventCount: 0 };
+    }
+
+    const evSec = ensureSection(page, '事件年表');
+    const fbSec = ensureSection(page, '过往回忆与前史补完');
+    const oldEvents = parseSectionBullets(evSec.content || '');
+    const oldFlashbacks = parseSectionBullets(fbSec.content || '');
+    const prefixOlder = oldEvents.length > 120 ? oldEvents.slice(0, oldEvents.length - 120) : [];
+
+    // 防止模型抽风把原本大量事件删空（至少保留原条目 50% 以上才接受替换）
+    const totalInput = oldFlashbacks.length + Math.min(oldEvents.length, 120);
+    const totalOutput = organized.flashbacks.length + organized.events.length;
+    if (totalInput >= 6 && totalOutput < Math.floor(totalInput * 0.5)) {
+        return { changed: false, skippedLocked: false, markdown: timelineMarkdown, flashbackCount: oldFlashbacks.length, eventCount: oldEvents.length, rejectedShrink: true };
+    }
+
+    let changed = false;
+    if (!isSectionLocked(page, '过往回忆与前史补完') && organized.flashbacks.length > 0) {
+        const nextFb = formatSectionBullets(organized.flashbacks);
+        if (nextFb !== fbSec.content) {
+            fbSec.content = nextFb;
+            changed = true;
+        }
+    }
+    if (!isSectionLocked(page, '事件年表') && organized.events.length > 0) {
+        const mergedEvents = organizeTimelineBullets([...prefixOlder, ...organized.events]);
+        const nextEv = formatSectionBullets(mergedEvents);
+        if (nextEv !== evSec.content) {
+            evSec.content = nextEv;
+            changed = true;
+        }
+    }
+    if (compiledThrough > 0) {
+        page.frontmatter.timeline_organized_through = compiledThrough;
+    }
+    // 将「过往回忆与前史补完」置于「事件年表」前，阅读顺序更符合编年史直觉
+    const fbIdx = page.sections.findIndex((s) => s.heading === '过往回忆与前史补完');
+    const evIdx = page.sections.findIndex((s) => s.heading === '事件年表');
+    if (fbIdx > evIdx && evIdx >= 0) {
+        const [fbItem] = page.sections.splice(fbIdx, 1);
+        page.sections.splice(evIdx, 0, fbItem);
+    }
+
+    return {
+        changed,
+        skippedLocked: false,
+        markdown: serializePageMarkdown(page),
+        flashbackCount: parseSectionBullets(fbSec.content || '').length,
+        eventCount: parseSectionBullets(evSec.content || '').length
+    };
 }

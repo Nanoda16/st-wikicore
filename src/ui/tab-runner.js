@@ -352,6 +352,10 @@ export function createRunnerTab(app) {
                             <input type="checkbox" id="wc-auto-profile-synth" ${settings.runner.autoProfileSynthesis ? 'checked' : ''} />
                             <span>人物关系或状态过时时后台静默综合刷新画像</span>
                         </label>
+                        <label class="wc-check-row" style="min-height:34px;">
+                            <input type="checkbox" id="wc-auto-timeline-org" ${settings.runner.autoTimelineOrganize ? 'checked' : ''} />
+                            <span>时间线推进时后台静默划分过往回忆与同步平行视角</span>
+                        </label>
                     </div>
                     <div class="wc-row" style="justify-content:space-between;">
                         <label class="wc-check-row" style="min-height:36px;">
@@ -463,6 +467,10 @@ export function createRunnerTab(app) {
             await app.settingsStore.setPath('runner.autoProfileSynthesis', e.target.checked);
             showToast(e.target.checked ? '已开启：角色过时时后台静默刷新画像' : '已关闭：人物画像改为手动刷新');
         });
+        compileSection.querySelector('#wc-auto-timeline-org')?.addEventListener('change', async (e) => {
+            await app.settingsStore.setPath('runner.autoTimelineOrganize', e.target.checked);
+            showToast(e.target.checked ? '已开启：时间线推进时后台静默划分回忆与同步视角' : '已关闭：时间线梳理改为手动触发');
+        });
         compileSection.querySelector('#wc-auto-hide-compiled').addEventListener('change', async (e) => {
             await app.settingsStore.setPath('runner.autoHideCompiledFloors', e.target.checked);
             showToast(e.target.checked ? '已开启：总结入库后自动隐藏已编译楼层' : '已关闭：编译后不再自动隐藏楼层');
@@ -573,6 +581,18 @@ export function createRunnerTab(app) {
                         <button type="button" class="wc-btn wc-btn-primary wc-btn-sm" id="wc-arc-btn" ${qState.isRunning || !arcReady || !hasApi ? 'disabled' : ''}>结卷归档${arcReady ? ` (${arcReady})` : ''}</button>
                     </div>
                 </div>
+                <div class="wc-maint-row">
+                    <div class="wc-maint-info">
+                        <div class="wc-row" style="gap:8px;">
+                            <strong>时间线智能梳理</strong>
+                            <span class="wc-tag">回忆与平行视角</span>
+                        </div>
+                        <div class="wc-muted">将年表中的过往回忆分入前史区，并按剧情时间聚拢同步进行的平行视角</div>
+                    </div>
+                    <div class="wc-row">
+                        <button type="button" class="wc-btn wc-btn-sm" id="wc-timeline-org-btn" ${qState.isRunning || !head || !hasApi ? 'disabled' : ''}>梳理时间线</button>
+                    </div>
+                </div>
                 ${legacyArchiveCount > 0 ? `
                     <div class="wc-maint-row">
                         <div class="wc-maint-info">
@@ -625,6 +645,17 @@ export function createRunnerTab(app) {
                 showToast(report.length ? `整卷归档完成（${report.length} 卷）` : '暂无可结卷区间');
             } catch (err) {
                 showToast(`整卷归档失败：${err?.message || err}`);
+            }
+            renderRunner(container);
+        });
+        maintSection.querySelector('#wc-timeline-org-btn')?.addEventListener('click', async () => {
+            if (!window.confirm('将调用副模型 1 次梳理 wiki/_meta/timeline.md（划分过往回忆与聚拢同步平行视角），原始事实不删且可在时光机单独回滚。确定开始？')) return;
+            showLogPanel = true;
+            try {
+                const res = await app.jobQueue.runTimelineOrganizePass({ minEvents: 2, minNewFloors: 0 });
+                showToast(res?.changed ? `时间线梳理完成（回忆 ${res.flashbackCount} 条 · 年表 ${res.eventCount} 条）` : '当前时间线无需调整');
+            } catch (err) {
+                showToast(`时间线梳理失败：${err?.message || err}`, 'danger');
             }
             renderRunner(container);
         });

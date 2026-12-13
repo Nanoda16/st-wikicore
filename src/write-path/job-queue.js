@@ -30,6 +30,7 @@ import {
     executeHideCompiledFloorsNow,
     executeMergeArchivesPass,
     executeProfileSynthesisPass,
+    executeTimelineOrganizePass,
     executeUnhideAfterRollback,
     executeUnhideAllByWikicore,
     inspectArcStatus,
@@ -834,6 +835,10 @@ export class CompileJobQueue {
 
     async runProfileSynthesisPass(options = {}) {
         return executeProfileSynthesisPass(this, options);
+    }
+
+    async runTimelineOrganizePass(options = {}) {
+        return executeTimelineOrganizePass(this, options);
     }
 
     // 全量清理配套：清空全部批次记录与待审队列（全量重建时用）

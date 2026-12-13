@@ -52,7 +52,9 @@ export const LOCKED_EXTRACTION_SCHEMA = `{
   "events": [
     {
       "floor": 12,
-      "reality": "fact | dream | imagination | lie | rumor | flashback",
+      "reality": "fact | dream | imagination | lie | rumor",
+      "temporal": "present | flashback | parallel",
+      "story_time": "可选：故事内时间坐标（如 第3天·夜 / 三年前·冬），与本批主时间一致可留空",
       "actors": ["行动者正名"],
       "witnesses": ["当时真正在场见证该事件的角色正名"],
       "summary": "简明客观的事件描述",
@@ -184,7 +186,8 @@ export const DEFAULT_PROMPTS = {
         '规则：',
         '- 对敏感冲突或亲密桥段统一使用中性、概括的档案书面语记录关系变化与事件结果，严禁摘抄露骨感官词汇。',
         '- 将原文中的“昨晚、次日、三天后”等相对时间尽量锚定换算为本批次的具体剧情时间刻度。',
-        '- reality 枚举：客观事实填 fact，梦境填 dream，心理臆想填 imagination，谎言填 lie，传闻填 rumor，回忆填 flashback。',
+        '- reality 管真假：客观发生填 fact，梦境填 dream，心理臆想填 imagination，谎言填 lie，传闻填 rumor。',
+        '- temporal 管时间性：当下主线推进填 present；提及真实发生过的过往回忆/前史填 flashback（并尽量在 story_time 填明如“三年前”）；与先前剧情同一时间段同步发生的另一视角填 parallel（并在 story_time 沿用同一时间坐标以便自动聚拢）。',
         '- actors 填事件核心当事人，witnesses 只填当时在场且能感知该事件的角色，严禁填入不在场角色。',
         '- 只为核心人物、一级主地点、核心势力与重要物品建页；房间、走廊、教室等子区域归入一级主地点，不单独建页。',
         '- 已有实体严格沿用【已有实体简表】中的正名。',
@@ -215,7 +218,8 @@ export const DEFAULT_PROMPTS = {
     ].join('\n'),
 
     arc: [
-        '你是长篇角色扮演编年史整理助手。根据以下多幕摘要，提炼一份结构化的【整卷归档摘要】，包含主线推进、关键转折、人物格局变化与遗留伏笔。',
+        '你是长篇角色扮演编年史整理助手。根据以下多幕摘要，按故事内真实时间顺序提炼一份结构化的【整卷归档摘要】，包含主线推进、关键转折、人物格局变化与遗留伏笔。',
+        '若多幕中存在同步进行的平行视角，请按同一剧情时间段整合叙述；若包含过往回忆或前史补完，请单列「过往回忆补完」小节，避免与当下主线混淆。',
         '保留关键 [[实体双链]] 与楼层跨度，字数 500–800 字。',
         '',
         '【用户自定义编译约束】',
@@ -245,6 +249,7 @@ export function createDefaultSettings() {
             autoHideKeepFloors: 4,
             autoArcCompile: false,
             autoProfileSynthesis: false,
+            autoTimelineOrganize: false,
             wakeLock: false
         },
 

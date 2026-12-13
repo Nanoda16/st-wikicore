@@ -16,6 +16,12 @@ export const VALID_REALITIES = new Set([
     'flashback'
 ]);
 
+const VALID_TEMPORALS = new Set([
+    'present',
+    'flashback',
+    'parallel'
+]);
+
 export const VALID_CATEGORIES = new Set([
     'character',
     'location',
@@ -379,10 +385,21 @@ export function parseAndValidateChangeset(rawText, fallbackBatchId = '') {
             .filter((e) => e && typeof e === 'object' && e.summary)
             .map((e) => {
                 const rawReality = String(e.reality || 'fact').trim().toLowerCase();
+                const rawTemporal = String(e.temporal || '').trim().toLowerCase();
+                // 兼容旧模型把回忆写在 reality="flashback"：真实性与时间性正交拆分，非虚构回忆归为 fact + flashback
+                let reality = VALID_REALITIES.has(rawReality) ? rawReality : 'rumor';
+                let temporal = VALID_TEMPORALS.has(rawTemporal) ? rawTemporal : 'present';
+                if (reality === 'flashback') {
+                    reality = 'fact';
+                    temporal = 'flashback';
+                }
+                const storyTime = String(e.story_time || e.storyTime || '').trim().replace(/[\r\n\[\]]+/g, ' ').slice(0, 40);
                 return {
                     floor: Number(e.floor) || 0,
                     // 任何未知 reality 严禁当作 fact，降级为 rumor 守住防幻觉底线
-                    reality: VALID_REALITIES.has(rawReality) ? rawReality : 'rumor',
+                    reality,
+                    temporal,
+                    story_time: storyTime,
                     actors: toStrArr(e.actors),
                     witnesses: toStrArr(e.witnesses),
                     summary: String(e.summary || '').trim(),

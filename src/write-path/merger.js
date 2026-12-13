@@ -208,6 +208,65 @@ function addSourceIfMissing(page, rawRelPath) {
     }
 }
 
+const TIMELINE_NON_TIME_TAGS = new Set(['dream', 'imagination', 'lie', 'rumor', 'flashback', '过往回忆', '秘密已曝光']);
+
+function normalizeStoryTimeLabel(raw = '') {
+    const clean = String(raw || '').trim().replace(/[\r\n\[\]]+/g, ' ').replace(/\s+/g, ' ');
+    if (!clean || clean === '?' || clean === '未知' || clean === '延续前文' || clean === '同前') return '';
+    return clean.slice(0, 32);
+}
+
+/** 从时间线条目提取归一化后的剧情时间坐标键（如 [F315][同步视角·第3天·夜] -> 第3天夜），用于确定性聚拢平行视角。 */
+export function extractTimelineStoryTimeKey(line = '') {
+    const m = String(line || '').match(/^\[F\d+\]\[([^\]]+)\]/);
+    if (!m) return '';
+    let tag = m[1].trim();
+    if (!tag || TIMELINE_NON_TIME_TAGS.has(tag.toLowerCase())) return '';
+    if (tag.startsWith('同步视角·') || tag.startsWith('平行视角·')) {
+        tag = tag.slice(5).trim();
+    } else if (tag === '同步视角' || tag === '平行视角') {
+        return '';
+    }
+    if (!tag || tag.startsWith('过往回忆')) return '';
+    return tag.replace(/[\s·•\-—/／:：,，]+/g, '').toLowerCase();
+}
+
+/**
+ * 确定性时间线聚拢排序（零 token 成本）：
+ * 1. 先按楼层升序保底；
+ * 2. 若后楼层出现与先前事件相同剧情时间坐标的同步/平行视角条目，自动聚拢到该时间坐标首次出现的槽位，组内保持楼层升序。
+ */
+export function organizeTimelineBullets(bullets = []) {
+    if (!Array.isArray(bullets) || bullets.length < 2) return bullets || [];
+    const byFloor = bullets
+        .map((b, i) => ({ b, i, k: extractBulletFloor(b, Number.MAX_SAFE_INTEGER) }))
+        .sort((x, y) => (x.k - y.k) || (x.i - y.i))
+        .map((d) => d.b);
+
+    const groupsByKey = new Map();
+    const orderSlots = [];
+    for (const line of byFloor) {
+        const key = extractTimelineStoryTimeKey(line);
+        if (!key) {
+            orderSlots.push({ type: 'single', line });
+            continue;
+        }
+        if (!groupsByKey.has(key)) {
+            const bucket = [line];
+            groupsByKey.set(key, bucket);
+            orderSlots.push({ type: 'group', key, bucket });
+        } else {
+            groupsByKey.get(key).push(line);
+        }
+    }
+    const out = [];
+    for (const slot of orderSlots) {
+        if (slot.type === 'single') out.push(slot.line);
+        else out.push(...slot.bucket);
+    }
+    return out;
+}
+
 export async function mergeChangeset({
     currentFiles = {},
     changeset,
@@ -365,22 +424,57 @@ export async function mergeChangeset({
         addSourceIfMissing(entry.page, rawRelPath);
     }
 
-    // 2. 处理 events —— 核心代码级防全知推导 & 非事实物理隔离，同步保留纠偏楼层供下游体检一致校验
+    // 2. 处理 events —— 核心代码级防全知推导 & 真实性/时间性正交分流
     const timelineLines = [];
+    const flashbackTimelineLines = [];
     const normalizedEvents = [];
+    const batchDefaultTime = normalizeStoryTimeLabel(changeset.story_time?.start || changeset.story_time?.end || '');
     for (const ev of changeset.events || []) {
         const fl = normalizeBatchFloor(ev.floor, floorRange);
         const cite = makeCiteTag(rawRelPath, fl);
         const witnesses = Array.from(new Set((ev.witnesses || []).map(resolveName).filter((n) => n && !isBlacklisted(n))));
         const actors = Array.from(new Set((ev.actors || []).map(resolveName).filter((n) => n && !isBlacklisted(n))));
-        normalizedEvents.push({ ...ev, floor: fl, actors, witnesses });
+        let reality = String(ev.reality || 'fact').trim().toLowerCase();
+        let temporal = String(ev.temporal || 'present').trim().toLowerCase();
+        if (reality === 'flashback') {
+            reality = 'fact';
+            temporal = 'flashback';
+        }
+        const evStoryTime = normalizeStoryTimeLabel(ev.story_time || ev.storyTime || '');
+        const effectiveStoryTime = evStoryTime || (temporal === 'present' ? batchDefaultTime : '');
+        normalizedEvents.push({ ...ev, floor: fl, reality, temporal, story_time: effectiveStoryTime, actors, witnesses });
         const actorSet = new Set(actors);
         const summaryStr = String(ev.summary || '');
 
-        if (ev.reality === 'fact') {
+        if (reality === 'fact' && temporal === 'flashback') {
+            // 真实发生过的过往回忆/前史：不混入梦境/谎言非事实区，也不污染当下主时间线，
+            // 写入相关角色「过往历程」与 timeline.md 的「过往回忆与前史补完」独立分区。
+            const fbTag = evStoryTime ? `[过往回忆·${evStoryTime}]` : '[过往回忆]';
+            const fbLine = `[F${fl}]${fbTag} ${ev.summary}${cite}`;
+            const targetNames = actors.length > 0 ? actors : witnesses;
+            for (const tName of targetNames) {
+                const entry = loadOrCreateEntity(tName, 'character', { first_floor: fl });
+                if (!entry) continue;
+                if (isSectionLocked(entry.page, '过往历程')) {
+                    protectedLogs.push(`小节已锁定，跳过写入 [${entry.name}##过往历程]：F${fl}`);
+                    continue;
+                }
+                const sec = ensureSection(entry.page, '过往历程');
+                appendUniqueBullet(sec, fbLine);
+                entry.page.frontmatter.updated_through = Math.max(Number(entry.page.frontmatter.updated_through || 0), fl);
+                addSourceIfMissing(entry.page, rawRelPath);
+            }
+            flashbackTimelineLines.push(fbLine);
+        } else if (reality === 'fact') {
             // 防全知推导：仅写入当时真正在场的 witnesses；同时当多人在场(>=3人)且有明确 actors 时，
             // 仅写入核心当事人或摘要中明确提及正名/别名的在场角色，避免无关旁观者页被他人事件填满。
             const filterBystanders = witnesses.length >= 3 && actors.length > 0;
+            const parallelPrefix = temporal === 'parallel'
+                ? (effectiveStoryTime ? `[同步视角·${effectiveStoryTime}] ` : '[同步视角] ')
+                : '';
+            const timelineTimeTag = temporal === 'parallel'
+                ? (effectiveStoryTime ? `[同步视角·${effectiveStoryTime}]` : '[同步视角]')
+                : (effectiveStoryTime ? `[${effectiveStoryTime}]` : '');
             for (const wName of witnesses) {
                 if (filterBystanders && !actorSet.has(wName)) {
                     const pid = normalizePageId(wName);
@@ -396,13 +490,13 @@ export async function mergeChangeset({
                     continue;
                 }
                 const sec = ensureSection(entry.page, '已知事实');
-                appendUniqueBullet(sec, `[F${fl}] ${ev.summary}${cite}`);
+                appendUniqueBullet(sec, `[F${fl}] ${parallelPrefix}${ev.summary}${cite}`);
                 entry.page.frontmatter.updated_through = Math.max(Number(entry.page.frontmatter.updated_through || 0), fl);
                 addSourceIfMissing(entry.page, rawRelPath);
             }
-            timelineLines.push(`[F${fl}] ${ev.summary}${cite}`);
+            timelineLines.push(`[F${fl}]${timelineTimeTag} ${ev.summary}${cite}`);
         } else {
-            // dream / imagination / lie / rumor / flashback 强制隔离至「## 非事实记录」，绝不混入事实区！
+            // dream / imagination / lie / rumor 强制隔离至「## 非事实记录」，绝不混入事实区！
             const targetNames = actors.length > 0 ? actors : witnesses;
             for (const tName of targetNames) {
                 const entry = loadOrCreateEntity(tName, 'character', { first_floor: fl });
@@ -412,7 +506,7 @@ export async function mergeChangeset({
                     continue;
                 }
                 const sec = ensureSection(entry.page, '非事实记录');
-                appendUniqueBullet(sec, `[F${fl}][${ev.reality}] ${ev.summary}${cite}`);
+                appendUniqueBullet(sec, `[F${fl}][${reality}] ${ev.summary}${cite}`);
                 entry.page.frontmatter.updated_through = Math.max(Number(entry.page.frontmatter.updated_through || 0), fl);
                 addSourceIfMissing(entry.page, rawRelPath);
             }
@@ -652,10 +746,18 @@ export async function mergeChangeset({
     }
 
     const timelinePage = loadExistingMeta('wiki/_meta/timeline.md', '编年史时间线');
-    if (timelinePage && !isPageLocked(timelinePage) && timelineLines.length > 0) {
-        const sec = ensureSection(timelinePage, '事件年表');
-        if (!isSectionLocked(timelinePage, '事件年表')) {
-            for (const line of timelineLines) appendUniqueBullet(sec, line);
+    if (timelinePage && !isPageLocked(timelinePage) && (timelineLines.length > 0 || flashbackTimelineLines.length > 0)) {
+        if (flashbackTimelineLines.length > 0) {
+            const fbSec = ensureSection(timelinePage, '过往回忆与前史补完');
+            if (!isSectionLocked(timelinePage, '过往回忆与前史补完')) {
+                for (const line of flashbackTimelineLines) appendUniqueBullet(fbSec, line);
+            }
+        }
+        if (timelineLines.length > 0) {
+            const sec = ensureSection(timelinePage, '事件年表');
+            if (!isSectionLocked(timelinePage, '事件年表')) {
+                for (const line of timelineLines) appendUniqueBullet(sec, line);
+            }
         }
         timelinePage.frontmatter.updated_through = floorRange[1];
     }
@@ -814,7 +916,13 @@ export async function mergeChangeset({
     };
     for (const [relPath, page] of parsedCache.entries()) {
         sortSectionByFloor(page, '已知事实');
-        sortSectionByFloor(page, '事件年表');
+        const tlSec = page.sections.find((s) => s.heading === '事件年表');
+        if (tlSec) {
+            const bullets = parseSectionBullets(tlSec.content || '');
+            if (bullets.length >= 2) {
+                tlSec.content = formatSectionBullets(organizeTimelineBullets(bullets));
+            }
+        }
         nextFiles[relPath] = serializePageMarkdown(page);
     }
 

@@ -17,11 +17,15 @@ import {
     serializeLedger,
     syncLedgerToMarkdownFiles
 } from '../engine/loop-ledger.js';
+import { parsePageMarkdown, parseSectionBullets } from '../engine/markdown-ast.js';
 import { chatCompletion } from './api-client.js';
 import {
+    applyTimelineOrganizationToPage,
     buildArcLoopAuditMessages,
+    buildTimelineOrganizeMessages,
     compileArcGroup,
     parseArcLoopAuditResult,
+    parseTimelineOrganizeResult,
     planArcGroups
 } from './arc-compiler.js';
 import {
@@ -516,18 +520,133 @@ export async function executeProfileSynthesisPass(queue, {
     });
 }
 
-// ==================== 5. 统一后台静默自动维护钩子（后置低优先级，共用独占锁与切聊护栏） ====================
+// ==================== 5. 编年史时间线智能梳理（回忆分区 + 同步平行视角整合） ====================
+
+const TIMELINE_PATH = 'wiki/_meta/timeline.md';
+
+export async function executeTimelineOrganizePass(queue, {
+    allowNested = false,
+    minEvents = 4,
+    minNewFloors = 0,
+    callModelOverride = null
+} = {}) {
+    const head = await queue.vcs.getHeadCommit();
+    if (!head) throw new Error('当前未初始化记忆库，请先初始化或启动冷启动向导');
+    const files = await queue.vcs.readTreeFiles(head.tree);
+    const tlMd = files[TIMELINE_PATH] || '';
+    if (!tlMd.trim()) {
+        queue._pushLog('时间线梳理：尚无事件年表记录，跳过');
+        return { changed: false, commit: null };
+    }
+    const parsed = parsePageMarkdown(tlMd);
+    const evSec = parsed.sections.find((s) => s.heading === '事件年表');
+    const evCount = evSec ? parseSectionBullets(evSec.content || '').length : 0;
+    const compiledThrough = Number(head.compiledThrough || 0);
+    const lastOrgThrough = Number(parsed.frontmatter?.timeline_organized_through || 0);
+    if (evCount < minEvents) {
+        queue._pushLog(`时间线梳理：事件年表仅 ${evCount} 条，未达梳理门槛（${minEvents} 条）`);
+        return { changed: false, commit: null };
+    }
+    if (minNewFloors > 0 && compiledThrough - lastOrgThrough < minNewFloors) {
+        return { changed: false, commit: null, skippedInterval: true };
+    }
+
+    const settings = queue.settingsStore.get();
+    let profile = null;
+    let apiKey = '';
+    if (!callModelOverride) {
+        if (!(await queue.settingsStore.hasConfiguredApi())) {
+            throw new Error('时间线梳理需要副模型 API，请先在 API 页签配好再运行');
+        }
+        profile = queue.settingsStore.getProfileForTask('polish') || queue.settingsStore.getProfileForTask('extract');
+        apiKey = await queue.settingsStore.getApiKey(profile?.id);
+    }
+
+    return await runExclusiveVaultTask(queue, '时间线智能梳理', { allowNested }, async ({ signal, targetVaultId, targetChatId, isStillSameContext }) => {
+        queue.activeTaskProgress = 35;
+        queue._pushLog(`[时间线梳理] 正在整理 ${evCount} 条事件（划分过往回忆与同步平行视角）…`);
+        const stContext = queue.stContextProvider ? queue.stContextProvider() : null;
+        const messages = buildTimelineOrganizeMessages({ timelineMarkdown: tlMd, settings, stContext });
+        const rawText = callModelOverride
+            ? await callModelOverride({ messages, signal })
+            : await chatCompletion({
+                profile,
+                apiKey,
+                messages,
+                responseFormatJson: true,
+                connectionMode: settings.api.connectionMode,
+                stContext,
+                useStProxy: settings.api.useStProxy,
+                fetchImpl: queue.fetchImpl,
+                signal
+            });
+        if (!isStillSameContext()) {
+            queue._pushLog('[时间线梳理] 落盘前检测到聊天已切换，跳过提交以防串库');
+            return { changed: false, commit: null, switchedContext: true };
+        }
+        const organized = parseTimelineOrganizeResult(rawText);
+        if (!organized) {
+            queue._pushLog('[时间线梳理] 模型返回未能解析出有效条目，已安全跳过');
+            return { changed: false, commit: null };
+        }
+        const applied = applyTimelineOrganizationToPage(tlMd, organized, { compiledThrough });
+        if (applied.skippedLocked) {
+            queue._pushLog('[时间线梳理] timeline.md 已锁定，跳过写入');
+            return { changed: false, commit: null, skippedLocked: true };
+        }
+        if (applied.rejectedShrink) {
+            queue._pushLog('[时间线梳理] 检测到模型缩减条目过多，已触发防丢失拦截跳过');
+            return { changed: false, commit: null, rejectedShrink: true };
+        }
+        if (!applied.changed) {
+            queue._pushLog('[时间线梳理] 当前时间线结构已很清晰，无需变更');
+            return { changed: false, commit: null };
+        }
+        const nextFiles = { ...files, [TIMELINE_PATH]: applied.markdown };
+        const commit = await queue.vcs.createCommit({
+            vaultId: head.vaultId,
+            parentId: head.commitId,
+            chatId: targetChatId || head.chatId || '',
+            filesMap: nextFiles,
+            floorRange: head.floorRange || [0, compiledThrough],
+            compiledThrough,
+            source: 'timeline-organize',
+            summary: `时间线梳理：过往回忆 ${applied.flashbackCount} 条 · 主线与平行视角 ${applied.eventCount} 条`,
+            activate: true
+        });
+        queue.activeTaskProgress = 100;
+        queue._pushLog(`时间线梳理完成：过往回忆 ${applied.flashbackCount} 条，事件年表 ${applied.eventCount} 条（可在时光机单独回滚）`);
+        await finalizeMaintenanceCommit(queue, commit, nextFiles, '时间线梳理', 'timeline-organize-done', { targetVaultId, targetChatId });
+        return { changed: true, commit, flashbackCount: applied.flashbackCount, eventCount: applied.eventCount };
+    });
+}
+
+// ==================== 6. 统一后台静默自动维护钩子（后置低优先级，共用独占锁与切聊护栏） ====================
 
 export async function runAutoMaintenanceHooks(queue, { allowNested = true } = {}) {
     const settings = queue.settingsStore.get();
     const runner = settings?.runner || {};
     if (!settings?.enabled || runner.mode === 'frozen') return { ran: [] };
-    if (!runner.autoArcCompile && !runner.autoProfileSynthesis) return { ran: [] };
+    if (!runner.autoArcCompile && !runner.autoProfileSynthesis && !runner.autoTimelineOrganize) return { ran: [] };
     if (queue.isPaused) return { ran: [] };
     if (!(await queue.settingsStore.hasConfiguredApi())) return { ran: [] };
 
     const ran = [];
-    if (runner.autoArcCompile) {
+    if (runner.autoTimelineOrganize && !queue.isPaused) {
+        try {
+            const res = await executeTimelineOrganizePass(queue, {
+                allowNested,
+                minEvents: 8,
+                minNewFloors: 20
+            });
+            if (res?.commit) ran.push('timeline-organize');
+            if (res?.switchedContext) return { ran, switchedContext: true };
+        } catch (err) {
+            queue._pushLog(`[自动维护] 后台时间线梳理跳过（不影响正文）：${err?.message || err}`);
+        }
+    }
+
+    if (runner.autoArcCompile && !queue.isPaused) {
         try {
             const arcStatus = await inspectArcStatus(queue);
             if (arcStatus.readyGroups?.length > 0) {

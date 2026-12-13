@@ -21,7 +21,8 @@ import { mountTopPill, registerNativeQuickReply } from './src/ui/top-pill.js';
 import { WorkspaceDialog, showToast } from './src/ui/workspace-dialog.js';
 import { CompileJobQueue } from './src/write-path/job-queue.js';
 import { purgeFloorRangeFromFiles } from './src/write-path/merger.js';
-import { totalFloors, detectFloorShift, extractRangesFrom, applyUnhideRangesInHost } from './src/engine/floors.js';
+import { reconcileLedgerWithMarkdownDiff } from './src/engine/loop-ledger.js';
+import { totalFloors } from './src/engine/floors.js';
 
 function getSillyTavernContext() {
     if (typeof window !== 'undefined' && typeof window.SillyTavern?.getContext === 'function') {
@@ -128,6 +129,41 @@ export async function bootstrapWikiCoreApp({
         getCharacterInfo,
         getStContext: () => (jobQueue.stContextProvider ? jobQueue.stContextProvider() : null),
         persistMetadataPointer,
+        async commitFilesMutation({
+            prevFiles = null,
+            filesMap,
+            summary = '',
+            source = 'manual-edit',
+            floorRange = null,
+            compiledThrough = null,
+            stagingVault = null,
+            removedPromiseMode = 'delete',
+            syncEmbeddings = true
+        } = {}) {
+            const head = await vcs.getHeadCommit();
+            const baseFiles = prevFiles || (head ? await vcs.readTreeFiles(head.tree) : {});
+            const effCompiled = compiledThrough !== null ? Number(compiledThrough) : Number(head?.compiledThrough || 0);
+            const { filesMap: finalFiles } = reconcileLedgerWithMarkdownDiff(baseFiles, filesMap, {
+                removedPromiseMode,
+                currentFloor: effCompiled
+            });
+            const commit = await vcs.createCommit({
+                vaultId: head?.vaultId || `vault_${Date.now().toString(36)}`,
+                parentId: head?.commitId || null,
+                filesMap: finalFiles,
+                floorRange: floorRange || head?.floorRange || [0, 0],
+                compiledThrough: effCompiled,
+                source,
+                summary,
+                stagingVault
+            });
+            await persistMetadataPointer(vcs.buildMetadataPointer(commit));
+            if (syncEmbeddings) {
+                jobQueue._syncEmbeddingsBackground(commit.vaultId, finalFiles, source);
+            }
+            await app.syncStatus();
+            return commit;
+        },
         workspace: null,
         topPill: null,
         extDrawer: null,
@@ -243,12 +279,7 @@ export async function bootstrapWikiCoreApp({
                     const res = await vcs.alignToFloorDrift(msgs, { purgeFn: purgeFloorRangeFromFiles });
                     if (res.ok && res.commit) {
                         await persistMetadataPointer(vcs.buildMetadataPointer(res.commit));
-                        const hiddenAll = await vcs.getVaultHiddenRanges(res.commit.vaultId);
-                        const toUnhide = extractRangesFrom(hiddenAll, Math.max(0, Number(res.safeFloor || 0)));
-                        if (toUnhide.length > 0) {
-                            await applyUnhideRangesInHost(getCtx(), toUnhide).catch(() => null);
-                            await vcs.removeVaultHiddenRanges(res.commit.vaultId, toUnhide);
-                        }
+                        await jobQueue.unhideAfterRollback(res.commit).catch(() => null);
                         jobQueue._pushLog(`✓ ${res.note}`);
                         showToast(res.note, 'ok');
                         await app.syncStatus();

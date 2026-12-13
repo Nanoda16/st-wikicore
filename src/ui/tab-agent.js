@@ -2,6 +2,8 @@
 // 布局：顶栏 1 行会话与权限控制 + 独立带边框对话消息窗（空态引导 + 气泡流 + 内联工具轨迹 + 实时工作气泡）+ 待确认卡片 + 贴底输入栏
 
 import { classifyApiProfile } from '../config/defaults.js';
+import { findOverlappingRawPaths } from '../engine/raw-slice.js';
+import { reconcileLedgerWithMarkdownDiff } from '../engine/loop-ledger.js';
 import { chatCompletion } from '../write-path/api-client.js';
 import {
     WikiAgentTools,
@@ -82,12 +84,26 @@ export function createAgentTab(app) {
         },
         getHeadFiles: () => app.vcs.getActiveFiles(),
         saveFiles: async (partial, summary) => {
-            const head = await app.vcs.getHeadCommit();
             const files = await app.vcs.getActiveFiles();
+            const merged = { ...files, ...partial };
+            if (typeof app.commitFilesMutation === 'function') {
+                await app.commitFilesMutation({
+                    prevFiles: files,
+                    filesMap: merged,
+                    summary,
+                    source: 'agent-edit'
+                });
+                return;
+            }
+            const head = await app.vcs.getHeadCommit();
+            const { filesMap: cleanFiles } = reconcileLedgerWithMarkdownDiff(files, merged, {
+                removedPromiseMode: 'delete',
+                currentFloor: Number(head?.compiledThrough || 0)
+            });
             const commit = await app.vcs.createCommit({
                 vaultId: head?.vaultId || `vault_${Date.now().toString(36)}`,
                 parentId: head?.commitId || null,
-                filesMap: { ...files, ...partial },
+                filesMap: cleanFiles,
                 floorRange: head?.floorRange || [0, 0],
                 compiledThrough: head?.compiledThrough || 0,
                 source: 'agent-edit',
@@ -99,15 +115,7 @@ export function createAgentTab(app) {
         readRawRange: async (startFloor, endFloor, { includeRawTags = false } = {}) => {
             const head = await app.vcs.getHeadCommit();
             const tree = head?.tree || {};
-            const matchedPaths = [];
-            for (const relPath of Object.keys(tree)) {
-                const m = relPath.match(/^raw\/chats\/f(\d+)-(\d+)\.md$/i);
-                if (!m) continue;
-                const s = Number(m[1]);
-                const e = Number(m[2]);
-                if (e < startFloor || s > endFloor) continue;
-                matchedPaths.push(relPath);
-            }
+            const matchedPaths = findOverlappingRawPaths(tree, startFloor, endFloor);
             const rawFiles = matchedPaths.length > 0
                 ? (typeof app.vcs.readTreePaths === 'function'
                     ? await app.vcs.readTreePaths(tree, matchedPaths)

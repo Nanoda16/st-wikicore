@@ -3,8 +3,11 @@
 // 严格 POV 出端门禁、去水文句子裁剪（总计 200-300 token）以及防旧文风模仿隔离信封。
 
 import { DEFAULT_STRIP_TAGS } from '../config/defaults.js';
+import { findRawPathForFloor, parseFloorBlockFromRawMarkdown } from '../engine/raw-slice.js';
 import { computeMessageUid, sanitizeRpMessageForCompile } from '../write-path/extractor.js';
 import { estimateTokens } from './view-renderer.js';
+
+export { findRawPathForFloor, parseFloorBlockFromRawMarkdown };
 
 const EXPLICIT_FLOOR_RE = /(?:第\s*(\d{1,5})\s*楼|(?<![a-zA-Z0-9])F0*(\d{1,5})(?![a-zA-Z0-9])|(\d{1,5})\s*楼(?:原话|说过|那句|提到))/gi;
 const VERBATIM_INTENT_RE = /原话|怎么说的|一字不差|口令|暗号|密码|具体金额|多少钱|几两|数字是多少|信里写|纸条上写|当初说了什么/;
@@ -29,54 +32,6 @@ export function detectExplicitFloorRequests(userQuery = '', maxFloors = 2) {
 /** 检测用户是否在追问字面原话、口令、数字等需要原文核对的细节。 */
 export function hasVerbatimEvidenceIntent(userQuery = '') {
     return VERBATIM_INTENT_RE.test(String(userQuery || ''));
-}
-
-/** 零 Blob 读取：仅从 head.tree 键名定位包含目标楼层号的 raw/chats/fXXXX-YYYY.md 路径。 */
-export function findRawPathForFloor(tree = {}, floorNum = 0) {
-    const fl = Math.floor(Number(floorNum) || 0);
-    if (fl <= 0 || !tree || typeof tree !== 'object') return '';
-    for (const relPath of Object.keys(tree)) {
-        const m = relPath.match(/^raw\/chats\/f(\d+)-(\d+)\.md$/i);
-        if (!m) continue;
-        const s = Number(m[1]);
-        const e = Number(m[2]);
-        if (fl >= s && fl <= e) return relPath;
-    }
-    return '';
-}
-
-/** 从单个 raw/chats/ 切片文本中精准解析指定楼层的说话人、消息 UID 哈希与正文。 */
-export function parseFloorBlockFromRawMarkdown(rawMarkdown = '', floorNum = 0) {
-    const fl = Math.floor(Number(floorNum) || 0);
-    if (fl <= 0 || !rawMarkdown) return null;
-    const lines = String(rawMarkdown).split(/\r?\n/);
-    let capturing = false;
-    let speaker = '';
-    let uid = '';
-    const bodyLines = [];
-
-    for (const line of lines) {
-        const header = line.match(/^##\s+F0*(\d+)\s*\|\s*([^|]*?)\s*\|\s*(.+?)\s*$/i);
-        if (header) {
-            if (capturing) break;
-            if (Number(header[1]) === fl) {
-                capturing = true;
-                speaker = String(header[2] || '').trim();
-                uid = String(header[3] || '').trim();
-            }
-            continue;
-        }
-        if (capturing) {
-            bodyLines.push(line);
-        }
-    }
-    if (!capturing) return null;
-    return {
-        floor: fl,
-        speaker: speaker || '角色',
-        uid,
-        body: bodyLines.join('\n').trim()
-    };
 }
 
 /** 核验 raw 切片记录的消息指纹是否仍与当前聊天窗口对应楼层一致，防删楼/编辑/换 Swipe 锚点漂移。 */

@@ -1,6 +1,6 @@
 // 内容寻址版本库 Mini-VCS：SHA-256 Blob 去重、Commit 树、50ms 回滚、分支自动隔离与 0 楼自动建库
 
-import { createCharacterTemplate, serializePageMarkdown } from '../engine/markdown-ast.js';
+import { buildCoreMetaPageAst, createCharacterTemplate, serializePageMarkdown } from '../engine/markdown-ast.js';
 import { computeFloorBoundaryAnchor, mergeIndexRanges, planFloorDriftAlignment, subtractIndexRanges } from '../engine/floors.js';
 
 const MAX_RETAINED_SNAPSHOTS = 12;
@@ -218,12 +218,15 @@ export class MiniVCS {
         this._writeDepth += 1;
         try {
             const tree = {};
+            const cleanFilesMap = {};
             const rawHashes = {};
             for (const [relPath, content] of Object.entries(filesMap || {})) {
                 if (content === null || content === undefined) continue;
                 const normPath = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
-                const sha = await this.putBlob(content);
+                const strContent = String(content);
+                const sha = await this.putBlob(strContent);
                 tree[normPath] = sha;
+                cleanFilesMap[normPath] = strContent;
                 if (normPath.startsWith('raw/')) {
                     rawHashes[normPath] = sha;
                 }
@@ -259,7 +262,7 @@ export class MiniVCS {
                 if (stagingVault) {
                     this.vaultManager.promoteStagingToMain(stagingVault);
                 } else {
-                    this.vaultManager.loadFilesIntoVault(this.vaultManager.mainVault, filesMap, rawHashes);
+                    this.vaultManager.loadFilesIntoVault(this.vaultManager.mainVault, cleanFilesMap, rawHashes);
                 }
                 const snapBytes = this.vaultManager.mainVault.exportSnapshot();
                 await this.storage.set('snapshots', commitId, snapBytes);
@@ -467,75 +470,18 @@ export class MiniVCS {
         const safeUser = String(userName || '主角').trim() || '主角';
         const shortDesc = String(characterDescription || '').trim().slice(0, 600);
 
-        const canonMd = serializePageMarkdown({
-            frontmatter: {
-                title: '世界观与既定铁律',
-                category: '_meta',
-                summary: `${safeChar} 与 ${safeUser} 的核心设定与不可违背事实`,
-                aliases: ['canon', '世界观'],
-                tags: ['_meta', 'canon'],
-                updated_through: 0
-            },
-            intro: '',
-            sections: [
-                {
-                    heading: '核心世界观',
-                    locked: false,
-                    content: worldNotes
-                        ? `- ${worldNotes.trim()}`
-                        : `- 本局核心角色：[[${safeChar}]] 与 [[${safeUser}]]。`
-                },
-                {
-                    heading: '不可违背铁律',
-                    locked: false,
-                    content: '- 严禁让未在场角色自动获知私密事件。\n- 梦境、臆想、传言与谎言绝不作为客观事实引用。'
-                }
-            ]
-        });
-
-        const stateMd = serializePageMarkdown({
-            frontmatter: {
-                title: '当前场景状态快照',
-                category: '_meta',
-                summary: '当前剧情时间、地点与在场人物',
-                aliases: ['state', '当前状态'],
-                tags: ['_meta', 'state'],
-                updated_through: 0
-            },
-            intro: '',
-            sections: [
-                { heading: '当前时间与地点', locked: false, content: '- 剧情时间：序幕开始\n- 当前地点：待定' },
-                { heading: '当前在场角色', locked: false, content: `- [[${safeChar}]]\n- [[${safeUser}]]` },
-                { heading: '进行中事件', locked: false, content: '- 故事刚刚开启。' }
-            ]
-        });
-
-        const timelineMd = serializePageMarkdown({
-            frontmatter: {
-                title: '编年史时间线',
-                category: '_meta',
-                summary: '按楼层与剧情时间推进的关键事件索引',
-                tags: ['_meta', 'timeline'],
-                updated_through: 0
-            },
-            intro: '',
-            sections: [{ heading: '事件年表', locked: false, content: '' }]
-        });
-
-        const foreshadowMd = serializePageMarkdown({
-            frontmatter: {
-                title: '伏笔与未解悬念追踪',
-                category: '_meta',
-                summary: '尚未回收的伏笔与已揭晓线索',
-                tags: ['_meta', 'foreshadowing'],
-                updated_through: 0
-            },
-            intro: '',
-            sections: [
-                { heading: '未回收伏笔', locked: false, content: '' },
-                { heading: '已回收伏笔', locked: false, content: '' }
-            ]
-        });
+        const canonMd = serializePageMarkdown(buildCoreMetaPageAst('wiki/_meta/canon.md', {
+            characterName: safeChar,
+            userName: safeUser,
+            worldNotes
+        }));
+        const stateMd = serializePageMarkdown(buildCoreMetaPageAst('wiki/_meta/state.md', {
+            characterName: safeChar,
+            userName: safeUser,
+            withInitialScene: true
+        }));
+        const timelineMd = serializePageMarkdown(buildCoreMetaPageAst('wiki/_meta/timeline.md'));
+        const foreshadowMd = serializePageMarkdown(buildCoreMetaPageAst('wiki/_meta/foreshadowing.md'));
 
         const charMd = createCharacterTemplate({
             title: safeChar,

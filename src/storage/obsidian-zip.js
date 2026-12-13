@@ -1,6 +1,13 @@
 // 标准 Obsidian Vault .zip 纯前端内存打包导出与导入 Diff 合并（零外部服务、物理剥离 secrets）
 
 import { zipSync, unzipSync, strToU8, strFromU8 } from '../../vendor/fflate.mjs';
+import { CORE_META_PATHS, buildCoreMetaPageAst, serializePageMarkdown } from '../engine/markdown-ast.js';
+import {
+    LOOPS_LEDGER_PATH,
+    loadOrBootstrapLedger,
+    reconcileLedgerWithMarkdownDiff,
+    syncLedgerToMarkdownFiles
+} from '../engine/loop-ledger.js';
 import { sha256HexSync } from './mini-vcs.js';
 
 function buildAgentsGuide(vaultMeta = {}) {
@@ -145,13 +152,6 @@ function unpackZipForImport(zipBytes) {
     return { incomingFiles, incomingRawCount, incomingWikiCount, manifest, importMode };
 }
 
-const CORE_META_PATHS = [
-    'wiki/_meta/canon.md',
-    'wiki/_meta/state.md',
-    'wiki/_meta/timeline.md',
-    'wiki/_meta/foreshadowing.md'
-];
-
 function inferMaxFloorFromFiles(filesMap = {}) {
     let maxFloor = 0;
     for (const relPath of Object.keys(filesMap || {})) {
@@ -216,6 +216,41 @@ export async function previewObsidianZipImport(zipBytes, vcs, { preserveExisting
             }
         }
     }
+    // 若导入包含有 Wiki 词条却缺失核心 _meta，且当前为全新空库无旧 _meta 可继承，直接用共享标准模板自愈补齐骨架
+    if (preserveMissingMeta && incomingWikiCount > 0) {
+        for (const mp of CORE_META_PATHS) {
+            if (!(mp in finalFiles)) {
+                const ast = buildCoreMetaPageAst(mp);
+                if (ast) {
+                    finalFiles[mp] = serializePageMarkdown(ast);
+                    preservedMetaPaths.push(mp);
+                }
+            }
+        }
+    }
+
+    const restoredCompiledThrough = resolveImportedCompiledThrough({
+        manifest,
+        finalFiles,
+        head,
+        importMode,
+        preservedRawCount
+    });
+
+    // 若外部在 Obsidian 中编辑了人物页或 foreshadowing.md 而未改动 ZIP 内的 loops.json，
+    // 先从包内 loops.json 生成基准投影再对比协调，确保外部 Markdown 编辑不会被旧账本覆盖，而未修改包保持零额外 diff。
+    if (finalFiles[LOOPS_LEDGER_PATH]) {
+        const baselineFiles = { ...finalFiles };
+        const baselineLedger = loadOrBootstrapLedger({ [LOOPS_LEDGER_PATH]: finalFiles[LOOPS_LEDGER_PATH] });
+        syncLedgerToMarkdownFiles(baselineLedger, baselineFiles);
+        const rec = reconcileLedgerWithMarkdownDiff(baselineFiles, finalFiles, {
+            removedPromiseMode: 'delete',
+            currentFloor: restoredCompiledThrough
+        });
+        if (rec.reconciled) {
+            Object.assign(finalFiles, rec.filesMap);
+        }
+    }
 
     const diff = { added: [], modified: [], removed: [] };
     for (const [rel, content] of Object.entries(finalFiles)) {
@@ -228,14 +263,6 @@ export async function previewObsidianZipImport(zipBytes, vcs, { preserveExisting
             diff.removed.push(oldRel);
         }
     }
-
-    const restoredCompiledThrough = resolveImportedCompiledThrough({
-        manifest,
-        finalFiles,
-        head,
-        importMode,
-        preservedRawCount
-    });
 
     return {
         head,
@@ -287,5 +314,5 @@ export async function importObsidianZip(zipBytes, vcs, vaultManager, { preserveE
         activate: true
     });
 
-    return { commit, diff, lintReport, preservedRawCount, preservedMetaPaths, importMode, restoredCompiledThrough };
+    return { commit, finalFiles, diff, lintReport, preservedRawCount, preservedMetaPaths, importMode, restoredCompiledThrough };
 }

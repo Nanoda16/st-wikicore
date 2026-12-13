@@ -12,6 +12,13 @@ export const CHARACTER_STANDARD_SECTIONS = Object.freeze([
     '过往历程'
 ]);
 
+export const CORE_META_PATHS = Object.freeze([
+    'wiki/_meta/canon.md',
+    'wiki/_meta/state.md',
+    'wiki/_meta/timeline.md',
+    'wiki/_meta/foreshadowing.md'
+]);
+
 const LOCK_MARKER = '<!-- locked -->';
 const LOCK_MARKER_RE = /\s*<!--\s*locked\s*-->\s*$/i;
 
@@ -349,4 +356,189 @@ export function createGenericEntityTemplate({
         ]
     };
     return serializePageMarkdown(page);
+}
+
+const CITE_TAG_RE = /\s*(cite:[^\s#]+(?:#F\d+)?)/i;
+const CITE_STRIP_RE = /\s*cite:[^\s#]+(?:#F\d+)?/gi;
+const WIKILINK_TEXT_RE = /\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|([^\]]+))?\]\]/g;
+
+export function stripWikiCite(rawLine) {
+    return String(rawLine || '').replace(CITE_STRIP_RE, '').trim();
+}
+
+export function extractBulletCite(rawLine) {
+    const m = String(rawLine || '').match(CITE_TAG_RE);
+    return m ? m[1] : '';
+}
+
+export function stripWikilinkSyntax(text) {
+    return String(text || '').replace(WIKILINK_TEXT_RE, (_m, target, display) => display || target);
+}
+
+/** 提取单行条目中的所有楼层引用（兼容 [F38]、[回收于F38]、[作废于F38]、[F1-F20 归档]、(F38) 与 #F0038）。 */
+export function extractBulletFloorRefs(rawLine) {
+    const s = String(rawLine || '');
+    const refs = [];
+    for (const m of s.matchAll(/\[(?:回收于|作废于)?F(\d+)(?:-F?(\d+))?(?:\s+[^\]]*)?\]/gi)) {
+        refs.push({ from: Number(m[1]), to: Number(m[2] || m[1]), isRange: Boolean(m[2]) });
+    }
+    for (const m of s.matchAll(/[（(]F0*(\d+)[）)]/gi)) {
+        refs.push({ from: Number(m[1]), to: Number(m[1]), isRange: false });
+    }
+    for (const m of s.matchAll(/#F(\d+)/gi)) {
+        refs.push({ from: Number(m[1]), to: Number(m[1]), isRange: false });
+    }
+    return refs;
+}
+
+/** 提取单行条目的主楼层号（优先行内 [Fxx] / (Fxx)，其次 cite 的 #Fxxxx）。 */
+export function extractBulletFloor(rawLine, fallback = null) {
+    const s = String(rawLine || '');
+    const m = s.match(/\[(?:回收于|作废于)?F0*(\d+)/i)
+        || s.match(/[（(]F0*(\d+)[）)]/i)
+        || s.match(/#F0*(\d+)/i);
+    return m ? Number(m[1]) : fallback;
+}
+
+/** 统一解析 Wiki 列表条目行的结构化元数据（ID、楼层、溯源 cite、置顶/休眠/作废标记与干净正文）。 */
+export function parseWikiBullet(rawLine) {
+    const raw = String(rawLine || '');
+    const citeMatch = raw.match(/(cite:[^\s#]+(?:#F(\d+))?)/i);
+    const cite = citeMatch ? citeMatch[1] : '';
+    const citeFloor = citeMatch?.[2] ? Number(citeMatch[2]) : null;
+    const bodyWithoutCite = stripWikiCite(raw);
+
+    const idMatch = bodyWithoutCite.match(/^\[(fs-[^\]]+|lp-[^\]]+)\]/i);
+    const loopId = idMatch ? idMatch[1] : '';
+    const pinned = /\[置顶\]|📌/.test(bodyWithoutCite);
+    const dormant = /\[休眠\]/.test(bodyWithoutCite);
+    const expired = /\[已作废\]|\[作废于F\d+\]/i.test(bodyWithoutCite);
+
+    const floorNum = citeFloor ?? extractBulletFloor(bodyWithoutCite, null);
+    let displayRest = bodyWithoutCite;
+    const prefixFloor = displayRest.match(/^\[F(\d+)\]\s*/i);
+    if (prefixFloor) {
+        displayRest = displayRest.slice(prefixFloor[0].length).trim();
+    }
+    const displayText = stripWikilinkSyntax(displayRest);
+
+    const cleanBody = bodyWithoutCite
+        .replace(/^\[(?:fs-[^\]]+|lp-[^\]]+|promise)\]\s*/i, '')
+        .replace(/^\[(?:F\d+|回收于F\d+|作废于F\d+)\]\s*/i, '')
+        .replace(/\[(?:置顶|休眠|已作废)\]\s*/g, '')
+        .replace(/📌\s*/g, '')
+        .trim();
+
+    return {
+        rawLine: raw,
+        cite,
+        loopId,
+        floorNum,
+        pinned,
+        dormant,
+        expired,
+        bodyWithoutCite,
+        cleanBody,
+        displayText
+    };
+}
+
+/** 核心 _meta 四件套标准 AST 单一事实源（同时供 0 楼建库 initializeNewVault 与合并器缺失自愈共用）。 */
+export function buildCoreMetaPageAst(relPath, {
+    fallbackTitle = '',
+    characterName = '',
+    userName = '',
+    worldNotes = '',
+    withInitialScene = false
+} = {}) {
+    if (relPath === 'wiki/_meta/canon.md') {
+        const hasActors = Boolean(characterName && userName);
+        const coreBody = worldNotes
+            ? `- ${String(worldNotes).trim()}`
+            : (hasActors
+                ? `- 本局核心角色：[[${characterName}]] 与 [[${userName}]]。`
+                : '- 随剧情与人物档案自动维护。');
+        return {
+            frontmatter: {
+                title: fallbackTitle || (hasActors ? '世界观与既定铁律' : '世界观核心铁律'),
+                category: '_meta',
+                summary: hasActors
+                    ? `${characterName} 与 ${userName} 的核心设定与不可违背事实`
+                    : '本局故事的不可违背世界观与视角纪律',
+                aliases: ['canon', '世界观'],
+                tags: ['_meta', 'canon'],
+                updated_through: 0
+            },
+            intro: '',
+            sections: [
+                { heading: '核心世界观', locked: false, content: coreBody },
+                {
+                    heading: '不可违背铁律',
+                    locked: false,
+                    content: '- 严禁让未在场角色自动获知私密事件。\n- 梦境、臆想、传言与谎言绝不作为客观事实引用。'
+                }
+            ]
+        };
+    }
+    if (relPath === 'wiki/_meta/state.md') {
+        const hasActors = Boolean(withInitialScene && characterName && userName);
+        return {
+            frontmatter: {
+                title: fallbackTitle || '当前场景状态快照',
+                category: '_meta',
+                summary: '当前剧情时间、地点与在场人物',
+                aliases: ['state', '当前状态'],
+                tags: ['_meta', 'state'],
+                updated_through: 0
+            },
+            intro: '',
+            sections: [
+                {
+                    heading: '当前时间与地点',
+                    locked: false,
+                    content: withInitialScene ? '- 剧情时间：序幕开始\n- 当前地点：待定' : ''
+                },
+                {
+                    heading: '当前在场角色',
+                    locked: false,
+                    content: hasActors ? `- [[${characterName}]]\n- [[${userName}]]` : ''
+                },
+                {
+                    heading: '进行中事件',
+                    locked: false,
+                    content: withInitialScene ? '- 故事刚刚开启。' : ''
+                }
+            ]
+        };
+    }
+    if (relPath === 'wiki/_meta/timeline.md') {
+        return {
+            frontmatter: {
+                title: fallbackTitle || '编年史时间线',
+                category: '_meta',
+                summary: '按楼层与剧情时间推进的关键事件索引',
+                tags: ['_meta', 'timeline'],
+                updated_through: 0
+            },
+            intro: '',
+            sections: [{ heading: '事件年表', locked: false, content: '' }]
+        };
+    }
+    if (relPath === 'wiki/_meta/foreshadowing.md') {
+        return {
+            frontmatter: {
+                title: fallbackTitle || '伏笔与未解悬念追踪',
+                category: '_meta',
+                summary: '尚未回收的伏笔与已揭晓线索',
+                tags: ['_meta', 'foreshadowing'],
+                updated_through: 0
+            },
+            intro: '',
+            sections: [
+                { heading: '未回收伏笔', locked: false, content: '' },
+                { heading: '已回收伏笔', locked: false, content: '' }
+            ]
+        };
+    }
+    return null;
 }

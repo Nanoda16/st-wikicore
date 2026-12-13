@@ -1,6 +1,6 @@
 // 写路径 Step 3：RP 专有逻辑体检（死人复活 / 楼层越界 / 别名撞车 / 缩水保护）与风控分流判定
 
-import { parsePageMarkdown, parseSectionBullets } from '../engine/markdown-ast.js';
+import { extractBulletFloor, parsePageMarkdown, parseSectionBullets } from '../engine/markdown-ast.js';
 import { normalizePageId } from '../engine/vault-manager.js';
 
 export function runRpLint({
@@ -62,11 +62,7 @@ export function runRpLint({
         const factSec = parsed.sections.find((x) => x.heading === '已知事实');
         const relSec = parsed.sections.find((x) => x.heading === '人际关系');
         if (!factSec || !relSec) continue;
-        const floorOf = (line) => {
-            const s = String(line || '');
-            const m = s.match(/\[F(\d+)/) || s.match(/[（(]F(\d+)[）)]/) || s.match(/#F(\d+)/);
-            return m ? Number(m[1]) : null;
-        };
+        const floorOf = (line) => extractBulletFloor(line, null);
         const factBullets = parseSectionBullets(factSec.content);
         const factFloors = factBullets.map(floorOf).filter((n) => n != null);
         if (!factFloors.length) continue;

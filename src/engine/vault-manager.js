@@ -180,10 +180,11 @@ export class VaultManager {
         return staging;
     }
 
-    // 从文件映射 { relPath: utf8Content } + rawHashes 构建任意 Vault 实例（单次全量 rebuildIndex）
+    // 从文件映射 { relPath: utf8Content } + rawHashes 构建任意 Vault 实例（单次全量 rebuildIndex，自动忽略 null/undefined 删除标记）
     loadFilesIntoVault(vaultHandle, filesMap, rawHashes = {}) {
         vaultHandle.clear();
-        for (const [relPath, content] of Object.entries(filesMap)) {
+        for (const [relPath, content] of Object.entries(filesMap || {})) {
+            if (content === null || content === undefined) continue;
             if (relPath.startsWith('raw/')) {
                 const byteSize = new TextEncoder().encode(content).byteLength;
                 const sha = rawHashes[relPath] || '';

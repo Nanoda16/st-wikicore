@@ -4,11 +4,14 @@
 
 import {
     ensureSection,
+    extractBulletCite,
+    extractBulletFloor,
     formatSectionBullets,
     isPageLocked,
     isSectionLocked,
     parsePageMarkdown,
     parseSectionBullets,
+    parseWikiBullet,
     serializePageMarkdown
 } from './markdown-ast.js';
 
@@ -65,23 +68,15 @@ export function isSameLoopTopic(textA, textB) {
 }
 
 function cleanDisplayText(raw) {
-    return String(raw || '')
-        .replace(/\s*cite:[^\s#]+(?:#F\d+)?/gi, '')
-        .replace(/^\[(?:fs-[^\]]+|lp-[^\]]+|promise)\]\s*/i, '')
-        .replace(/^\[(?:F\d+|回收于F\d+|作废于F\d+)\]\s*/i, '')
-        .replace(/\[(?:置顶|休眠|已作废)\]\s*/g, '')
-        .replace(/📌\s*/g, '')
-        .trim();
+    return parseWikiBullet(raw).cleanBody;
 }
 
 function extractFloorFromLine(raw) {
-    const m = String(raw || '').match(/\[(?:回收于|作废于)?F(\d+)\]/i) || String(raw || '').match(/#F(\d+)/i);
-    return m ? Number(m[1]) : 0;
+    return extractBulletFloor(raw, 0) || 0;
 }
 
 function extractCiteFromLine(raw) {
-    const m = String(raw || '').match(/(cite:[^\s#]+(?:#F\d+)?)/i);
-    return m ? m[1] : '';
+    return extractBulletCite(raw);
 }
 
 function inferScopeFromText(text, kind = 'promise') {
@@ -766,4 +761,365 @@ export function renameOwnerInLedger(ledger, oldName, newName) {
         }
     }
     return count;
+}
+
+function splitRenderedLoopLine(rawLine, stripOwners = []) {
+    const info = parseWikiBullet(rawLine);
+    let body = info.cleanBody;
+    let progressNote = '';
+    const progMatch = body.match(/（进展：([^）]+)）\s*$/);
+    if (progMatch) {
+        progressNote = progMatch[1].trim();
+        body = body.slice(0, progMatch.index).trim();
+    }
+    if (Array.isArray(stripOwners) && stripOwners.length > 0) {
+        const prefix = `${stripOwners.join('/')}：`;
+        if (body.startsWith(prefix)) {
+            body = body.slice(prefix.length).trim();
+        }
+    }
+    return {
+        ...info,
+        text: body,
+        progressNote
+    };
+}
+
+function isCharacterMainPath(relPath) {
+    return typeof relPath === 'string'
+        && relPath.startsWith('wiki/characters/')
+        && relPath.endsWith('.md')
+        && !relPath.endsWith('-archive.md');
+}
+
+/**
+ * 提交前跨入口一致性协调器：
+ * 当人工编辑、维护助手、人物画像综合刷新或外部 Obsidian ZIP 导入直接改动了角色页「未兑现约定」或「foreshadowing.md」，
+ * 而未同步修改 loops.json 时，自动将 Markdown 侧的增删改与重命名反向归并回统一账本并同源对齐，防止旧约定在下一批编译时复活。
+ */
+export function reconcileLedgerWithMarkdownDiff(prevFiles = {}, nextFiles = {}, {
+    removedPromiseMode = 'delete',
+    currentFloor = 0,
+    forceMarkdownPriority = false
+} = {}) {
+    const cleanNext = {};
+    for (const [k, v] of Object.entries(nextFiles || {})) {
+        if (v !== null && v !== undefined) cleanNext[k] = v;
+    }
+
+    const prevHasLedger = Boolean(prevFiles?.[LOOPS_LEDGER_PATH]);
+    const nextHasLedger = Boolean(cleanNext[LOOPS_LEDGER_PATH]);
+    if (!prevHasLedger && !nextHasLedger) {
+        return { filesMap: cleanNext, reconciled: false };
+    }
+
+    const ledgerExplicitlyEdited = Boolean(
+        nextHasLedger
+        && prevHasLedger
+        && cleanNext[LOOPS_LEDGER_PATH] !== prevFiles[LOOPS_LEDGER_PATH]
+    );
+    if (ledgerExplicitlyEdited && !forceMarkdownPriority) {
+        return { filesMap: cleanNext, reconciled: false };
+    }
+
+    // 快速短路：检查是否存在任何角色页或 foreshadowing.md 变动
+    const fsPath = 'wiki/_meta/foreshadowing.md';
+    const allCharPaths = new Set([
+        ...Object.keys(prevFiles || {}).filter(isCharacterMainPath),
+        ...Object.keys(cleanNext).filter(isCharacterMainPath)
+    ]);
+    const fsTouched = forceMarkdownPriority || (prevFiles?.[fsPath] !== cleanNext[fsPath]);
+    const changedCharPaths = [];
+    for (const cp of allCharPaths) {
+        if (forceMarkdownPriority || prevFiles?.[cp] !== cleanNext[cp]) {
+            changedCharPaths.push(cp);
+        }
+    }
+    if (!fsTouched && changedCharPaths.length === 0) {
+        return { filesMap: cleanNext, reconciled: false };
+    }
+
+    const baseSource = prevHasLedger && !forceMarkdownPriority
+        ? { ...cleanNext, [LOOPS_LEDGER_PATH]: prevFiles[LOOPS_LEDGER_PATH] }
+        : cleanNext;
+    const ledger = loadOrBootstrapLedger(baseSource);
+    const flFallback = Math.max(0, Math.floor(Number(currentFloor || ledger.updatedThrough) || 0));
+    let ledgerChanged = false;
+
+    // 1. 自动识别同路径改 title 或路径迁移的角色重命名
+    const removedChars = [];
+    const addedChars = [];
+    for (const cp of changedCharPaths) {
+        const oldMd = prevFiles?.[cp];
+        const newMd = cleanNext[cp];
+        if (oldMd && newMd) {
+            const oldTitle = String(parsePageMarkdown(oldMd).frontmatter?.title || '').trim();
+            const newTitle = String(parsePageMarkdown(newMd).frontmatter?.title || '').trim();
+            if (oldTitle && newTitle && oldTitle !== newTitle) {
+                if (renameOwnerInLedger(ledger, oldTitle, newTitle) > 0) ledgerChanged = true;
+            }
+        } else if (oldMd && !newMd) {
+            const oldTitle = String(parsePageMarkdown(oldMd).frontmatter?.title || '').trim();
+            if (oldTitle) removedChars.push({ relPath: cp, title: oldTitle });
+        } else if (!oldMd && newMd) {
+            const parsedNew = parsePageMarkdown(newMd);
+            const newTitle = String(parsedNew.frontmatter?.title || '').trim();
+            const aliases = Array.isArray(parsedNew.frontmatter?.aliases) ? parsedNew.frontmatter.aliases : [];
+            if (newTitle) addedChars.push({ relPath: cp, title: newTitle, aliases });
+        }
+    }
+    const renamedOldTitles = new Set();
+    for (const rem of removedChars) {
+        const hitAdd = addedChars.find((a) => a.aliases.includes(rem.title));
+        if (hitAdd && rem.title !== hitAdd.title) {
+            if (renameOwnerInLedger(ledger, rem.title, hitAdd.title) > 0) ledgerChanged = true;
+            renamedOldTitles.add(rem.title);
+        }
+    }
+
+    // 2. 协调被删除的角色页（非重命名）
+    for (const rem of removedChars) {
+        if (renamedOldTitles.has(rem.title)) continue;
+        const keptItems = [];
+        for (const item of ledger.items) {
+            if (item.owners.includes(rem.title)) {
+                item.owners = item.owners.filter((o) => o !== rem.title);
+                ledgerChanged = true;
+                if (item.owners.length === 0 && item.kind === 'promise') {
+                    if (removedPromiseMode === 'resolve') {
+                        item.status = 'resolved';
+                        item.closedFloor = flFallback || item.lastProgressedFloor || item.createdFloor;
+                        keptItems.push(item);
+                    }
+                    continue;
+                }
+            }
+            keptItems.push(item);
+        }
+        ledger.items = keptItems;
+    }
+
+    // 3. 协调新增或修改了「未兑现约定」小节的角色页
+    const isActiveStatus = (st) => st === 'open' || st === 'progressed' || st === 'dormant';
+    for (const cp of changedCharPaths) {
+        const newMd = cleanNext[cp];
+        if (!newMd) continue;
+        const newPage = parsePageMarkdown(newMd);
+        const ownerTitle = String(newPage.frontmatter?.title || '').trim();
+        if (!ownerTitle) continue;
+        const newSec = newPage.sections.find((s) => s.heading === '未兑现约定');
+        const newContent = String(newSec?.content || '').trim();
+
+        if (!forceMarkdownPriority && prevFiles?.[cp]) {
+            const oldPage = parsePageMarkdown(prevFiles[cp]);
+            const oldSec = oldPage.sections.find((s) => s.heading === '未兑现约定');
+            const oldContent = String(oldSec?.content || '').trim();
+            if (oldContent === newContent) continue;
+        }
+
+        const oldBullets = prevFiles?.[cp]
+            ? parseSectionBullets(parsePageMarkdown(prevFiles[cp]).sections.find((s) => s.heading === '未兑现约定')?.content || '')
+            : [];
+        const newBullets = parseSectionBullets(newContent);
+        const prevOwnedActive = ledger.items.filter((x) => isActiveStatus(x.status) && x.owners.includes(ownerTitle));
+        const keptIds = new Set();
+
+        for (let idx = 0; idx < newBullets.length; idx++) {
+            const parsedLine = splitRenderedLoopLine(newBullets[idx], [ownerTitle]);
+            if (!parsedLine.text) continue;
+
+            let hit = parsedLine.loopId
+                ? ledger.items.find((x) => x.id.toLowerCase() === parsedLine.loopId.toLowerCase())
+                : null;
+            if (!hit) {
+                hit = prevOwnedActive.find((x) => !keptIds.has(x.id) && isSameLoopTopic(x.text, parsedLine.text))
+                    || ledger.items.find((x) => isActiveStatus(x.status) && !keptIds.has(x.id) && isSameLoopTopic(x.text, parsedLine.text));
+            }
+            // 同行数原地改写文案兜底：保留原条目 ID 与创建楼层
+            if (!hit && oldBullets.length === newBullets.length && oldBullets[idx]) {
+                const oldParsed = splitRenderedLoopLine(oldBullets[idx], [ownerTitle]);
+                const oldHit = (oldParsed.loopId && prevOwnedActive.find((x) => x.id.toLowerCase() === oldParsed.loopId.toLowerCase()))
+                    || prevOwnedActive.find((x) => !keptIds.has(x.id) && isSameLoopTopic(x.text, oldParsed.text));
+                if (oldHit && !keptIds.has(oldHit.id)) hit = oldHit;
+            }
+
+            if (hit) {
+                keptIds.add(hit.id);
+                if (!hit.owners.includes(ownerTitle)) {
+                    hit.owners.push(ownerTitle);
+                    ledgerChanged = true;
+                }
+                if (!isActiveStatus(hit.status)) {
+                    hit.status = parsedLine.dormant ? 'dormant' : 'open';
+                    hit.closedFloor = 0;
+                    ledgerChanged = true;
+                } else if (parsedLine.dormant && hit.status !== 'dormant') {
+                    hit.status = 'dormant';
+                    ledgerChanged = true;
+                } else if (!parsedLine.dormant && hit.status === 'dormant') {
+                    hit.status = 'open';
+                    ledgerChanged = true;
+                }
+                if (Boolean(hit.pinned) !== Boolean(parsedLine.pinned)) {
+                    hit.pinned = Boolean(parsedLine.pinned);
+                    ledgerChanged = true;
+                }
+                if (hit.owners.length <= 1 && hit.text !== parsedLine.text) {
+                    hit.text = parsedLine.text;
+                    ledgerChanged = true;
+                }
+                if (parsedLine.progressNote && hit.progressNote !== parsedLine.progressNote) {
+                    hit.progressNote = parsedLine.progressNote;
+                    ledgerChanged = true;
+                }
+                if (parsedLine.cite && !hit.cite) {
+                    hit.cite = parsedLine.cite;
+                    ledgerChanged = true;
+                }
+            } else {
+                const created = upsertLoopItem(ledger, {
+                    id: parsedLine.loopId,
+                    kind: 'promise',
+                    owners: [ownerTitle],
+                    text: parsedLine.text,
+                    status: parsedLine.dormant ? 'dormant' : 'open',
+                    pinned: parsedLine.pinned,
+                    floor: parsedLine.floorNum ?? flFallback,
+                    cite: parsedLine.cite
+                });
+                if (created) {
+                    if (parsedLine.progressNote) created.progressNote = parsedLine.progressNote;
+                    keptIds.add(created.id);
+                    ledgerChanged = true;
+                }
+            }
+        }
+
+        // 处理从该角色「未兑现约定」中被删掉或被画像刷新清掉的旧条目
+        if (prevOwnedActive.some((x) => !keptIds.has(x.id))) {
+            const nextItems = [];
+            for (const item of ledger.items) {
+                if (prevOwnedActive.includes(item) && !keptIds.has(item.id)) {
+                    item.owners = item.owners.filter((o) => o !== ownerTitle);
+                    ledgerChanged = true;
+                    if (item.owners.length === 0 && item.kind === 'promise') {
+                        if (removedPromiseMode === 'resolve') {
+                            item.status = 'resolved';
+                            item.closedFloor = flFallback || item.lastProgressedFloor || item.createdFloor;
+                            nextItems.push(item);
+                        }
+                        continue;
+                    }
+                }
+                nextItems.push(item);
+            }
+            ledger.items = nextItems;
+        }
+    }
+
+    // 4. 协调全局 wiki/_meta/foreshadowing.md 的直接增删改（仅当 foreshadowing.md 本身被改动时触发）
+    const fsActuallyEdited = prevFiles?.[fsPath] !== cleanNext[fsPath];
+    if (fsActuallyEdited && cleanNext[fsPath]) {
+        const fsPage = parsePageMarkdown(cleanNext[fsPath]);
+        const openSec = fsPage.sections.find((s) => s.heading === '未回收伏笔');
+        const resolvedSec = fsPage.sections.find((s) => s.heading === '已回收伏笔');
+        const openBullets = openSec ? parseSectionBullets(openSec.content || '') : [];
+        const closedBullets = resolvedSec ? parseSectionBullets(resolvedSec.content || '') : [];
+        const seenFsIds = new Set();
+
+        for (const line of openBullets) {
+            const parsed = splitRenderedLoopLine(line);
+            if (!parsed.text) continue;
+            let hit = parsed.loopId
+                ? ledger.items.find((x) => x.id.toLowerCase() === parsed.loopId.toLowerCase())
+                : null;
+            if (!hit) {
+                hit = ledger.items.find((x) => !seenFsIds.has(x.id) && isSameLoopTopic(x.text, parsed.text));
+            }
+            if (hit) {
+                seenFsIds.add(hit.id);
+                const stripped = splitRenderedLoopLine(line, hit.owners);
+                const nextSt = parsed.dormant ? 'dormant' : (hit.status === 'progressed' ? 'progressed' : 'open');
+                if (hit.status !== nextSt) {
+                    hit.status = nextSt;
+                    hit.closedFloor = 0;
+                    ledgerChanged = true;
+                }
+                if (Boolean(hit.pinned) !== Boolean(parsed.pinned)) {
+                    hit.pinned = Boolean(parsed.pinned);
+                    ledgerChanged = true;
+                }
+                if (stripped.text && hit.text !== stripped.text) {
+                    hit.text = stripped.text;
+                    ledgerChanged = true;
+                }
+            } else {
+                const created = upsertLoopItem(ledger, {
+                    id: parsed.loopId,
+                    kind: 'foreshadow',
+                    text: parsed.text,
+                    status: parsed.dormant ? 'dormant' : 'open',
+                    pinned: parsed.pinned,
+                    floor: parsed.floorNum ?? flFallback,
+                    cite: parsed.cite
+                });
+                if (created) {
+                    seenFsIds.add(created.id);
+                    ledgerChanged = true;
+                }
+            }
+        }
+
+        for (const line of closedBullets) {
+            const parsed = splitRenderedLoopLine(line);
+            if (!parsed.text) continue;
+            const targetStatus = parsed.expired ? 'expired' : 'resolved';
+            let hit = parsed.loopId
+                ? ledger.items.find((x) => x.id.toLowerCase() === parsed.loopId.toLowerCase())
+                : null;
+            if (!hit) {
+                hit = ledger.items.find((x) => !seenFsIds.has(x.id) && isSameLoopTopic(x.text, parsed.text));
+            }
+            if (hit) {
+                seenFsIds.add(hit.id);
+                if (hit.status !== targetStatus) {
+                    hit.status = targetStatus;
+                    hit.closedFloor = parsed.floorNum || hit.closedFloor || flFallback || hit.createdFloor;
+                    ledgerChanged = true;
+                }
+            } else {
+                const id = parsed.loopId || nextLoopId(ledger, 'fs');
+                const created = normalizeItem({
+                    id,
+                    kind: 'foreshadow',
+                    text: parsed.text,
+                    status: targetStatus,
+                    createdFloor: parsed.floorNum ?? flFallback,
+                    closedFloor: parsed.floorNum ?? flFallback,
+                    evidenceFloor: parsed.floorNum ?? flFallback,
+                    cite: parsed.cite
+                }, id);
+                ledger.items.push(created);
+                seenFsIds.add(created.id);
+                ledgerChanged = true;
+            }
+        }
+
+        // 在 foreshadowing.md 中被彻底删除的条目同步从账本清理
+        if (ledger.items.some((x) => !seenFsIds.has(x.id))) {
+            ledger.items = ledger.items.filter((x) => seenFsIds.has(x.id));
+            ledgerChanged = true;
+        }
+    }
+
+    if (!ledgerChanged) {
+        return { filesMap: cleanNext, reconciled: false };
+    }
+
+    if (flFallback > ledger.updatedThrough) {
+        ledger.updatedThrough = flFallback;
+    }
+    cleanNext[LOOPS_LEDGER_PATH] = serializeLedger(ledger);
+    syncLedgerToMarkdownFiles(ledger, cleanNext);
+    return { filesMap: cleanNext, reconciled: true, ledger };
 }

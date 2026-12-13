@@ -22,7 +22,7 @@ import {
 import { mergeChangeset, purgeFloorRangeFromFiles } from './merger.js';
 import { compactVaultFiles, listLegacyArchivePaths, mergeArchivesIntoMainPages } from './compactor.js';
 import { planArcGroups, compileArcGroup, buildArcLoopAuditMessages, parseArcLoopAuditResult } from './arc-compiler.js';
-import { LOOPS_LEDGER_PATH, applyLoopAuditDecisions, loadOrBootstrapLedger, serializeLedger, syncLedgerToMarkdownFiles } from '../engine/loop-ledger.js';
+import { LOOPS_LEDGER_PATH, applyLoopAuditDecisions, loadOrBootstrapLedger, reconcileLedgerWithMarkdownDiff, serializeLedger, syncLedgerToMarkdownFiles } from '../engine/loop-ledger.js';
 import { listSynthesisCandidates, synthesizeCharacterProfile } from './profile-synthesizer.js';
 import { evaluateReviewGate, runCombinedLint } from './rp-lint.js';
 import { parsePageMarkdown, serializePageMarkdown } from '../engine/markdown-ast.js';
@@ -797,13 +797,17 @@ export class CompileJobQueue {
         }
 
         const nextCompiled = Math.max(Number(head?.compiledThrough || 0), Number(rev.compiledThrough || 0));
+        const { filesMap: reconciledFiles } = reconcileLedgerWithMarkdownDiff(baseFiles, finalFiles, {
+            removedPromiseMode: 'delete',
+            currentFloor: nextCompiled
+        });
         const curMsgs = typeof this._messageProvider === 'function' ? this._messageProvider() : [];
         const boundaryAnchor = computeFloorBoundaryAnchor(curMsgs, nextCompiled) || head?.boundaryAnchor || null;
         const commit = await this.vcs.createCommit({
             vaultId: rev.vaultId || head?.vaultId,
             parentId: head?.commitId || rev.parentCommitId,
             chatId: rev.chatId || this._getCurrentChatId(),
-            filesMap: finalFiles,
+            filesMap: reconciledFiles,
             floorRange: rev.floorRange,
             compiledThrough: nextCompiled,
             source: rev.source || 'auto',
@@ -824,7 +828,7 @@ export class CompileJobQueue {
             targetVaultId: commit.vaultId,
             targetChatId: commit.chatId || this._getCurrentChatId()
         });
-        this._syncEmbeddingsBackground(commit.vaultId, finalFiles, rev.batchId);
+        this._syncEmbeddingsBackground(commit.vaultId, reconciledFiles, rev.batchId);
         this._pushLog(`已审批合入 ${rev.batchId}`);
         this._emit('review-resolved');
         return commit;
@@ -961,6 +965,7 @@ export class CompileJobQueue {
         if (typeof this._onCommitPersisted === 'function') {
             await this._onCommitPersisted(commit);
         }
+        this._syncEmbeddingsBackground(commit.vaultId, nextFiles, '预算整理');
         this._pushLog(`预算整理完成：${report.length} 页已整理（无损搬家，可单独回滚此 commit）`);
         this._emit('compaction-done');
         return { report, commit };
@@ -999,6 +1004,7 @@ export class CompileJobQueue {
         if (typeof this._onCommitPersisted === 'function') {
             await this._onCommitPersisted(commit);
         }
+        this._syncEmbeddingsBackground(commit.vaultId, nextFiles, '归档合并');
         this._pushLog(`已将 ${report.length} 个旧归档页无损合回人物主页（共 ${totalRestored} 条，可在时光机回滚）`);
         this._emit('compaction-done');
         return { report, commit };
@@ -1125,6 +1131,7 @@ export class CompileJobQueue {
             if (typeof this._onCommitPersisted === 'function') {
                 await this._onCommitPersisted(commit);
             }
+            this._syncEmbeddingsBackground(commit.vaultId, nextFiles, '整卷归档');
             this._pushLog(`整卷归档完成：${report.length} 卷已落库（可去时光机单独回滚此笔）`);
             this._emit('arc-done');
             return { report, commit, plan };
@@ -1238,10 +1245,14 @@ export class CompileJobQueue {
             if (!report.length) {
                 return { report, commit: null };
             }
+            const { filesMap: finalFiles } = reconcileLedgerWithMarkdownDiff(files, nextFiles, {
+                removedPromiseMode: 'resolve',
+                currentFloor: Number(head.compiledThrough || 0)
+            });
             const commit = await this.vcs.createCommit({
                 vaultId: head.vaultId,
                 parentId: head.commitId,
-                filesMap: nextFiles,
+                filesMap: finalFiles,
                 floorRange: head.floorRange || [0, Number(head.compiledThrough || 0)],
                 compiledThrough: Number(head.compiledThrough || 0),
                 source: 'profile-sync',
@@ -1251,6 +1262,7 @@ export class CompileJobQueue {
             if (typeof this._onCommitPersisted === 'function') {
                 await this._onCommitPersisted(commit);
             }
+            this._syncEmbeddingsBackground(commit.vaultId, finalFiles, '画像刷新');
             this._pushLog(`人物画像综合刷新完成：共更新 ${report.length} 名角色（独立提交，可在时光机回滚）`);
             this._emit('profile-sync-done');
             return { report, commit };

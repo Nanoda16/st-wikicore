@@ -4,9 +4,12 @@
 // 权限分三档（settings.agent.permission）：readonly / ask / auto，所有写入走独立 commit 可回滚。
 
 import { parsePageMarkdown, serializePageMarkdown, isPageLocked } from '../engine/markdown-ast.js';
+import { parseRawSliceFloors, extractRawFloorRange as extractRawFloorRangeBase } from '../engine/raw-slice.js';
 import { estimateTokens } from '../read-path/view-renderer.js';
 import { DEFAULT_STRIP_TAGS } from '../config/defaults.js';
 import { sanitizeRpMessageForCompile } from '../write-path/extractor.js';
+
+export { parseRawSliceFloors };
 
 export const AGENT_PERMISSIONS = Object.freeze(['readonly', 'ask', 'auto']);
 export const AGENT_MAX_TOOL_ROUNDS = 32;
@@ -181,50 +184,8 @@ const s = String(text || '');
 return s.length > budget? `${s.slice(0, budget)}\n…（已截断，共 ${s.length} 字）`: s;
 }
 
-/** 从单个 raw/chats/*.md 切片中解析全部楼层块，兼容 F0303 | 角色 | uid、F303 | 角色、F303 角色 等标题格式。 */
-export function parseRawSliceFloors(rawMarkdown = '', relPath = '') {
-    const out = new Map();
-    const lines = String(rawMarkdown || '').split(/\r?\n/);
-    let curFloor = 0;
-    let curSpeaker = '';
-    let buf = [];
-
-    const flush = () => {
-        if (curFloor > 0) {
-            out.set(curFloor, {
-                floor: curFloor,
-                speaker: curSpeaker || '角色',
-                body: buf.join('\n').trim(),
-                relPath
-            });
-        }
-        curFloor = 0;
-        curSpeaker = '';
-        buf = [];
-    };
-
-    for (const line of lines) {
-        const mPipe = line.match(/^##\s+F0*(\d+)\s*\|\s*([^|]*?)(?:\s*\|\s*.*)?$/i);
-        const mPlain = !mPipe ? line.match(/^##\s+F0*(\d+)(?:\s+(.*))?$/i) : null;
-        if (mPipe || mPlain) {
-            flush();
-            curFloor = Number((mPipe || mPlain)[1] || 0);
-            curSpeaker = String((mPipe || mPlain)[2] || '').trim();
-            continue;
-        }
-        if (curFloor > 0) {
-            buf.push(line);
-        }
-    }
-    flush();
-    return out;
-}
-
 /**
- * 按指定闭区间 [startFloor, endFloor] 精准抽取原始聊天正文：
- * 1. 优先从匹配的 raw/chats/fXXXX-YYYY.md 切片中逐楼截取目标楼层（绝不整包吐出无关楼层）；
- * 2. 某楼在 raw/chats/ 中缺档或尚未编译时，自动逐楼回退当前聊天数组 liveMessages 补齐；
- * 3. 默认按 stripTags 剥离思考链与冗余标签，防止单楼长篇思考吃光 7000 字返回预算。
+ * 按指定闭区间 [startFloor, endFloor] 精准抽取原始聊天正文（复用共享 raw-slice 解析层并默认接入思考标签剥离）。
  */
 export function extractRawFloorRange({
     files = {},
@@ -235,66 +196,16 @@ export function extractRawFloorRange({
     includeRawTags = false,
     maxCharsPerFloor = 2400
 } = {}) {
-    const fromF = Math.max(1, Math.floor(Number(startFloor) || 1));
-    const toF = Math.max(fromF, Math.floor(Number(endFloor) || fromF));
-
-    const matchedSlices = [];
-    for (const [relPath, content] of Object.entries(files || {})) {
-        const m = relPath.match(/^raw\/chats\/f(\d+)-(\d+)\.md$/i);
-        if (!m) continue;
-        const s = Number(m[1]);
-        const e = Number(m[2]);
-        if (e < fromF || s > toF) continue;
-        matchedSlices.push({ s, e, relPath, content });
-    }
-    matchedSlices.sort((a, b) => a.s - b.s);
-
-    const floorMap = new Map();
-    for (const slice of matchedSlices) {
-        const parsed = parseRawSliceFloors(slice.content, slice.relPath);
-        for (const [fl, entry] of parsed.entries()) {
-            if (fl >= fromF && fl <= toF) {
-                floorMap.set(fl, entry);
-            }
-        }
-    }
-
-    const msgs = Array.isArray(liveMessages) ? liveMessages : [];
-    const blocks = [];
-    const missingFloors = [];
-    for (let f = fromF; f <= toF; f++) {
-        let speaker = '';
-        let rawBody = '';
-        let sourceTag = '';
-
-        const archived = floorMap.get(f);
-        if (archived) {
-            speaker = archived.speaker;
-            rawBody = archived.body;
-            sourceTag = archived.relPath;
-        } else {
-            const msg = msgs[f - 1];
-            if (!msg) {
-                missingFloors.push(f);
-                continue;
-            }
-            speaker = String(msg.name || (msg.is_user ? '主角' : '角色')).trim();
-            rawBody = String(msg.mes || msg.content || '').trim();
-            sourceTag = 'live-chat';
-        }
-
-        const displayBody = includeRawTags
-            ? rawBody
-            : sanitizeRpMessageForCompile(rawBody, { maxCharsPerFloor, stripTags });
-        const finalBody = displayBody || (rawBody ? rawBody.slice(0, maxCharsPerFloor) : '（本楼正文为空）');
-        blocks.push(`## F${f} | ${speaker}（来源：${sourceTag}）\n${finalBody}`);
-    }
-
-    if (!blocks.length) return '';
-    const note = missingFloors.length
-        ? `\n\n（注：F${missingFloors.join('、F')} 在存档与当前聊天中均未找到记录）`
-        : '';
-    return `${blocks.join('\n\n')}${note}`;
+    return extractRawFloorRangeBase({
+        files,
+        liveMessages,
+        startFloor,
+        endFloor,
+        sanitizeFn: sanitizeRpMessageForCompile,
+        stripTags,
+        includeRawTags,
+        maxCharsPerFloor
+    });
 }
 
 /** 从模型回复里解析工具调用：纯 JSON 或 ```json 代码块，或混杂文本中的第一个含 tool 的对象。 */

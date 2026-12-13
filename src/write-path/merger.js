@@ -1,15 +1,20 @@
 // 写路径 Step 2：代码级确定性合并器（🔒 小节锁铁律、witnesses 防全知推导、非事实严格隔离、自动桩页与超长折叠）
 
 import {
+    buildCoreMetaPageAst,
     createCharacterTemplate,
     createGenericEntityTemplate,
     ensureSection,
+    extractBulletCite,
+    extractBulletFloor,
+    extractBulletFloorRefs,
     formatSectionBullets,
     isPageLocked,
     isSectionLocked,
     parsePageMarkdown,
     parseSectionBullets,
-    serializePageMarkdown
+    serializePageMarkdown,
+    stripWikiCite
 } from '../engine/markdown-ast.js';
 import { normalizePageId } from '../engine/vault-manager.js';
 import {
@@ -17,6 +22,7 @@ import {
     applyLoopAuditDecisions,
     applyLoopDecay,
     closeLoopItems,
+    isSameLoopTopic,
     loadOrBootstrapLedger,
     purgeLedgerFloorRange,
     renameOwnerInLedger,
@@ -92,51 +98,45 @@ function appendUniqueBullet(sec, bulletText) {
     return true;
 }
 
-const PROMISE_STOP_BIGRAMS = new Set([
-    '约定', '承诺', '答应', '一起', '以后', '下次', '主角', '完成', '兑现', '已经',
-    '要求', '希望', '打算', '计划', '需要', '可以', '以及', '关于', '这个', '那个'
-]);
-
-function normalizePromiseText(raw) {
-    return String(raw || '')
-        .replace(/\s*cite:[^\s#]+(?:#F\d+)?/gi, '')
-        .replace(/\[(?:F\d+|fs-[^\]]+|回收于F\d+)\]/gi, '')
-        .replace(/\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|([^\]]+))?\]\]/g, (_m, t, d) => d || t)
-        .replace(/[\s,，。！？!?:：;；、（）()【】\[\]「」『』“”"'·—\-~]+/g, '')
-        .toLowerCase();
+/** 判定一条「未兑现约定 / 未回收伏笔 / 秘密」是否与目标核销描述指向同一事项（统一委托给待办账本同源匹配器）。 */
+export function matchPromiseLine(bulletLine, queryText) {
+    return isSameLoopTopic(bulletLine, queryText);
 }
 
-function extractPromiseTokens(normStr) {
-    const tokens = new Set();
-    const ascii = normStr.match(/[a-z0-9]{2,}/g) || [];
-    for (const w of ascii) tokens.add(w);
-    const cjkRuns = normStr.match(/[\u4e00-\u9fff]{2,}/g) || [];
-    for (const run of cjkRuns) {
-        for (let i = 0; i < run.length - 1; i++) {
-            const bg = run.slice(i, i + 2);
-            if (!PROMISE_STOP_BIGRAMS.has(bg)) tokens.add(bg);
+/**
+ * 将角色页「秘密」小节中匹配项核销并转入「已知事实」标注 [秘密已曝光]：
+ * 同时支持写路径按关键词匹配（queryText）与编辑器按精确条目下标操作（bulletIndex）。
+ */
+export function revealSecretInPage(page, { queryText = '', bulletIndex = -1, floor = 0, cite = '' } = {}) {
+    if (!page || isPageLocked(page) || isSectionLocked(page, '秘密')) {
+        return { revealedCount: 0, locked: true };
+    }
+    const secretSec = page.sections.find((s) => s.heading === '秘密');
+    if (!secretSec) return { revealedCount: 0, locked: false };
+    const prevSecrets = parseSectionBullets(secretSec.content);
+    const revealed = [];
+    const remainSecrets = [];
+    for (let i = 0; i < prevSecrets.length; i++) {
+        const line = prevSecrets[i];
+        const hit = bulletIndex >= 0
+            ? i === bulletIndex
+            : (Boolean(queryText) && isSameLoopTopic(line, queryText));
+        if (hit) revealed.push(line);
+        else remainSecrets.push(line);
+    }
+    if (revealed.length === 0) return { revealedCount: 0, locked: false };
+    secretSec.content = formatSectionBullets(remainSecrets);
+    if (!isSectionLocked(page, '已知事实')) {
+        const factSec = ensureSection(page, '已知事实');
+        const flPrefix = floor > 0 ? `[F${floor}]` : '';
+        for (const oldSecret of revealed) {
+            const oldCite = extractBulletCite(oldSecret);
+            const effectiveCite = cite || (oldCite ? ` ${oldCite}` : '');
+            const cleanBody = stripWikiCite(oldSecret).replace(/^\[F\d+\]\s*/i, '').trim();
+            appendUniqueBullet(factSec, `${flPrefix}[秘密已曝光] ${cleanBody}${effectiveCite}`);
         }
     }
-    return tokens;
-}
-
-/** 判定一条「未兑现约定 / 未回收伏笔」是否与目标核销描述指向同一事项（兼顾精准子串与关键词重合，防误删）。 */
-export function matchPromiseLine(bulletLine, queryText) {
-    const lineNorm = normalizePromiseText(bulletLine);
-    const queryNorm = normalizePromiseText(queryText);
-    if (!lineNorm || queryNorm.length < 2) return false;
-    if (queryNorm.length >= 3 && (lineNorm.includes(queryNorm) || (lineNorm.length >= 3 && queryNorm.includes(lineNorm)))) {
-        return true;
-    }
-    const lTok = extractPromiseTokens(lineNorm);
-    const qTok = extractPromiseTokens(queryNorm);
-    if (lTok.size === 0 || qTok.size === 0) return false;
-    let hits = 0;
-    for (const t of qTok) {
-        if (lTok.has(t)) hits++;
-    }
-    const denom = Math.min(lTok.size, qTok.size);
-    return hits >= 2 && (hits / denom) >= 0.4;
+    return { revealedCount: revealed.length, locked: false };
 }
 
 // 生死/失踪/封印严格枚举白名单：防止副模型把长句剧情塞进 frontmatter.status 造成永久脏状态
@@ -322,79 +322,11 @@ export async function mergeChangeset({
     };
 
     const hasExistingWikiPages = Object.keys(nextFiles).some((p) => p.startsWith('wiki/'));
-    const buildMetaFallbackTemplate = (relPath, fallbackTitle) => {
-        if (relPath === 'wiki/_meta/state.md') {
-            return {
-                frontmatter: {
-                    title: fallbackTitle || '当前场景状态快照',
-                    category: '_meta',
-                    summary: '当前剧情时间、地点与在场人物',
-                    aliases: ['state', '当前状态'],
-                    tags: ['_meta', 'state'],
-                    updated_through: 0
-                },
-                intro: '',
-                sections: [
-                    { heading: '当前时间与地点', locked: false, content: '' },
-                    { heading: '当前在场角色', locked: false, content: '' },
-                    { heading: '进行中事件', locked: false, content: '' }
-                ]
-            };
-        }
-        if (relPath === 'wiki/_meta/timeline.md') {
-            return {
-                frontmatter: {
-                    title: fallbackTitle || '编年史时间线',
-                    category: '_meta',
-                    summary: '按楼层与剧情时间推进的关键事件索引',
-                    tags: ['_meta', 'timeline'],
-                    updated_through: 0
-                },
-                intro: '',
-                sections: [{ heading: '事件年表', locked: false, content: '' }]
-            };
-        }
-        if (relPath === 'wiki/_meta/foreshadowing.md') {
-            return {
-                frontmatter: {
-                    title: fallbackTitle || '伏笔与未解悬念追踪',
-                    category: '_meta',
-                    summary: '尚未回收的伏笔与已揭晓线索',
-                    tags: ['_meta', 'foreshadowing'],
-                    updated_through: 0
-                },
-                intro: '',
-                sections: [
-                    { heading: '未回收伏笔', locked: false, content: '' },
-                    { heading: '已回收伏笔', locked: false, content: '' }
-                ]
-            };
-        }
-        if (relPath === 'wiki/_meta/canon.md') {
-            return {
-                frontmatter: {
-                    title: fallbackTitle || '世界观核心铁律',
-                    category: '_meta',
-                    summary: '本局故事的不可违背世界观与视角纪律',
-                    aliases: ['canon', '世界观'],
-                    tags: ['_meta', 'canon'],
-                    updated_through: 0
-                },
-                intro: '',
-                sections: [
-                    { heading: '核心世界观', locked: false, content: '- 随剧情与人物档案自动维护。' },
-                    { heading: '不可违背铁律', locked: false, content: '- 严禁让未在场角色自动获知私密事件。\n- 梦境、臆想、传言与谎言绝不作为客观事实引用。' }
-                ]
-            };
-        }
-        return null;
-    };
-
     const loadExistingMeta = (relPath, fallbackTitle, { autoHeal = true } = {}) => {
         if (!nextFiles[relPath]) {
-            // 若存档已有其他词条却意外缺失核心 _meta 元文件（例如外部整理导入误删），自动按标准模板自愈补建
+            // 若存档已有其他词条却意外缺失核心 _meta 元文件（例如外部整理导入误删），自动按共享标准模板自愈补建
             if (!autoHeal || !hasExistingWikiPages) return null;
-            const tpl = buildMetaFallbackTemplate(relPath, fallbackTitle);
+            const tpl = buildCoreMetaPageAst(relPath, { fallbackTitle });
             if (!tpl) return null;
             parsedCache.set(relPath, tpl);
             return tpl;
@@ -597,34 +529,14 @@ export async function mergeChangeset({
                 protectedLogs.push(`小节已锁定，跳过秘密核销 [${entry.name}##秘密]`);
                 continue;
             }
-            const secretSec = entry.page.sections.find((s) => s.heading === '秘密');
-            if (secretSec) {
-                const prevSecrets = parseSectionBullets(secretSec.content);
-                const revealed = [];
-                const remainSecrets = [];
-                for (const line of prevSecrets) {
-                    if (matchPromiseLine(line, query)) revealed.push(line);
-                    else remainSecrets.push(line);
-                }
-                if (revealed.length > 0) {
-                    secretSec.content = formatSectionBullets(remainSecrets);
-                    if (!isSectionLocked(entry.page, '已知事实')) {
-                        const factSec = ensureSection(entry.page, '已知事实');
-                        for (const oldSecret of revealed) {
-                            const cleanBody = oldSecret
-                                .replace(/^\[F\d+\]\s*/i, '')
-                                .replace(/\s*cite:[^\s#]+(?:#F\d+)?/gi, '')
-                                .trim();
-                            appendUniqueBullet(factSec, `[F${fl}][秘密已曝光] ${cleanBody}${cite}`);
-                        }
-                    }
-                    changeLog.push({ type: 'reveal_secret', entity: entry.name, removedCount: revealed.length, detail: query, floor: fl });
-                    riskSignals.push({
-                        kind: 'secretChanged',
-                        entity: entry.name,
-                        detail: `${entry.name} 秘密已曝光核销：${query.slice(0, 60)}`
-                    });
-                }
+            const revRes = revealSecretInPage(entry.page, { queryText: query, floor: fl, cite });
+            if (revRes.revealedCount > 0) {
+                changeLog.push({ type: 'reveal_secret', entity: entry.name, removedCount: revRes.revealedCount, detail: query, floor: fl });
+                riskSignals.push({
+                    kind: 'secretChanged',
+                    entity: entry.name,
+                    detail: `${entry.name} 秘密已曝光核销：${query.slice(0, 60)}`
+                });
             }
         } else if (op.op === 'add_promise') {
             if (!op.value) continue;
@@ -632,12 +544,11 @@ export async function mergeChangeset({
                 protectedLogs.push(`小节已锁定，跳过写入 [${entry.name}##未兑现约定]`);
                 continue;
             }
-            const sec = ensureSection(entry.page, '未兑现约定');
-            const existing = parseSectionBullets(sec.content);
-            if (!existing.some((line) => matchPromiseLine(line, op.value))) {
-                appendUniqueBullet(sec, `[F${fl}] ${op.value}${cite}`);
-                changeLog.push({ type: 'add_promise', entity: entry.name, detail: op.value, floor: fl });
-            }
+            const alreadyOwned = ledger.items.some((x) =>
+                (x.status === 'open' || x.status === 'progressed' || x.status === 'dormant')
+                && x.owners.includes(entry.name)
+                && isSameLoopTopic(x.text, op.value)
+            );
             upsertLoopItem(ledger, {
                 kind: 'promise',
                 scope: op.scope || '',
@@ -646,6 +557,9 @@ export async function mergeChangeset({
                 floor: fl,
                 cite: cite.trim()
             });
+            if (!alreadyOwned) {
+                changeLog.push({ type: 'add_promise', entity: entry.name, detail: op.value, floor: fl });
+            }
             ledgerTouched = true;
         } else if (op.op === 'resolve_promise') {
             const query = op.value || op.target;
@@ -654,16 +568,6 @@ export async function mergeChangeset({
                 protectedLogs.push(`小节已锁定，跳过核销 [${entry.name}##未兑现约定]`);
                 continue;
             }
-            const sec = entry.page.sections.find((s) => s.heading === '未兑现约定');
-            if (sec) {
-                const prev = parseSectionBullets(sec.content);
-                const remain = prev.filter((line) => !matchPromiseLine(line, query));
-                const removedCount = prev.length - remain.length;
-                if (removedCount > 0) {
-                    sec.content = formatSectionBullets(remain);
-                    changeLog.push({ type: 'resolve_promise', entity: entry.name, removedCount, detail: query, floor: fl });
-                }
-            }
             const closed = closeLoopItems(ledger, {
                 queryText: query,
                 owner: entry.name,
@@ -671,29 +575,11 @@ export async function mergeChangeset({
                 floor: fl,
                 cite: cite.trim()
             });
-            if (closed.length > 0) ledgerTouched = true;
-            // 同步联动清理全局 foreshadowing.md 中同主题未回收伏笔，避免一头已核销、另一头仍残留
-            const fsLinked = loadExistingMeta('wiki/_meta/foreshadowing.md', '伏笔与未解悬念追踪');
-            if (fsLinked && !isPageLocked(fsLinked) && !isSectionLocked(fsLinked, '未回收伏笔')) {
-                const openSec = ensureSection(fsLinked, '未回收伏笔');
-                const resolvedSec = ensureSection(fsLinked, '已回收伏笔');
-                const prevOpen = parseSectionBullets(openSec.content);
-                const matchedOpen = [];
-                const remainOpen = [];
-                for (const line of prevOpen) {
-                    if (matchPromiseLine(line, query)) matchedOpen.push(line);
-                    else remainOpen.push(line);
-                }
-                if (matchedOpen.length > 0) {
-                    openSec.content = formatSectionBullets(remainOpen);
-                    if (!isSectionLocked(fsLinked, '已回收伏笔')) {
-                        for (const item of matchedOpen) {
-                            const idMatch = item.match(/^\[(fs-[^\]]+|lp-[^\]]+)\]/i);
-                            const idTag = idMatch ? `[${idMatch[1]}]` : '[promise]';
-                            const cleanBody = item.replace(/^\[[^\]]+\](?:\[F\d+\])?\s*/i, '').replace(/\s*cite:[^\s#]+(?:#F\d+)?/gi, '').trim();
-                            appendUniqueBullet(resolvedSec, `${idTag}[回收于F${fl}] ${cleanBody}${cite}`);
-                        }
-                    }
+            if (closed.length > 0) {
+                ledgerTouched = true;
+                changeLog.push({ type: 'resolve_promise', entity: entry.name, removedCount: closed.length, detail: query, floor: fl });
+                const fsLinked = loadExistingMeta('wiki/_meta/foreshadowing.md', '伏笔与未解悬念追踪');
+                if (fsLinked && !isPageLocked(fsLinked)) {
                     fsLinked.frontmatter.updated_through = Math.max(Number(fsLinked.frontmatter.updated_through || 0), fl);
                 }
             }
@@ -775,11 +661,7 @@ export async function mergeChangeset({
 
     const fsPage = loadExistingMeta('wiki/_meta/foreshadowing.md', '伏笔与未解悬念追踪');
     if (fsPage && !recompileRange && !isPageLocked(fsPage) && (changeset.foreshadowing_ops || []).length > 0) {
-        const openSec = ensureSection(fsPage, '未回收伏笔');
-        const resolvedSec = ensureSection(fsPage, '已回收伏笔');
-        const resolvedQueriesForCharSync = [];
-
-        // 收集当前已知角色正名，供新建全局伏笔自动绑定 1~2 位核心关联角色（提升后续每批自动复核命中率）
+        // 收集当前已知角色正名，供新建全局伏笔自动绑定 1~2 位核心关联角色（提升后续每批自动复核命中率，并由统一账本单向同源投影至人物页与伏笔页）
         const knownCharNames = [];
         for (const relPath of Object.keys(nextFiles)) {
             if (!relPath.startsWith('wiki/characters/') || !relPath.endsWith('.md') || relPath.endsWith('-archive.md')) continue;
@@ -794,7 +676,6 @@ export async function mergeChangeset({
             for (const name of knownCharNames) {
                 if (raw.includes(name) && !matched.includes(name)) matched.push(name);
             }
-            // 仅在精准涉及 1~2 位核心角色时挂入 owners，避免群体大事件刷屏多个人物页
             return matched.length > 0 && matched.length <= 2 ? matched : [];
         };
 
@@ -802,8 +683,11 @@ export async function mergeChangeset({
             const fFloor = normalizeBatchFloor(fop.floor, floorRange);
             const cite = makeCiteTag(rawRelPath, fFloor);
             const cleanId = String(fop.id || '').trim().replace(/^\[+|\]+$/g, '');
-            if (fop.op === 'open' && !isSectionLocked(fsPage, '未回收伏笔')) {
-                appendUniqueBullet(openSec, `[${cleanId}][F${fFloor}] ${fop.text}${cite}`);
+            if (isSectionLocked(fsPage, '未回收伏笔')) {
+                protectedLogs.push('小节已锁定，跳过伏笔变更 [foreshadowing##未回收伏笔]');
+                continue;
+            }
+            if (fop.op === 'open') {
                 upsertLoopItem(ledger, {
                     id: cleanId,
                     kind: 'foreshadow',
@@ -816,67 +700,41 @@ export async function mergeChangeset({
                 ledgerTouched = true;
             } else if (fop.op === 'resolve' || fop.op === 'expire') {
                 const isExpire = fop.op === 'expire';
-                const removedOpenLines = [];
-                if (!isSectionLocked(fsPage, '未回收伏笔')) {
-                    const currentOpen = parseSectionBullets(openSec.content);
-                    const idToken = `[${cleanId}]`;
-                    const hasExactId = Boolean(cleanId) && currentOpen.some((l) => l.includes(idToken));
-                    const remain = [];
-                    for (const line of currentOpen) {
-                        const hit = hasExactId
-                            ? line.includes(idToken)
-                            : (Boolean(fop.text) && matchPromiseLine(line, fop.text));
-                        if (hit) removedOpenLines.push(line);
-                        else remain.push(line);
-                    }
-                    openSec.content = formatSectionBullets(remain);
-                }
-                if (!isSectionLocked(fsPage, '已回收伏笔')) {
-                    const statusBadge = isExpire ? `[作废于F${fFloor}][已作废]` : `[回收于F${fFloor}]`;
-                    appendUniqueBullet(resolvedSec, `[${cleanId}]${statusBadge} ${fop.text || removedOpenLines[0] || cleanId}${cite}`);
-                }
-                closeLoopItems(ledger, {
+                const targetStatus = isExpire ? 'expired' : 'resolved';
+                const closed = closeLoopItems(ledger, {
                     id: cleanId,
-                    queryText: fop.text || removedOpenLines[0] || '',
-                    status: isExpire ? 'expired' : 'resolved',
+                    queryText: fop.text || '',
+                    status: targetStatus,
                     floor: fFloor,
                     cite: cite.trim()
                 });
-                ledgerTouched = true;
-                if (fop.text) resolvedQueriesForCharSync.push({ query: fop.text, floor: fFloor });
-                for (const rm of removedOpenLines) {
-                    resolvedQueriesForCharSync.push({ query: rm, floor: fFloor });
+                if (closed.length === 0 && (fop.text || cleanId)) {
+                    upsertLoopItem(ledger, {
+                        id: cleanId,
+                        kind: 'foreshadow',
+                        scope: fop.scope || '',
+                        text: fop.text || cleanId,
+                        status: targetStatus,
+                        floor: fFloor,
+                        cite: cite.trim()
+                    });
                 }
+                const affectedOwners = new Set();
+                for (const item of closed) {
+                    for (const owner of item.owners || []) affectedOwners.add(owner);
+                }
+                for (const owner of affectedOwners) {
+                    changeLog.push({
+                        type: 'resolve_promise_from_foreshadowing',
+                        entity: owner,
+                        removedCount: 1,
+                        floor: fFloor
+                    });
+                }
+                ledgerTouched = true;
             }
         }
         fsPage.frontmatter.updated_through = floorRange[1];
-
-        // 伏笔回收反向联动：核销各未锁定人物页「未兑现约定」中与已回收伏笔同主题的条目
-        if (resolvedQueriesForCharSync.length > 0) {
-            for (const relPath of Object.keys(nextFiles)) {
-                if (!relPath.startsWith('wiki/characters/') || !relPath.endsWith('.md') || relPath.endsWith('-archive.md')) continue;
-                if (!parsedCache.has(relPath)) {
-                    parsedCache.set(relPath, parsePageMarkdown(nextFiles[relPath], { title: normalizePageId(relPath), category: 'character' }));
-                }
-                const charPage = parsedCache.get(relPath);
-                if (!charPage || isPageLocked(charPage) || isSectionLocked(charPage, '未兑现约定')) continue;
-                const promSec = charPage.sections.find((s) => s.heading === '未兑现约定');
-                if (!promSec) continue;
-                const prevProms = parseSectionBullets(promSec.content);
-                if (prevProms.length === 0) continue;
-                const remainProms = prevProms.filter((line) => !resolvedQueriesForCharSync.some((rq) => matchPromiseLine(line, rq.query)));
-                const removedCount = prevProms.length - remainProms.length;
-                if (removedCount > 0) {
-                    promSec.content = formatSectionBullets(remainProms);
-                    changeLog.push({
-                        type: 'resolve_promise_from_foreshadowing',
-                        entity: charPage.frontmatter.title || relPath,
-                        removedCount,
-                        floor: resolvedQueriesForCharSync[0].floor
-                    });
-                }
-            }
-        }
     }
 
     // 新建本幕摘要页 wiki/episodes/ep-XXXX-YYYY.md
@@ -943,10 +801,7 @@ export async function mergeChangeset({
     // 6. 写回所有修改过的页面（不再为任意临时 [[双链]] 自动拉出空壳桩页，避免一个房间/操场被拆成 5 个空页）
     // 写回前把「已知事实 / 事件年表」按楼层号升序排好：重编旧区间时新事实是追加在末尾的，
     // 不排序的话页面里就会出现 1-80、100-620、80-100 这种乱序（按楼层 cite 排，无标记行保持原相对顺序置后）
-    const floorKeyOf = (line) => {
-        const m = String(line).match(/\[F(\d+)/) || String(line).match(/#F(\d+)/);
-        return m ? Number(m[1]) : Number.MAX_SAFE_INTEGER;
-    };
+    const floorKeyOf = (line) => extractBulletFloor(line, Number.MAX_SAFE_INTEGER);
     const sortSectionByFloor = (page, heading) => {
         const sec = page.sections.find((s) => s.heading === heading);
         if (!sec) return;
@@ -1051,17 +906,7 @@ export function purgeFloorRangeFromFiles(files, startFloor, endFloor) {
     let removed = 0;
     const inRange = (n) => n >= startFloor && n <= endFloor;
 
-    const lineFloorRefs = (line) => {
-        const refs = [];
-        // 兼容单楼 [F38]、纯区间 [F1-F20] 以及带文字的归档区间 [F1-F20 归档 5 条]
-        for (const m of line.matchAll(/\[F(\d+)(?:-F?(\d+))?(?:\s+[^\]]*)?\]/g)) {
-            refs.push({ from: Number(m[1]), to: Number(m[2] || m[1]), isRange: Boolean(m[2]) });
-        }
-        for (const m of line.matchAll(/#F(\d+)/g)) {
-            refs.push({ from: Number(m[1]), to: Number(m[1]), isRange: false });
-        }
-        return refs;
-    };
+    const lineFloorRefs = (line) => extractBulletFloorRefs(line);
 
     for (const relPath of Object.keys(out)) {
         // 本幕摘要页：文件名区间与重编区间重叠的整页删除（将由新批次重建）
@@ -1208,6 +1053,84 @@ export function mergeEntityPages(filesMap = {}, { sourceRelPath = '', targetRelP
         srcTitle,
         dstTitle,
         mergedBullets,
+        rewrittenLinks
+    };
+}
+
+/**
+ * 统一重命名词条页：更新路径与标题、保留旧正名至 aliases、同步迁移归档页路径、
+ * 级联重写全库 [[双链]] 并同步迁移统一待办账本归属。
+ */
+export function renameEntityPage(filesMap = {}, { sourceRelPath = '', newTitle = '' } = {}) {
+    const cleanNew = String(newTitle || '').trim();
+    if (!sourceRelPath || !filesMap[sourceRelPath]) {
+        throw new Error('待重命名的源词条不存在');
+    }
+    if (!cleanNew) {
+        throw new Error('新词条名称不能为空');
+    }
+    const parsed = parsePageMarkdown(filesMap[sourceRelPath]);
+    if (isPageLocked(parsed)) {
+        throw new Error('当前词条已整页锁定，请先解锁后再重命名');
+    }
+    const oldTitle = String(parsed.frontmatter?.title || normalizePageId(sourceRelPath)).trim();
+    if (cleanNew === oldTitle) {
+        return { nextFiles: { ...filesMap }, newRelPath: sourceRelPath, oldTitle, newTitle: cleanNew, rewrittenLinks: 0 };
+    }
+    const dir = sourceRelPath.slice(0, sourceRelPath.lastIndexOf('/'));
+    const newRelPath = `${dir}/${sanitizeFileName(cleanNew)}.md`;
+    if (newRelPath !== sourceRelPath && filesMap[newRelPath]) {
+        throw new Error(`目标路径已存在同名词条（${newRelPath}），请改用「合并至其他词条」`);
+    }
+
+    parsed.frontmatter.title = cleanNew;
+    if (!Array.isArray(parsed.frontmatter.aliases)) parsed.frontmatter.aliases = [];
+    if (oldTitle && !parsed.frontmatter.aliases.includes(oldTitle)) {
+        parsed.frontmatter.aliases.push(oldTitle);
+    }
+
+    const oldArchiveRel = sourceRelPath.endsWith('.md') ? sourceRelPath.replace(/\.md$/, '-archive.md') : '';
+    const newArchiveRel = newRelPath.endsWith('.md') ? newRelPath.replace(/\.md$/, '-archive.md') : '';
+
+    const nextFiles = {};
+    let rewrittenLinks = 0;
+    const esc = oldTitle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const linkRe = oldTitle ? new RegExp(`\\[\\[${esc}(\\|[^\\]]*)?\\]\\]`, 'g') : null;
+
+    for (const [k, v] of Object.entries(filesMap)) {
+        if (k === sourceRelPath || (oldArchiveRel && k === oldArchiveRel)) continue;
+        if (linkRe && k.startsWith('wiki/') && k.endsWith('.md')) {
+            nextFiles[k] = String(v).replace(linkRe, (_m, pipe) => {
+                rewrittenLinks++;
+                return `[[${cleanNew}${pipe || ''}]]`;
+            });
+        } else {
+            nextFiles[k] = v;
+        }
+    }
+
+    nextFiles[newRelPath] = serializePageMarkdown(parsed);
+    if (oldArchiveRel && filesMap[oldArchiveRel]) {
+        const arcPage = parsePageMarkdown(filesMap[oldArchiveRel]);
+        if (arcPage.frontmatter?.title && oldTitle) {
+            arcPage.frontmatter.title = String(arcPage.frontmatter.title).replace(oldTitle, cleanNew);
+        }
+        nextFiles[newArchiveRel] = serializePageMarkdown(arcPage);
+    }
+
+    if (nextFiles[LOOPS_LEDGER_PATH] && oldTitle) {
+        const ledger = loadOrBootstrapLedger(nextFiles);
+        if (renameOwnerInLedger(ledger, oldTitle, cleanNew) > 0) {
+            nextFiles[LOOPS_LEDGER_PATH] = serializeLedger(ledger);
+            syncLedgerToMarkdownFiles(ledger, nextFiles);
+        }
+    }
+
+    return {
+        nextFiles,
+        newRelPath,
+        oldTitle,
+        newTitle: cleanNew,
         rewrittenLinks
     };
 }

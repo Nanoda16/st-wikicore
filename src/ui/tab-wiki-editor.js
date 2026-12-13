@@ -9,6 +9,7 @@ import {
     isPageLocked,
     parsePageMarkdown,
     parseSectionBullets,
+    parseWikiBullet,
     serializePageMarkdown,
     setPageLocked,
     setSectionLocked
@@ -20,10 +21,11 @@ import {
     closeLoopItems,
     isSameLoopTopic,
     loadOrBootstrapLedger,
+    reconcileLedgerWithMarkdownDiff,
     serializeLedger,
     syncLedgerToMarkdownFiles
 } from '../engine/loop-ledger.js';
-import { mergeEntityPages } from '../write-path/merger.js';
+import { mergeEntityPages, renameEntityPage, revealSecretInPage } from '../write-path/merger.js';
 import { showToast } from './workspace-dialog.js';
 
 const LOCK_SVG = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="3.5" y="7" width="9" height="6.5" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg>`;
@@ -57,21 +59,8 @@ const CATEGORY_ORDER = {
 
 // 从条目文本中剥离 cite:raw/...#Fxxxx 底层溯源尾巴，同时提取楼层号供清爽胶囊展示
 function parseDisplayBullet(rawLine) {
-    let text = String(rawLine || '');
-    let floorNum = null;
-    const citeMatch = text.match(/\s*cite:[^\s#]+(?:#F(\d+))?/i);
-    if (citeMatch) {
-        if (citeMatch[1]) floorNum = Number(citeMatch[1]);
-        text = text.replace(/\s*cite:[^\s#]+(?:#F\d+)?/gi, '').trim();
-    }
-    const prefixFloor = text.match(/^\[F(\d+)\]\s*/i);
-    if (prefixFloor) {
-        if (floorNum === null) floorNum = Number(prefixFloor[1]);
-        text = text.slice(prefixFloor[0].length).trim();
-    }
-    // 顺手把 [[实体名]] 渲染为干净可读文本（详情或预览里保留交互双链）
-    const cleanText = text.replace(/\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|([^\]]+))?\]\]/g, (_m, t, d) => d || t);
-    return { cleanText, floorNum, rawLine };
+    const info = parseWikiBullet(rawLine);
+    return { cleanText: info.displayText, floorNum: info.floorNum, rawLine };
 }
 
 function esc(s) {
@@ -450,22 +439,11 @@ export function createWikiEditorTab(app) {
         });
 
         itemDialog.querySelector('#wc-item-reveal-secret-btn')?.addEventListener('click', async () => {
-            const [moved] = bullets.splice(idx, 1);
-            sec.content = formatSectionBullets(bullets);
             const headCommit = await app.vcs.getHeadCommit().catch(() => null);
             const curFloor = Number(headCommit?.compiledThrough || fm.updated_through || 0);
-            const cleanBody = String(moved || '')
-                .replace(/^\[F\d+\]\s*/i, '')
-                .replace(/\s*cite:[^\s#]+(?:#F\d+)?/gi, '')
-                .trim();
-            const citeMatch = String(moved || '').match(/(\s*cite:[^\s#]+(?:#F\d+)?)/i);
-            const factSec = ensureSection(parsed, '已知事实');
-            const factItems = parseSectionBullets(factSec.content);
-            const floorPrefix = curFloor > 0 ? `[F${curFloor}]` : '';
-            factItems.push(`${floorPrefix}[秘密已曝光] ${cleanBody}${citeMatch ? citeMatch[1] : ''}`);
-            factSec.content = formatSectionBullets(factItems);
+            revealSecretInPage(parsed, { bulletIndex: idx, floor: curFloor });
             const nextFiles = { ...files, [selectedRelPath]: serializePageMarkdown(parsed) };
-            await saveManualEdit(nextFiles, `核销已曝光秘密：${fm.title}`);
+            await saveManualEdit(nextFiles, `核销已曝光秘密：${fm.title}`, files);
             itemDialog.close();
             showToast('秘密已核销并转入已知事实', 'ok');
             onDone();
@@ -475,7 +453,7 @@ export function createWikiEditorTab(app) {
             bullets.splice(idx, 1);
             sec.content = formatSectionBullets(bullets);
             const nextFiles = { ...files, [selectedRelPath]: serializePageMarkdown(parsed) };
-            await saveManualEdit(nextFiles, `删除条目：${fm.title}##${sec.heading}`);
+            await saveManualEdit(nextFiles, `删除条目：${fm.title}##${sec.heading}`, files);
             itemDialog.close();
             showToast('已删除条目');
             onDone();
@@ -484,12 +462,26 @@ export function createWikiEditorTab(app) {
         if (!itemDialog.open) itemDialog.showModal();
     }
 
-    async function saveManualEdit(nextFiles, summary) {
+    async function saveManualEdit(nextFiles, summary, prevFiles = null) {
+        if (typeof app.commitFilesMutation === 'function') {
+            await app.commitFilesMutation({
+                prevFiles,
+                filesMap: nextFiles,
+                summary,
+                source: 'manual-edit'
+            });
+            return;
+        }
         const head = await app.vcs.getHeadCommit();
+        const baseFiles = prevFiles || (head ? await app.vcs.readTreeFiles(head.tree) : {});
+        const { filesMap: reconciled } = reconcileLedgerWithMarkdownDiff(baseFiles, nextFiles, {
+            removedPromiseMode: 'delete',
+            currentFloor: Number(head?.compiledThrough || 0)
+        });
         const commit = await app.vcs.createCommit({
             vaultId: head?.vaultId || `vault_${Date.now().toString(36)}`,
             parentId: head?.commitId || null,
-            filesMap: nextFiles,
+            filesMap: reconciled,
             floorRange: head?.floorRange || [0, 0],
             compiledThrough: head?.compiledThrough || 0,
             source: 'manual-edit',
@@ -1155,24 +1147,20 @@ export function createWikiEditorTab(app) {
             });
             saveBar.querySelector('#wc-rename-page-btn').addEventListener('click', async () => {
                 const oldTitle = fm.title;
-                const newTitle = window.prompt('输入新正名（将自动级联替换全库 [[双链]]）：', oldTitle);
+                const newTitle = window.prompt('输入新正名（将自动级联替换全库 [[双链]] 与待办归属）：', oldTitle);
                 if (!newTitle || !newTitle.trim() || newTitle.trim() === oldTitle) return;
-                const cleanNew = newTitle.trim();
-                const dir = selectedRelPath.slice(0, selectedRelPath.lastIndexOf('/'));
-                const newRel = `${dir}/${cleanNew.replace(/[\\/:*?"<>|]/g, '-')}.md`;
-                fm.title = cleanNew;
-                if (!fm.aliases.includes(oldTitle)) fm.aliases.push(oldTitle);
-                const nextFiles = {};
-                const linkRe = new RegExp(`\\[\\[${oldTitle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(\\|[^\\]]+)?\\]\\]`, 'g');
-                for (const [k, v] of Object.entries(files)) {
-                    if (k === selectedRelPath) continue;
-                    nextFiles[k] = k.startsWith('wiki/') ? v.replace(linkRe, `[[${cleanNew}$1]]`) : v;
+                try {
+                    const renamed = renameEntityPage(files, {
+                        sourceRelPath: selectedRelPath,
+                        newTitle: newTitle.trim()
+                    });
+                    await saveManualEdit(renamed.nextFiles, `重命名词条：${renamed.oldTitle} → ${renamed.newTitle}`, files);
+                    selectedRelPath = renamed.newRelPath;
+                    showToast(`已重命名并修复全库双链`);
+                    renderWikiEditor(container);
+                } catch (err) {
+                    showToast(err?.message || '重命名失败', 'danger');
                 }
-                nextFiles[newRel] = serializePageMarkdown(parsed);
-                await saveManualEdit(nextFiles, `重命名词条：${oldTitle} → ${cleanNew}`);
-                selectedRelPath = newRel;
-                showToast(`已重命名并修复全库双链`);
-                renderWikiEditor(container);
             });
             saveBar.querySelector('#wc-merge-page-btn').addEventListener('click', async () => {
                 const targetTitle = window.prompt('输入要并入的目标词条正名（当前词条事实、归档与别名将无损合并至目标页，并自动修复全库双链）：');

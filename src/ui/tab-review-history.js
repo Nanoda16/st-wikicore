@@ -755,6 +755,7 @@ export function createReviewHistoryTab(app) {
 
                 const res = await importObsidianZip(buf, app.vcs, app.vaultManager, { preserveExistingRaw: 'auto' });
                 await app.persistMetadataPointer(app.vcs.buildMetadataPointer(res.commit));
+                app.jobQueue?._syncEmbeddingsBackground?.(res.commit.vaultId, res.finalFiles, 'ZIP导入');
                 app.syncStatus();
                 const toastNotes = [];
                 if (res.preservedRawCount) toastNotes.push(`保留 ${res.preservedRawCount} 份 raw`);

@@ -3985,6 +3985,203 @@ async function run() {
         console.log('[v1.3.3] reveal_secret auto-resolution + foreshadowing owner auto-bind + dormant audit wakeup + status alias tolerance tests passed');
     }
 
+    // 28. Phase 1 架构收敛回归：delete_page 快照零幽灵页 + 跨入口 Markdown 编辑与 loops.json 反向协调 + 共享领域纯函数 + raw-slice 兼容
+    {
+        const { MemoryStorageAdapter } = await import('../src/storage/adapter.js');
+        const { LOOPS_LEDGER_PATH, loadOrBootstrapLedger, reconcileLedgerWithMarkdownDiff } = await import('../src/engine/loop-ledger.js');
+        const { parseFloorBlockFromRawMarkdown } = await import('../src/read-path/evidence-loader.js');
+        const { exportObsidianZipWithMeta, previewObsidianZipImport, importObsidianZip } = await import('../src/storage/obsidian-zip.js');
+        const { renameEntityPage, revealSecretInPage } = await import('../src/write-path/merger.js');
+        const { createDefaultSettings } = await import('../src/config/defaults.js');
+        const { zipSync, unzipSync, strToU8, strFromU8 } = await import('../vendor/fflate.mjs');
+
+        // 28.1 MiniVCS + VaultManager：传入 null 删除文件后，活跃内存索引与二进制快照恢复均不得残留幽灵页
+        const p1Storage = new MemoryStorageAdapter();
+        const p1Vcs = new MiniVCS(p1Storage, vaultManager);
+        const p1Settings = new SettingsStore(p1Storage);
+        await p1Settings.load();
+        const c1 = await p1Vcs.initializeNewVault({ characterName: '林雪', userName: '陆沉' });
+        const filesWithMob = {
+            ...(await p1Vcs.readTreeFiles(c1.tree)),
+            'wiki/characters/无名路人.md': '---\ntitle: 无名路人\ncategory: character\nsummary: 孤立碎片\n---\n\n## 已知事实\n- [F3] 路过茶馆\n'
+        };
+        const c2 = await p1Vcs.createCommit({
+            vaultId: c1.vaultId,
+            parentId: c1.commitId,
+            filesMap: filesWithMob,
+            floorRange: [1, 5],
+            compiledThrough: 5,
+            source: 'auto',
+            summary: '产生路人页'
+        });
+        assert.ok(vaultManager.mainVault.listPages().some((p) => p.title === '无名路人'), '新增页应出现在主库索引');
+
+        // 模拟维护助手 delete_page 传入 { [relPath]: null }
+        const c3 = await p1Vcs.createCommit({
+            vaultId: c1.vaultId,
+            parentId: c2.commitId,
+            filesMap: { ...filesWithMob, 'wiki/characters/无名路人.md': null },
+            floorRange: [1, 5],
+            compiledThrough: 5,
+            source: 'agent-edit',
+            summary: '删除孤立路人页'
+        });
+        assert.ok(!('wiki/characters/无名路人.md' in c3.tree), 'commit.tree 不应包含被删文件');
+        assert.ok(!vaultManager.mainVault.listPages().some((p) => p.title === '无名路人' || (p.rel_path || p.relPath) === 'wiki/characters/无名路人.md'), '内存 WASM 索引不得残留 null 幽灵页');
+        await p1Vcs.checkoutCommit(c2.commitId);
+        const backToC3 = await p1Vcs.checkoutCommit(c3.commitId);
+        assert.equal(backToC3.loadedFromSnapshot, true, 'c3 应命中二进制快照恢复');
+        assert.ok(!vaultManager.mainVault.listPages().some((p) => p.title === '无名路人' || (p.rel_path || p.relPath) === 'wiki/characters/无名路人.md'), '从二进制快照恢复后同样不得残留幽灵页');
+
+        // 28.2 人物画像综合刷新与手动删改 Markdown 后，loops.json 反向协调生效，下一批编译绝不复活已删旧约定
+        const baseCompiled = await mergeChangeset({
+            currentFiles: await p1Vcs.getActiveFiles(),
+            changeset: {
+                batch_id: 'F0006-F0010',
+                story_time: { start: '初春', end: '初春' },
+                locations: ['青云峰'],
+                active_cast: ['林雪', '陆沉'],
+                episode_summary: '林雪与陆沉立下两项约定。',
+                events: [{ floor: 8, reality: 'fact', actors: ['林雪'], witnesses: ['林雪', '陆沉'], summary: '林雪答应明日陪陆沉去藏书阁，并承诺月末送他剑穗。', importance: 3 }],
+                entity_ops: [
+                    { entity: '林雪', category: 'character', op: 'add_promise', scope: 'immediate', value: '明日陪陆沉去藏书阁', floor: 8 },
+                    { entity: '林雪', category: 'character', op: 'add_promise', scope: 'arc', value: '月末亲手编一枚剑穗送给陆沉', floor: 9 },
+                    { entity: '林雪', category: 'character', op: 'add_secret', value: '暗中替陆沉挡下执法堂盘查', floor: 9 }
+                ],
+                new_entities: [],
+                foreshadowing_ops: [],
+                loop_audit: [],
+                conflicts: []
+            },
+            floorRange: [6, 10],
+            rawRelPath: 'raw/chats/f0006-0010.md',
+            settings: createDefaultSettings()
+        });
+        await p1Vcs.createCommit({
+            vaultId: c1.vaultId,
+            parentId: c3.commitId,
+            filesMap: baseCompiled.nextFiles,
+            floorRange: [6, 10],
+            compiledThrough: 10,
+            source: 'auto',
+            summary: 'F6-F10'
+        });
+
+        // (a) 模拟人物画像综合刷新：模型通读后判定“藏书阁”约定已兑现，仅保留“剑穗”约定
+        const p1Queue = new CompileJobQueue({
+            storage: p1Storage,
+            settingsStore: p1Settings,
+            vcs: p1Vcs,
+            vaultManager
+        });
+        await p1Queue.runProfileSynthesisPass({
+            relPaths: ['wiki/characters/林雪.md'],
+            callModelOverride: async () => JSON.stringify({
+                status: 'alive',
+                summary: '青云峰师姐',
+                core_profile: ['剑术高超，外冷内热'],
+                current_state: [{ field: '所在地', value: '青云峰', floor: 10 }],
+                relations: [{ target: '陆沉', stage: '信任', value: '师姐弟互信', floor: 10 }],
+                open_promises: [{ text: '月末亲手编一枚剑穗送给陆沉', floor: 9 }]
+            })
+        });
+        const afterSynthFiles = await p1Vcs.getActiveFiles();
+        const ledgerAfterSynth = loadOrBootstrapLedger(afterSynthFiles);
+        const libPromise = ledgerAfterSynth.items.find((x) => x.text.includes('藏书阁'));
+        assert.equal(libPromise?.status, 'resolved', '画像综合刷新移除的旧约定应在账本中自动协调为 resolved');
+
+        // 紧接着跑下一批编译 F11-F15：已由画像刷新结清的“藏书阁”约定绝不能被旧账本刷回角色页
+        const nextBatchAfterSynth = await mergeChangeset({
+            currentFiles: afterSynthFiles,
+            changeset: {
+                batch_id: 'F0011-F0015',
+                story_time: { start: '次日', end: '次日' },
+                locations: ['青云峰'],
+                active_cast: ['林雪'],
+                episode_summary: '日常练剑。',
+                events: [{ floor: 12, reality: 'fact', actors: ['林雪'], witnesses: ['林雪'], summary: '林雪在晨雾中练剑。', importance: 2 }],
+                entity_ops: [],
+                new_entities: [],
+                foreshadowing_ops: [],
+                loop_audit: [],
+                conflicts: []
+            },
+            floorRange: [11, 15],
+            rawRelPath: 'raw/chats/f0011-0015.md',
+            settings: createDefaultSettings()
+        });
+        const nextPromSec = parsePageMarkdown(nextBatchAfterSynth.nextFiles['wiki/characters/林雪.md']).sections.find((s) => s.heading === '未兑现约定');
+        assert.ok(!String(nextPromSec?.content || '').includes('藏书阁'), '下一批编译不得在未兑现约定小节复活画像刷新已结清的旧约定');
+        assert.ok(String(nextPromSec?.content || '').includes('剑穗'), '仍有效的未兑现约定应正常保留');
+
+        // (b) 模拟手动编辑/维护助手直接删除“剑穗”并新增一条手写约定（未触碰 loops.json）
+        const manualEditedPage = parsePageMarkdown(nextBatchAfterSynth.nextFiles['wiki/characters/林雪.md']);
+        const promSec = manualEditedPage.sections.find((s) => s.heading === '未兑现约定');
+        promSec.content = '- [F15] 秋猎结束后带陆沉去山下听戏';
+        revealSecretInPage(manualEditedPage, { bulletIndex: 0, floor: 15 });
+        const manualDraft = {
+            ...nextBatchAfterSynth.nextFiles,
+            'wiki/characters/林雪.md': serializePageMarkdown(manualEditedPage)
+        };
+        const reconciledManual = reconcileLedgerWithMarkdownDiff(nextBatchAfterSynth.nextFiles, manualDraft, {
+            removedPromiseMode: 'delete',
+            currentFloor: 15
+        });
+        assert.equal(reconciledManual.reconciled, true);
+        assert.ok(reconciledManual.filesMap['wiki/characters/林雪.md'].includes('[F15][秘密已曝光] 暗中替陆沉挡下执法堂盘查'), '共享秘密曝光纯函数应保留出处并转入已知事实');
+        const ledgerAfterManual = loadOrBootstrapLedger(reconciledManual.filesMap);
+        assert.ok(!ledgerAfterManual.items.some((x) => x.text.includes('剑穗')), '手动删除的约定应从 loops.json 彻底移除');
+        assert.ok(ledgerAfterManual.items.some((x) => x.text.includes('山下听戏') && x.owners.includes('林雪')), '手动新增的约定应反向写入 loops.json');
+
+        // 28.3 共享 renameEntityPage：级联修双链 + 同步迁移 *-archive.md + 同步迁移 loops.json 归属
+        const filesBeforeRename = {
+            ...reconciledManual.filesMap,
+            'wiki/characters/林雪-archive.md': '---\ntitle: 林雪 历史归档\ncategory: archive\n---\n\n## 归档事实\n- [F1] 初入山门\n'
+        };
+        const renamedRes = renameEntityPage(filesBeforeRename, {
+            sourceRelPath: 'wiki/characters/林雪.md',
+            newTitle: '林清雪'
+        });
+        assert.equal(renamedRes.newRelPath, 'wiki/characters/林清雪.md');
+        assert.ok(!('wiki/characters/林雪.md' in renamedRes.nextFiles));
+        assert.ok('wiki/characters/林清雪-archive.md' in renamedRes.nextFiles && !('wiki/characters/林雪-archive.md' in renamedRes.nextFiles), '人物归档页应随主词条同步改名');
+        assert.ok(renamedRes.nextFiles['wiki/_meta/canon.md'].includes('[[林清雪]]'), '全库双链应级联更新');
+        const ledgerAfterRename = loadOrBootstrapLedger(renamedRes.nextFiles);
+        assert.ok(ledgerAfterRename.items.some((x) => x.text.includes('山下听戏') && x.owners.includes('林清雪')), '重命名词条应同步更新待办账本归属');
+
+        // 28.4 Obsidian ZIP 外部改 .md 导回：未改包 0 diff，外部手改 .md 自动反向同步包内 loops.json
+        await p1Vcs.createCommit({
+            vaultId: c1.vaultId,
+            parentId: c3.commitId,
+            filesMap: renamedRes.nextFiles,
+            floorRange: [11, 15],
+            compiledThrough: 15,
+            source: 'manual-edit',
+            summary: '重命名落盘'
+        });
+        const exportedPack = await exportObsidianZipWithMeta(p1Vcs, vaultManager, { includeRaw: true });
+        const previewUnchanged = await previewObsidianZipImport(exportedPack.bytes, p1Vcs);
+        assert.equal(previewUnchanged.diff.added.length + previewUnchanged.diff.modified.length + previewUnchanged.diff.removed.length, 0, '原样导回的 ZIP 应保持 0 diff');
+
+        const unzipped = unzipSync(exportedPack.bytes);
+        const charMdInZip = strFromU8(unzipped['wiki/characters/林清雪.md']).replace('秋猎结束后带陆沉去山下听戏', '中秋夜在后山凉亭对弈一局');
+        unzipped['wiki/characters/林清雪.md'] = strToU8(charMdInZip);
+        const modifiedZipBytes = zipSync(unzipped, { level: 3 });
+        const importedRes = await importObsidianZip(modifiedZipBytes, p1Vcs, vaultManager);
+        const ledgerAfterZip = loadOrBootstrapLedger(importedRes.finalFiles);
+        assert.ok(ledgerAfterZip.items.some((x) => x.text.includes('后山凉亭对弈')), '在 Obsidian 中手改 .md 后导回 ZIP 应自动同步更新 loops.json');
+        assert.ok(!ledgerAfterZip.items.some((x) => x.text.includes('山下听戏')), '在 Obsidian 中替换掉的旧约定不应残留在 loops.json');
+
+        // 28.5 共享 raw-slice：evidence-loader 现同步兼容无管道符旧格式楼层标题
+        const legacyRaw = '# Raw Slice\n\n## F0303 林清雪\n她轻声道：“记住口令是寒梅映雪。”\n\n## F0304 陆沉\n陆沉点头应下。';
+        const parsedLegacy = parseFloorBlockFromRawMarkdown(legacyRaw, 303);
+        assert.equal(parsedLegacy?.floor, 303);
+        assert.equal(parsedLegacy?.speaker, '林清雪');
+        assert.ok(parsedLegacy?.body.includes('寒梅映雪'));
+
+        console.log('[Phase1-Refactor] null-delete snapshot hygiene + cross-entry ledger reconciliation + shared entity ops + raw-slice unification tests passed');
+    }
+
     vaultManager.dispose();
     console.log('[M2] ALL PIPELINE & ANTI-HALLUCINATION TESTS PASSED ✓');
 }

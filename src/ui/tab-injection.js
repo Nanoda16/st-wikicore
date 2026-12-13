@@ -170,7 +170,11 @@ export function createInjectionTab(app) {
             </div>
             <label class="wc-check-row" style="min-height:32px;">
                 <input type="checkbox" id="wc-takeover-win" ${inj.takeoverWindow ? 'checked' : ''} />
-                <span>接管阶梯式原文窗口裁剪（保护主模型 Prompt Cache）</span>
+                <span>接管阶梯式原文窗口裁剪，保护主模型 Prompt Cache</span>
+            </label>
+            <label class="wc-check-row" style="min-height:32px;">
+                <input type="checkbox" id="wc-character-only-mode" ${inj.injectEpisodeSummaries === false ? 'checked' : ''} />
+                <span>仅注入人物状态与设定，跳过剧情摘要、进行中事件与人物历史流水账，适合搭配其他记忆插件</span>
             </label>
         `;
         quickSec.querySelectorAll('[data-inj-preset]').forEach((b) => {
@@ -201,6 +205,12 @@ export function createInjectionTab(app) {
         });
         quickSec.querySelector('#wc-takeover-win').addEventListener('change', (e) => {
             app.settingsStore.setPath('injection.takeoverWindow', e.target.checked);
+        });
+        quickSec.querySelector('#wc-character-only-mode')?.addEventListener('change', async (e) => {
+            const skipSummaries = e.target.checked;
+            await app.settingsStore.setPath('injection.injectEpisodeSummaries', !skipSummaries);
+            showToast(skipSummaries ? '已开启人物状态与设定共存模式，已跳过历史摘要与人物流水账' : '已恢复完整注入模式，包含剧情摘要与人物已知事实');
+            renderInjection(container);
         });
         container.appendChild(quickSec);
 
@@ -377,15 +387,10 @@ export function createInjectionTab(app) {
         budgetSec.innerHTML = `
             <details class="wc-disclosure" id="wc-budget-details" ${openBudgetPanel ? 'open' : ''}>
                 <summary>
-                    <span>高级：上下文预算、人物分级与注入范围</span>
-                    <span class="wc-tag" style="margin-left:auto;">${esc(budgetSummary)}${inj.injectEpisodeSummaries === false ? ' · 跳过摘要' : ''}</span>
+                    <span>高级：上下文预算、人物分级与待办休眠</span>
+                    <span class="wc-tag" style="margin-left:auto;">${esc(budgetSummary)}${inj.injectEpisodeSummaries === false ? ' · 仅人物状态' : ''}</span>
                 </summary>
                 <div class="wc-disclosure-body">
-                    <label class="wc-check-row" style="min-height:34px;">
-                        <input type="checkbox" id="wc-character-only-mode" ${inj.injectEpisodeSummaries === false ? 'checked' : ''} />
-                        <span>只保留角色与设定相关内容（跳过剧情摘要，适合与其他记忆插件共存）</span>
-                    </label>
-                    <hr style="border:none;border-top:1px solid var(--wc-border);margin:6px 0;" />
                     <div class="wc-grid-2">
                         ${renderNumberWithRefs({ id: 'wc-num-recall', label: '动态召回总预算 recallBudget', unit: 'tok', value: inj.recallBudget, min: 200, step: 500, refs: [4000, 10000, 24000, 64000, 128000] })}
                         ${renderNumberWithRefs({ id: 'wc-num-hcap', label: '原文窗口硬上限 historyCap', unit: 'tok', value: inj.historyCap, min: 1000, step: 1000, refs: [16000, 28000, 64000, 128000] })}
@@ -424,12 +429,6 @@ export function createInjectionTab(app) {
             </details>
         `;
         budgetSec.querySelector('#wc-budget-details').addEventListener('toggle', (e) => { openBudgetPanel = e.target.open; });
-        budgetSec.querySelector('#wc-character-only-mode')?.addEventListener('change', async (e) => {
-            const skipSummaries = e.target.checked;
-            await app.settingsStore.setPath('injection.injectEpisodeSummaries', !skipSummaries);
-            showToast(skipSummaries ? '已开启：只保留角色与设定相关内容（跳过剧情摘要）' : '已恢复：正常注入剧情摘要与全部百科');
-            renderInjection(container);
-        });
         bindNumField(budgetSec, 'wc-num-recall', 'injection.recallBudget', { min: 200 });
         bindNumField(budgetSec, 'wc-num-hcap', 'injection.historyCap', { min: 1000 });
         bindNumField(budgetSec, 'wc-num-pinned', 'injection.pinnedBudget', { min: 200 });

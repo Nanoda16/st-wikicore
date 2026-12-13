@@ -439,6 +439,29 @@ function renderSectionBlock(block) {
     return parts.join('\n');
 }
 
+const CHAR_HISTORY_HEADING_RE = /过往|历程|历史|履历|年表|时间线|归档|往事/;
+const STATE_SUMMARY_HEADING_RE = /进行中事件|剧情摘要|近期剧情|剧情进度|故事概要/;
+
+function stripStateSummarySections(stateMarkdown = '') {
+    const raw = String(stateMarkdown || '').trim();
+    if (!raw) return '';
+    const parsed = parsePageMarkdown(raw);
+    if (!parsed.sections?.length) {
+        return raw.replace(/^---[\s\S]*?---\s*/, '').trim();
+    }
+    const kept = [];
+    if (parsed.preamble && parsed.preamble.trim()) {
+        kept.push(parsed.preamble.trim());
+    }
+    for (const sec of parsed.sections) {
+        if (STATE_SUMMARY_HEADING_RE.test(String(sec.heading || '').trim())) continue;
+        const body = String(sec.content || '').trim();
+        if (!body) continue;
+        kept.push(`## ${sec.heading}\n${body}`);
+    }
+    return kept.join('\n\n').trim();
+}
+
 export function renderPageForInjection(markdown, {
     secretMode = 'gm',
     maxFactsPerCharacter = 8,
@@ -449,6 +472,8 @@ export function renderPageForInjection(markdown, {
     focusNames = [],
     archiveMarkdown = '',
     excludeFactKeys = null,
+    skipHistorySections = false,
+    skipRedundantPromises = false,
     tokenBudgetOverride = 0,
     maxTokenBudget = 0,
     metaOut = null
@@ -469,7 +494,7 @@ export function renderPageForInjection(markdown, {
     }
 
     let archiveBullets = [];
-    if (isChar && archiveMarkdown) {
+    if (isChar && archiveMarkdown && !skipHistorySections) {
         try {
             const arcPage = parsePageMarkdown(archiveMarkdown);
             const arcSec = arcPage.sections.find((s) => s.heading === '归档事实') || arcPage.sections[0];
@@ -491,9 +516,15 @@ export function renderPageForInjection(markdown, {
     }
 
     const sectionBlocks = [];
+    let skippedFactsFallback = [];
     for (const sec of parsed.sections) {
         const body = (sec.content || '').trim();
         if (!body) continue;
+
+        // 共存模式（只保留人物状态与设定）：物理跳过由人物引申的历史履历类小节，避免与外部历史记忆插件重复占预算
+        if (isChar && skipHistorySections && CHAR_HISTORY_HEADING_RE.test(String(sec.heading || '').trim())) {
+            continue;
+        }
 
         // 秘密小节严格遵循 GM 伏笔模式 / 严格 POV 模式（长档多条秘密超预算时可按相关性+最新楼层智能瘦身）
         if (sec.heading === '秘密') {
@@ -534,6 +565,10 @@ export function renderPageForInjection(markdown, {
         // 已知事实按该角色级别上限做「IDF 相关性优先 + 盘点自适应扩容 + 邻楼配对补齐 + 归档古早精准捞取 + 跨页去重 + 最近保底」挑选
         if (isChar && sec.heading === '已知事实' && effectiveMaxFacts > 0) {
             const bullets = parseSectionBullets(body);
+            if (skipHistorySections) {
+                skippedFactsFallback = bullets;
+                continue;
+            }
             const sliced = selectFactsForInjection(bullets, {
                 maxFacts: effectiveMaxFacts,
                 userQuery,
@@ -570,6 +605,9 @@ export function renderPageForInjection(markdown, {
         }
 
         if (isChar && sec.heading === '未兑现约定') {
+            if (skipRedundantPromises) {
+                continue;
+            }
             const promiseBullets = parseSectionBullets(body).map((b) => stripCiteSuffix(b));
             sectionBlocks.push({
                 heading: sec.heading,
@@ -601,6 +639,21 @@ export function renderPageForInjection(markdown, {
                 bullets: null,
                 rawBody: stripCiteSuffix(body),
                 prunableOrder
+            });
+        }
+    }
+
+    // 极简兜底：若角色页在共存模式下剥离历史后完全无任何正文与摘要，保底留最近 2 条事实避免空白人物卡
+    if (isChar && skipHistorySections && sectionBlocks.length === 0 && !fm.summary && skippedFactsFallback.length > 0) {
+        const cleanFallback = skippedFactsFallback.slice(-2).map((b) => stripCiteSuffix(b)).filter(Boolean);
+        if (cleanFallback.length > 0) {
+            sectionBlocks.push({
+                heading: '已知事实',
+                headerLines: ['#### 近期关键状态记录'],
+                bullets: cleanFallback,
+                origBulletCount: cleanFallback.length,
+                rawBody: '',
+                prunableOrder: classifyPrunableOrder('已知事实')
             });
         }
     }
@@ -759,12 +812,18 @@ export function assembleInjectionBlocks({
     const instruction = String(injectionSettings?.wrapperInstruction || '').trim();
 
     // 1. 常驻稳定块（canon + state，置于前部最大化 Prompt Cache 命中）
+    const skipStateSummaries = injectionSettings?.injectEpisodeSummaries === false;
     const pinnedParts = [];
     if (canonMarkdown.trim()) {
         pinnedParts.push('## [常驻设定 · Canon]\n' + canonMarkdown.replace(/^---[\s\S]*?---\s*/, '').trim());
     }
     if (stateMarkdown.trim()) {
-        pinnedParts.push('## [当前场景快照 · State]\n' + stateMarkdown.replace(/^---[\s\S]*?---\s*/, '').trim());
+        const stateBody = skipStateSummaries
+            ? stripStateSummarySections(stateMarkdown)
+            : stateMarkdown.replace(/^---[\s\S]*?---\s*/, '').trim();
+        if (stateBody) {
+            pinnedParts.push('## [当前场景快照 · State]\n' + stateBody);
+        }
     }
     const pinnedRaw = pinnedParts.join('\n\n');
     const pinnedText = pinnedRaw

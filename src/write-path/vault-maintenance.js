@@ -528,7 +528,7 @@ const TIMELINE_PATH = 'wiki/_meta/timeline.md';
 export async function executeTimelineOrganizePass(queue, {
     allowNested = false,
     mode = 'recent', // 'recent'（最近 120 条）| 'all'（全量按 chunkSize 分批梳理）
-    chunkSize = 100,
+    chunkSize = 60,
     minEvents = 4,
     minNewFloors = 0,
     callModelOverride = null
@@ -568,9 +568,12 @@ export async function executeTimelineOrganizePass(queue, {
         apiKey = await queue.settingsStore.getApiKey(profile?.id);
     }
 
-    const useAllMode = mode === 'all' && evCount > Math.max(20, Math.floor(Number(chunkSize) || 100));
-    const chunks = useAllMode ? chunkTimelineEvents(oldEvents, chunkSize) : [oldEvents.slice(-120)];
-    const taskTitle = useAllMode ? `时间线全量梳理 (0/${chunks.length})` : '时间线智能梳理';
+    const useAllMode = mode === 'all';
+    const safeChunkSize = Math.max(20, Math.floor(Number(chunkSize) || 60));
+    const targetEvents = useAllMode ? oldEvents : oldEvents.slice(-120);
+    const chunks = chunkTimelineEvents(targetEvents, safeChunkSize);
+    const taskPrefix = useAllMode ? '时间线全量梳理' : '时间线梳理';
+    const taskTitle = chunks.length > 1 ? `${taskPrefix} (0/${chunks.length})` : taskPrefix;
 
     return await runExclusiveVaultTask(queue, taskTitle, { allowNested }, async ({ signal, targetVaultId, targetChatId, isStillSameContext }) => {
         const invokeModel = async (messages) => (
@@ -590,13 +593,14 @@ export async function executeTimelineOrganizePass(queue, {
         );
 
         let organizedCombined = null;
-        if (!useAllMode) {
+        if (chunks.length === 1) {
+            const seg = chunks[0];
             queue.activeTaskProgress = 35;
-            queue._pushLog(`[时间线梳理] 正在整理最近 ${chunks[0].length} 条事件（划分过往回忆与同步平行视角）…`);
+            queue._pushLog(`[${taskPrefix}] 正在标注 ${seg.length} 条事件（识别过往回忆与同步平行视角）…`);
             const stContext = queue.stContextProvider ? queue.stContextProvider() : null;
             const messages = buildTimelineOrganizeMessages({
                 timelineMarkdown: tlMd,
-                eventLines: chunks[0],
+                eventLines: seg,
                 flashbackLines: oldFlashbacks,
                 chunkIndex: 0,
                 chunkTotal: 1,
@@ -605,29 +609,29 @@ export async function executeTimelineOrganizePass(queue, {
             });
             const rawText = await invokeModel(messages);
             if (!isStillSameContext()) {
-                queue._pushLog('[时间线梳理] 落盘前检测到聊天已切换，跳过提交以防串库');
+                queue._pushLog(`[${taskPrefix}] 落盘前检测到聊天已切换，跳过提交以防串库`);
                 return { changed: false, commit: null, switchedContext: true };
             }
-            organizedCombined = parseTimelineOrganizeResult(rawText);
+            organizedCombined = parseTimelineOrganizeResult(rawText, seg);
             if (!organizedCombined) {
-                queue._pushLog('[时间线梳理] 模型返回未能解析出有效条目，已安全跳过');
+                queue._pushLog(`[${taskPrefix}] 模型返回未能解析出有效 JSON 指令，已安全跳过`);
                 return { changed: false, commit: null };
             }
         } else {
-            // 全量分批模式：逐批梳理并单独做单批防缩水校验，某批失败或缩水时保留该批原条目绝不丢失
+            // 多批模式（覆盖全量梳理与 >chunkSize 条的近期梳理）：逐批轻量索引标注并单批防缩水校验，某批异常时原样保留该批不丢记录
             const collectedFlashbacks = [...oldFlashbacks];
             const collectedEvents = [];
             let successChunks = 0;
             for (let ci = 0; ci < chunks.length; ci++) {
-                if (signal.aborted) throw new Error('时间线全量梳理已取消');
+                if (signal.aborted) throw new Error(`${taskPrefix}已取消`);
                 if (!isStillSameContext()) {
-                    queue._pushLog('[时间线全量梳理] 检测到聊天已切换，中止整理以防串库');
+                    queue._pushLog(`[${taskPrefix}] 检测到聊天已切换，中止整理以防串库`);
                     return { changed: false, commit: null, switchedContext: true };
                 }
                 const seg = chunks[ci];
-                queue.activeTaskLabel = `时间线全量梳理 (${ci + 1}/${chunks.length})`;
+                queue.activeTaskLabel = `${taskPrefix} (${ci + 1}/${chunks.length})`;
                 queue.activeTaskProgress = Math.round(((ci + 0.5) / chunks.length) * 100);
-                queue._pushLog(`[时间线全量梳理] (${ci + 1}/${chunks.length}) 正在整理 ${seg.length} 条历史事件…`);
+                queue._pushLog(`[${taskPrefix}] (${ci + 1}/${chunks.length}) 正在标注 ${seg.length} 条事件…`);
                 try {
                     const stContext = queue.stContextProvider ? queue.stContextProvider() : null;
                     const messages = buildTimelineOrganizeMessages({
@@ -640,10 +644,10 @@ export async function executeTimelineOrganizePass(queue, {
                         stContext
                     });
                     const rawText = await invokeModel(messages);
-                    const parsedChunk = parseTimelineOrganizeResult(rawText);
+                    const parsedChunk = parseTimelineOrganizeResult(rawText, seg);
                     const outCount = (parsedChunk?.flashbacks?.length || 0) + (parsedChunk?.events?.length || 0);
                     if (!parsedChunk || (seg.length >= 6 && outCount < Math.floor(seg.length * 0.5))) {
-                        queue._pushLog(`[时间线全量梳理] 第 ${ci + 1}/${chunks.length} 批返回异常或缩水过多，已原样保留该批 ${seg.length} 条`);
+                        queue._pushLog(`[${taskPrefix}] 第 ${ci + 1}/${chunks.length} 批返回异常或缩水过多（输入 ${seg.length} 条，返回 ${outCount} 条），已原样保留该批`);
                         collectedEvents.push(...seg);
                     } else {
                         for (const fb of parsedChunk.flashbacks) {
@@ -654,36 +658,37 @@ export async function executeTimelineOrganizePass(queue, {
                     }
                 } catch (chunkErr) {
                     if (signal.aborted) throw chunkErr;
-                    queue._pushLog(`[时间线全量梳理] 第 ${ci + 1}/${chunks.length} 批调用失败（${chunkErr?.message || chunkErr}），原样保留该批 ${seg.length} 条`);
+                    queue._pushLog(`[${taskPrefix}] 第 ${ci + 1}/${chunks.length} 批调用失败（${chunkErr?.message || chunkErr}），原样保留该批 ${seg.length} 条`);
                     collectedEvents.push(...seg);
                 }
                 queue.activeTaskProgress = Math.round(((ci + 1) / chunks.length) * 100);
             }
             if (successChunks === 0) {
-                queue._pushLog('[时间线全量梳理] 所有分批均未产生有效更新，未做变更');
+                queue._pushLog(`[${taskPrefix}] 所有分批均未产生有效更新，未做变更`);
                 return { changed: false, commit: null, chunksTotal: chunks.length, chunksSucceeded: 0 };
             }
             organizedCombined = { flashbacks: collectedFlashbacks, events: collectedEvents };
         }
 
         if (!isStillSameContext()) {
-            queue._pushLog('[时间线梳理] 落盘前检测到聊天已切换，跳过提交以防串库');
+            queue._pushLog(`[${taskPrefix}] 落盘前检测到聊天已切换，跳过提交以防串库`);
             return { changed: false, commit: null, switchedContext: true };
         }
         const applied = applyTimelineOrganizationToPage(tlMd, organizedCombined, {
             compiledThrough,
-            scope: useAllMode ? 'all' : 'recent'
+            scope: useAllMode ? 'all' : 'recent',
+            recentWindowSize: targetEvents.length
         });
         if (applied.skippedLocked) {
-            queue._pushLog('[时间线梳理] timeline.md 已锁定，跳过写入');
+            queue._pushLog(`[${taskPrefix}] timeline.md 已锁定，跳过写入`);
             return { changed: false, commit: null, skippedLocked: true };
         }
         if (applied.rejectedShrink) {
-            queue._pushLog('[时间线梳理] 检测到模型缩减条目过多，已触发防丢失拦截跳过');
+            queue._pushLog(`[${taskPrefix}] 检测到模型缩减条目过多（输入 ${applied.inputCount ?? targetEvents.length} 条，仅返回 ${applied.outputCount ?? 0} 条），已触发防丢失拦截跳过`);
             return { changed: false, commit: null, rejectedShrink: true };
         }
         if (!applied.changed) {
-            queue._pushLog('[时间线梳理] 当前时间线结构已很清晰，无需变更');
+            queue._pushLog(`[${taskPrefix}] 当前时间线结构已很清晰，无需变更`);
             return { changed: false, commit: null };
         }
         const nextFiles = { ...files, [TIMELINE_PATH]: applied.markdown };
@@ -695,12 +700,12 @@ export async function executeTimelineOrganizePass(queue, {
             floorRange: head.floorRange || [0, compiledThrough],
             compiledThrough,
             source: 'timeline-organize',
-            summary: `${useAllMode ? `时间线全量分批梳理（${chunks.length}批）` : '时间线梳理'}：过往回忆 ${applied.flashbackCount} 条 · 主线与平行视角 ${applied.eventCount} 条`,
+            summary: `${chunks.length > 1 ? `${taskPrefix}（${chunks.length}批）` : taskPrefix}：过往回忆 ${applied.flashbackCount} 条 · 主线与平行视角 ${applied.eventCount} 条`,
             activate: true
         });
         queue.activeTaskProgress = 100;
-        queue._pushLog(`${useAllMode ? '时间线全量梳理' : '时间线梳理'}完成：过往回忆 ${applied.flashbackCount} 条，事件年表 ${applied.eventCount} 条（可在时光机单独回滚）`);
-        await finalizeMaintenanceCommit(queue, commit, nextFiles, '时间线梳理', 'timeline-organize-done', { targetVaultId, targetChatId });
+        queue._pushLog(`${taskPrefix}完成：过往回忆 ${applied.flashbackCount} 条，事件年表 ${applied.eventCount} 条（可在时光机单独回滚）`);
+        await finalizeMaintenanceCommit(queue, commit, nextFiles, taskPrefix, 'timeline-organize-done', { targetVaultId, targetChatId });
         return {
             changed: true,
             commit,

@@ -4618,31 +4618,105 @@ async function run() {
         const autoHookOff = await runAutoMaintenanceHooks(migQueue);
         assert.deepEqual(autoHookOff.ran, [], '默认关闭自动维护开关时不应触发额外调用');
 
-        // 30.9 剧情摘要注入开关（injectEpisodeSummaries=false 时跳过 episode/arc，保留人物/世界百科）
+        // 30.9 人物状态与设定共存模式 + 单字正名受控点名 + 在场角色防 core 霸榜排序回归
         const { ReadPipeline: ReadP3 } = await import('../src/read-path/interceptor.js');
+        const { AliasMatcher: AliasMatcherP3 } = await import('../src/read-path/alias-matcher.js');
+        const singleMatcher = new AliasMatcherP3();
+        singleMatcher.rebuild([
+            { page_id: '墨', title: '墨', category: 'character', aliases: ['墨师兄'] },
+            { page_id: '墨渊剑阁', title: '墨渊剑阁', category: 'location', aliases: [] }
+        ]);
+        assert.deepEqual(singleMatcher.matchText('墨').map((x) => x.pageId), ['墨'], '整句单字正名必须命中');
+        assert.deepEqual(singleMatcher.matchText('墨？').map((x) => x.pageId), ['墨'], '带标点单字呼唤必须命中');
+        assert.deepEqual(singleMatcher.matchText('墨，过来一下').map((x) => x.pageId), ['墨'], '句首单字加标点必须命中');
+        assert.deepEqual(singleMatcher.matchText('找墨说件事').map((x) => x.pageId), ['墨'], '受控虚词边界单字必须命中');
+        assert.deepEqual(singleMatcher.matchText('水墨画与墨汁真好看').map((x) => x.pageId), [], '复合词内单字绝不得误触发');
+        assert.deepEqual(singleMatcher.matchText('前往墨渊剑阁').map((x) => x.pageId), ['墨渊剑阁'], '含单字的地名只应命中完整地名');
+
         const epSwitchCommit = await newVcs.createCommit({
             vaultId: 'ep_switch_vault',
             filesMap: {
-                'wiki/_meta/canon.md': '---\ntitle: 铁律\ncategory: _meta\n---\n## 铁律\n- 无',
-                'wiki/_meta/state.md': '---\ntitle: 现状\ncategory: _meta\n---\n## 当前场景\n- 书院',
+                'wiki/_meta/canon.md': '---\ntitle: 铁律\ncategory: _meta\n---\n## 铁律\n- 严禁亡者无故复活',
+                'wiki/_meta/state.md': [
+                    '---', 'title: 现状', 'category: _meta', '---',
+                    '## 当前时间与地点', '- 深夜 · 藏剑亭',
+                    '## 当前在场角色', '- [[墨]]', '- [[苏璃]]',
+                    '## 进行中事件', '- 此前三百回合的连环旧剧情回顾摘要段落'
+                ].join('\n'),
+                'wiki/_meta/loops.json': JSON.stringify({
+                    version: 1,
+                    updatedThrough: 20,
+                    items: [{
+                        id: 'lp-coexist-1',
+                        kind: 'promise',
+                        scope: 'immediate',
+                        owners: ['墨'],
+                        text: '明早卯时校场比试',
+                        status: 'open',
+                        pinned: true,
+                        createdFloor: 18,
+                        lastProgressedFloor: 18
+                    }]
+                }),
+                'wiki/characters/墨.md': [
+                    '---', 'title: 墨', 'category: character', 'tier: core', 'status: alive', 'summary: 剑阁少主', '---',
+                    '## 当前状态', '- 持剑立于藏剑亭中',
+                    '## 核心设定', '- 性格沉稳，惯用玄铁重剑',
+                    '## 人际关系', '- [[苏璃]]：并肩同门',
+                    '## 未兑现约定', '- [F18] 冗长旧约定副本占位文本',
+                    '## 已知事实', '- [F10] 墨在演武场连胜三场历史流水账',
+                    '## 过往历程', '- [F2] 少年拜师过往履历摘要'
+                ].join('\n'),
+                'wiki/characters/苏璃.md': [
+                    '---', 'title: 苏璃', 'category: character', 'tier: major', 'status: alive', 'summary: 丹堂弟子', '---',
+                    '## 当前状态', '- 正在藏剑亭整理药囊',
+                    '## 核心设定', '- 精通解毒术',
+                    '## 已知事实', '- [F11] 与墨同赴山谷采药'
+                ].join('\n'),
+                'wiki/characters/冷霜.md': [
+                    '---', 'title: 冷霜', 'category: character', 'tier: core', 'status: alive', 'summary: 不在场核心师姐', '---',
+                    '## 当前状态', '- 远在北境关隘驻守',
+                    '## 已知事实', '- [F12] 墨曾托冷霜带信，冷霜多次提起墨，墨的剑谱也寄存在冷霜处'
+                ].join('\n'),
                 'wiki/characters/林雪.md': '---\ntitle: 林雪\ncategory: character\nstatus: dead\n---\n## 已知事实\n- [F10] 林雪在书院夜战身亡',
                 'wiki/episodes/ep-0001-0010.md': '---\ntitle: 第1幕书院夜战\ncategory: episode\n---\n## 客观剧情摘要\n书院夜战爆发，众人激斗。',
                 'wiki/arcs/arc-0001-0050.md': '---\ntitle: 第一卷书院风波\ncategory: arc\n---\n## 整卷脉络\n书院风波始末。'
             },
-            floorRange: [1, 10],
-            compiledThrough: 10,
+            floorRange: [1, 20],
+            compiledThrough: 20,
             activate: true
         });
         const epPipe = new ReadP3({ vaultManager, vcs: newVcs, settingsStore: newSettings });
         await newSettings.setPath('injection.injectEpisodeSummaries', true);
         const withEp = await epPipe.retrieveAndAssemble({ queryText: '书院夜战林雪发生了什么', allMessages: [] });
         assert.ok(withEp.inspection.hits.some((h) => h.category === 'episode' || h.category === 'arc'), '开启开关时应正常召回幕摘要或整卷归档');
+        assert.ok(withEp.pinnedText.includes('连环旧剧情回顾摘要段落'), '完整模式应保留 state 进行中事件');
 
         await newSettings.setPath('injection.injectEpisodeSummaries', false);
         const withoutEp = await epPipe.retrieveAndAssemble({ queryText: '书院夜战林雪发生了什么', allMessages: [] });
-        assert.ok(withoutEp.inspection.hits.some((h) => h.category === 'character'), '关闭剧情摘要后人物档案必须正常注入');
-        assert.ok(!withoutEp.inspection.hits.some((h) => h.category === 'episode' || h.category === 'arc'), '关闭剧情摘要后绝不得注入 episode 或 arc');
+        assert.ok(withoutEp.inspection.hits.some((h) => h.pageId === '林雪'), '共存模式点名已故人物必须正常注入');
+        assert.ok(withoutEp.recallText.includes('状态:dead'), '共存模式必须保留人物生死状态');
+        assert.ok(withoutEp.recallText.includes('书院夜战身亡'), '极简人物页无其他正文时应触发保底记录避免空白卡');
+        assert.ok(!withoutEp.inspection.hits.some((h) => h.category === 'episode' || h.category === 'arc'), '共存模式绝不得注入 episode 或 arc');
         assert.ok(!withoutEp.recallText.includes('书院夜战爆发') && !withoutEp.recallText.includes('书院风波始末'));
+        assert.ok(!withoutEp.pinnedText.includes('连环旧剧情回顾摘要段落'), '共存模式常驻快照应跳过 state 进行中事件摘要');
+        assert.ok(withoutEp.pinnedText.includes('当前时间与地点') && withoutEp.pinnedText.includes('当前在场角色'), '共存模式常驻快照必须保留时间地点与在场角色');
+
+        const prevTopK = newSettings.get().injection.topK;
+        await newSettings.setPath('injection.topK', 2);
+        const singleCharRes = await epPipe.retrieveAndAssemble({ queryText: '墨', allMessages: [] });
+        const charHits = singleCharRes.inspection.hits.filter((h) => h.category === 'character');
+        assert.equal(charHits[0]?.pageId, '墨', '单字正名查询必须把本轮点名角色排在首位');
+        assert.equal(charHits[0]?.priorityTier, 1, '单字正名查询必须拿到 Tier 1 本轮点名');
+        assert.equal(charHits[1]?.pageId, '苏璃', '当前在场的 major 角色绝不能被不在场的 core 角色挤出 topK');
+        assert.ok(singleCharRes.recallText.includes('持剑立于藏剑亭中'), '共存模式必须保留当前状态');
+        assert.ok(singleCharRes.recallText.includes('惯用玄铁重剑'), '共存模式必须保留核心设定');
+        assert.ok(!singleCharRes.recallText.includes('连胜三场历史流水账'), '共存模式应跳过人物已知事实历史流水账');
+        assert.ok(!singleCharRes.recallText.includes('少年拜师过往履历摘要'), '共存模式应跳过人物过往历程摘要');
+        assert.ok(!singleCharRes.recallText.includes('冗长旧约定副本占位文本'), '有 loops.json 账本时共存模式应跳过角色页旧约定副本');
+        assert.ok(singleCharRes.recallText.includes('明早卯时校场比试'), '共存模式应继续保留未了之事精选待办');
+
+        await newSettings.setPath('injection.topK', prevTopK);
         await newSettings.setPath('injection.injectEpisodeSummaries', true);
         assert.ok(epSwitchCommit.commitId);
 
@@ -4798,6 +4872,69 @@ async function run() {
         assert.equal(allPassRes.mode, 'all');
         assert.equal(allPassRes.flashbackCount, 1);
         assert.equal(allPassRes.eventCount, 29, '第 1 批正常归类 + 第 2 批原样保底，30 条一条不丢');
+
+        // 31.6 轻量索引标注协议（#id patch）：不复写正文与 cite，物理零丢条；recent 模式 120 条自动按 60 条切 2 批且保留既有回忆
+        const { applyTimelineIndexPatch, decorateTimelineBullet } = await import('../src/write-path/arc-compiler.js');
+        assert.equal(
+            decorateTimelineBullet('[F100] 主角拜访旧友 cite:raw/chats/f0081-0100.md#F0100', { kind: 'flashback', time: '三年前·冬' }),
+            '[F100][过往回忆·三年前·冬] 主角拜访旧友 cite:raw/chats/f0081-0100.md#F0100'
+        );
+        const index120Events = Array.from({ length: 120 }, (_, i) => `- [F${i + 101}] 主线事件_${i + 1} cite:raw/chats/f0101-0220.md#F${String(i + 101).padStart(4, '0')}`);
+        await tlVcs.createCommit({
+            vaultId: 'tl_org_vault',
+            filesMap: {
+                ...tlMerged.nextFiles,
+                'wiki/_meta/timeline.md': [
+                    '---', 'title: 编年史时间线', 'category: _meta', '---',
+                    '## 过往回忆与前史补完',
+                    '- [F5][过往回忆·十年前] 既有旧回忆不得被 recent 清空',
+                    '## 事件年表',
+                    ...index120Events
+                ].join('\n') + '\n'
+            },
+            floorRange: [1, 220],
+            compiledThrough: 220,
+            activate: true
+        });
+        let idxBatchCalls = 0;
+        const recentIndexRes = await executeTimelineOrganizePass(tlQueue, {
+            mode: 'recent',
+            chunkSize: 60,
+            minEvents: 2,
+            minNewFloors: 0,
+            callModelOverride: async ({ messages }) => {
+                idxBatchCalls++;
+                assert.ok(messages.some((m) => m.content.includes('#1 ') && m.content.includes('#60 ')), '提示词应提供 #1..#60 编号供轻量索引标注');
+                if (idxBatchCalls === 1) {
+                    // 仅标注 3 条，其余 57 条省略由本地原样保底
+                    return JSON.stringify({
+                        items: [
+                            { id: 1, kind: 'event', time: '第5天·夜' },
+                            { id: 3, kind: 'event', time: '第5天·夜', parallel: true },
+                            { id: 5, kind: 'flashback', time: '五年前' }
+                        ]
+                    });
+                }
+                // 第 2 批返回空 items 表示无需调整，绝不能触发缩水拦截
+                return JSON.stringify({ items: [] });
+            }
+        });
+        assert.equal(idxBatchCalls, 2, 'recent 120 条应按 chunkSize=60 自动切 2 批');
+        assert.equal(recentIndexRes.changed, true);
+        assert.equal(recentIndexRes.flashbackCount, 2, '应保留 1 条既有回忆 + 移入 1 条新回忆');
+        assert.equal(recentIndexRes.eventCount, 119, '120 条除 1 条移入回忆外其余 119 条全部零丢失');
+        const idxTlFiles = await tlVcs.getActiveFiles();
+        const idxTlText = idxTlFiles['wiki/_meta/timeline.md'];
+        assert.ok(idxTlText.includes('既有旧回忆不得被 recent 清空'), 'recent 模式绝不得清空既有回忆');
+        assert.ok(idxTlText.includes('[F105][过往回忆·五年前] 主线事件_5 cite:raw/chats/f0101-0220.md#F0105'), '回忆条目必须原样保留正文与 cite');
+        const idxEvBody = idxTlText.split('## 事件年表')[1] || '';
+        const p101 = idxEvBody.indexOf('[F101][第5天·夜]');
+        const p103 = idxEvBody.indexOf('[F103][同步视角·第5天·夜]');
+        const p102 = idxEvBody.indexOf('[F102]');
+        assert.ok(p101 >= 0 && p103 > p101 && p103 < p102, '轻量索引标注后的同时间平行视角应自动聚拢到一起');
+        const directPatch = applyTimelineIndexPatch(['[F1] 甲', '[F2] 乙'], [{ id: 2, kind: 'flashback', time: '童年' }]);
+        assert.equal(directPatch.flashbacks.length, 1);
+        assert.equal(directPatch.events.length, 1);
 
         console.log('[Phase3-Timeline] orthogonal flashback/parallel split + story_time clustering + timeline organizer pass tests passed');
     }

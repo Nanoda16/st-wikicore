@@ -220,7 +220,8 @@ export class ReadPipeline {
         const candidateMap = new Map(); // pageId -> { pageId, priorityTier, reasons, score, relPath, title, category }
 
         const injectEpisodeSummaries = inj.injectEpisodeSummaries !== false;
-        const wasmExcludeCategories = injectEpisodeSummaries ? ['_meta'] : ['_meta', 'episode', 'arc'];
+        const characterStateOnly = !injectEpisodeSummaries;
+        const wasmExcludeCategories = injectEpisodeSummaries ? ['_meta'] : ['_meta', 'episode', 'arc', 'archive'];
         const TIER_RANK = { core: 0, major: 1, minor: 2 };
         const addCandidate = (pageId, tier, reason, score = 0) => {
             const pageMeta = main.getPage(pageId);
@@ -252,8 +253,8 @@ export class ReadPipeline {
         };
 
         // 路 1：别名词典确定性直中
-        // - 本轮用户直接点名（userQuery 命中）排 Tier 1 最高优先；
-        // - 仅在上一楼上下文中提及的排 Tier 2（不抢占本轮亲口点名角色的首位名额）。
+        // - 本轮用户直接点名（userQuery 命中，含单字正名受控边界直中）排 Tier 1 最高优先；
+        // - 仅在近楼上下文中提及的排 Tier 2（低于当前在场角色，绝不抢占本轮点名与在场名额）。
         const directAliasHits = userQuery ? this.aliasMatcher.matchText(userQuery) : [];
         const directHitIds = new Set(directAliasHits.map((ah) => ah.pageId));
         for (const ah of directAliasHits) {
@@ -262,26 +263,27 @@ export class ReadPipeline {
         const contextAliasHits = this.aliasMatcher.matchText(combinedQuery);
         for (const ah of contextAliasHits) {
             if (!directHitIds.has(ah.pageId)) {
-                addCandidate(ah.pageId, 2, `近楼别名(${ah.matchedTerms.join('/')})`, 0.9);
+                addCandidate(ah.pageId, 2, `近楼别名(${ah.matchedTerms.join('/')})`, 0.8);
             }
         }
         const aliasHits = directAliasHits.length ? directAliasHits : contextAliasHits;
 
-        // 路 2：当前在场角色（Tier 2）
+        // 路 2：当前在场角色（Tier 2 最高权重，稳居近楼顺口提及与全文检索补位之前）
         const activeCast = parseActiveCastFromState(stateMd);
         const presentSet = new Set(activeCast.map((x) => x.pageId));
         for (const actor of activeCast) {
-            addCandidate(actor.pageId, 2, '当前在场', 0.85);
+            addCandidate(actor.pageId, 2, '当前在场', 0.9);
         }
 
-        // 路 3：WASM 混合检索补位（Tier 3，显式排除 _meta 枢纽页；若命中人物归档页 *-archive.md，
-        // 反向映射回对应人物主页面，由主页面按话题精准抽取归档中的古早条目，避免 10KB+ 归档页整页占爆预算）
+        // 路 3：WASM 混合检索补位（本轮 userQuery 进 Tier 3，近楼混合文本进 Tier 4，显式排除 _meta 枢纽页；
+        // 若命中人物归档页 *-archive.md，反向映射回对应人物主页面，由主页面按话题精准抽取归档中的古早条目）
         const topK = Math.max(1, Number(inj.topK ?? 4));
         let initialWasmHits = [];
         const mergeWasmHits = (hits, reasonBuilder, tier = 3) => {
             for (const h of hits || []) {
                 const hitMeta = main.getPage(h.page_id);
                 if (hitMeta?.found && hitMeta.category === 'archive' && String(hitMeta.rel_path || '').endsWith('-archive.md')) {
+                    if (characterStateOnly) continue;
                     const parentRel = hitMeta.rel_path.replace(/-archive\.md$/, '.md');
                     const parentPage = main.listPages().find((p) => (p.relPath || p.rel_path) === parentRel);
                     if (parentPage) {
@@ -292,7 +294,7 @@ export class ReadPipeline {
                 addCandidate(h.page_id, tier, reasonBuilder(h), h.fused_score);
             }
         };
-        // 优先用本轮 userQuery 单独跑一次极快 WASM 检索（<0.5ms），避免上一楼长回复冲淡当前话题；再用 combinedQuery 补位
+        // 优先用本轮 userQuery 单独跑一次极快 WASM 检索（<0.5ms），避免上一楼长回复冲淡当前话题；再用 combinedQuery 进 Tier 4 补位
         if (userQuery) {
             const userSearchRes = main.search(userQuery, topK * 2, {
                 exclude_categories: wasmExcludeCategories
@@ -302,7 +304,7 @@ export class ReadPipeline {
                 h.graph_boost > 0 && h.bm25_score === 0
                     ? `图一跳扩展(${h.graph_boost.toFixed(3)})`
                     : `本轮混合检索(BM25:${h.bm25_score.toFixed(2)} / 图:${h.graph_boost.toFixed(3)})`
-            ), 2);
+            ), 3);
         }
         if (combinedQuery && combinedQuery !== userQuery) {
             const searchRes = main.search(combinedQuery, topK * 2, {
@@ -313,7 +315,7 @@ export class ReadPipeline {
                 h.graph_boost > 0 && h.bm25_score === 0
                     ? `图一跳扩展(${h.graph_boost.toFixed(3)})`
                     : `混合检索(BM25:${h.bm25_score.toFixed(2)} / 图:${h.graph_boost.toFixed(3)})`
-            ), 3);
+            ), 4);
         }
 
         // 路 3.2：可选「条件式决策模型」路由（默认关闭；满足门控时做指代消解与查询改写，将 expand 回喂本地 WASM 二次检索）
@@ -436,7 +438,7 @@ export class ReadPipeline {
                 treeHashes: head.tree || {},
                 secretMode: inj.secretMode || 'gm',
                 queryText: userQuery || combinedQuery,
-                topK: topK * 2
+                topK: characterStateOnly ? Math.max(topK * 3, 16) : (topK * 2)
             });
             embeddingInfo = {
                 active: Boolean(embRes.active),
@@ -453,7 +455,8 @@ export class ReadPipeline {
             for (const eh of embRes.hits || []) {
                 const hitMeta = main.getPage(eh.pageId);
                 if (!hitMeta?.found || hitMeta.category === '_meta') continue;
-                // 高置信实体页外接语义命中（>=0.55，最多前 2 条）晋升 Tier 1；长篇 episode/arc 幕摘要留在 Tier 2 补位，防止挤占核心实体槽位
+                if (characterStateOnly && (hitMeta.category === 'episode' || hitMeta.category === 'arc' || hitMeta.category === 'archive')) continue;
+                // 高置信实体页外接语义命中（>=0.55，最多前 2 条）晋升 Tier 1；其余语义命中进 Tier 3 补位，绝不抢占当前在场角色
                 const isNarrativeSummary = hitMeta.category === 'episode' || hitMeta.category === 'arc' || hitMeta.category === 'archive';
                 const isHighSemantic = !isNarrativeSummary && eh.similarity >= 0.55 && highVecPromoted < 2;
                 if (isHighSemantic) highVecPromoted += 1;
@@ -461,18 +464,21 @@ export class ReadPipeline {
                     bestRetroEpisodeId = eh.pageId;
                     bestRetroEpisodeSim = eh.similarity;
                 }
-                const tier = isHighSemantic ? 1 : 2;
+                const tier = isHighSemantic ? 1 : 3;
                 const boostedScore = isHighSemantic ? (0.86 + eh.similarity * 0.1) : (eh.similarity * vecWeight);
                 addCandidate(eh.pageId, tier, `外接向量(${eh.similarity.toFixed(2)})`, boostedScore);
             }
         }
 
-        // 按优先级阶梯（Tier 1 本轮显式目标/决策指名/高分向量 > Tier 2 本轮语义扩展与近楼在场 > Tier 3 上下文补位）排序并截取 topK
-        // Tier 1 内不以 charTierRank 压制配角、地点或物品，确保本轮专门追问的目标优先于路过主角
+        // 按 4 档优先级阶梯排序并截取 topK：
+        // Tier 1 本轮显式目标/决策指名/高分向量 > Tier 2 当前在场/近楼别名/决策改写 > Tier 3 本轮检索补位 > Tier 4 近楼上下文弱补位
+        // 同档内以真实相关性分数为主，不再允许非在场 core 角色凭 charTierRank 压死在场 major/minor 角色或精准命中的设定页；
+        // 仅在分数接近时以 charTierRank 作为温和决胜。
         this._emitStage(onStage, 'assemble', { candidateCount: candidateMap.size });
         const sortedAll = Array.from(candidateMap.values())
             .sort((a, b) => {
                 if (a.priorityTier !== b.priorityTier) return a.priorityTier - b.priorityTier;
+                if (Math.abs(b.score - a.score) > 0.015) return b.score - a.score;
                 if (a.priorityTier > 1 && a.charTierRank !== b.charTierRank) return a.charTierRank - b.charTierRank;
                 if (b.score !== a.score) return b.score - a.score;
                 return a.pageId.localeCompare(b.pageId);
@@ -494,11 +500,11 @@ export class ReadPipeline {
                 ...aliasHits.map((h) => h.canonicalTitle || h.pageId),
                 ...activeCast.map((a) => a.name || a.pageId)
             ].filter(Boolean);
-        // 仅按需读取入选 topK 页面及其对应人物归档页，彻底避免全树读盘
+        // 仅按需读取入选 topK 页面及其对应人物归档页，彻底避免全树读盘；人物状态共存模式跳过归档事实页
         const neededPaths = [];
         for (const cand of ordered) {
             if (cand.relPath) neededPaths.push(cand.relPath);
-            if (cand.category === 'character' && cand.relPath?.endsWith('.md')) {
+            if (!characterStateOnly && cand.category === 'character' && cand.relPath?.endsWith('.md')) {
                 neededPaths.push(cand.relPath.replace(/\.md$/, '-archive.md'));
             }
         }
@@ -512,15 +518,16 @@ export class ReadPipeline {
         // 后续角色自动把 maxFacts 名额留给自己的独有事件，避免重复消耗 Token。
         const injectedFactKeys = new Set();
         const recallBudgetTotal = Math.max(200, Number(inj.recallBudget ?? 6000));
+        const hasLoopsLedger = Boolean(loopsJson && String(loopsJson).trim());
         const renderOneCandidate = (cand, { maxTokenBudget = 0, dedupSet = injectedFactKeys } = {}) => {
             const rawMd = selectedFiles[cand.relPath] || '';
-            const archiveRel = cand.category === 'character' && cand.relPath.endsWith('.md')
+            const archiveRel = !characterStateOnly && cand.category === 'character' && cand.relPath.endsWith('.md')
                 ? cand.relPath.replace(/\.md$/, '-archive.md')
                 : '';
             const archiveMd = archiveRel ? (selectedFiles[archiveRel] || '') : '';
             const isDirectFocus = directHitIds.has(cand.pageId);
             const baseCharBudget = cand.charTokenBudget || 1600;
-            const tokenBudgetOverride = (cand.category === 'character' && isDirectFocus && retrospectiveQuery)
+            const tokenBudgetOverride = (!characterStateOnly && cand.category === 'character' && isDirectFocus && retrospectiveQuery)
                 ? Math.max(baseCharBudget, Math.min(Math.round(recallBudgetTotal * 0.7), Math.max(baseCharBudget, 4200)))
                 : 0;
             const metaOut = {};
@@ -534,6 +541,8 @@ export class ReadPipeline {
                 focusNames,
                 archiveMarkdown: archiveMd,
                 excludeFactKeys: dedupSet,
+                skipHistorySections: characterStateOnly,
+                skipRedundantPromises: characterStateOnly && hasLoopsLedger,
                 tokenBudgetOverride,
                 maxTokenBudget,
                 metaOut
@@ -567,8 +576,11 @@ export class ReadPipeline {
             const availForPages = Math.max(600, recallBudgetTotal - reserveForMeta);
             const weights = ordered.map((c) => {
                 const isDirect = directHitIds.has(c.pageId);
-                if (c.category === 'character' && isDirect && retrospectiveQuery) return 2.2;
-                return c.priorityTier === 1 ? 1.35 : 1.0;
+                if (c.category === 'character' && isDirect && retrospectiveQuery) return 2.5;
+                if (c.priorityTier === 1) return 2.0;
+                if (c.priorityTier === 2) return 1.25;
+                if (c.priorityTier === 3) return 0.75;
+                return 0.55;
             });
             const totalWeight = weights.reduce((a, b) => a + b, 0) || 1;
             // 把本身就很短、用不满份额的页面余量让渡给真正需要空间的胖页

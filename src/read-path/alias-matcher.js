@@ -11,17 +11,70 @@ const GENERIC_ALIAS_STOPWORDS = new Set([
     '爸爸', '哥哥', '姐姐', '弟弟', '妹妹', '大人', '骑士', '女仆'
 ]);
 
+// 单字正名受控边界集合：仅在整句直呼或明确句界/标点/虚词边界内触发，避免把「水墨」「墨汁」「石墨」等复合词误判为角色点名
+const SINGLE_CHAR_STRIP_PUNCT_RE = /^[\s，,。！？!?、：:；;“”"'‘’（）()【】\[\]《》<>…·—\-~～]+|[\s，,。！？!?、：:；;“”"'‘’（）()【】\[\]《》<>…·—\-~～]+$/g;
+const SINGLE_CHAR_HARD_BOUNDARY_RE = /[\s，,。！？!?、：:；;“”"'‘’（）()【】\[\]《》<>…·—\-~～/\\|]/;
+const SINGLE_CHAR_LEFT_PARTICLES = new Set(['对', '向', '给', '和', '跟', '把', '被', '让', '叫', '问', '看', '替', '帮', '找']);
+const SINGLE_CHAR_RIGHT_PARTICLES = new Set([
+    '的', '呢', '吗', '吧', '啊', '呀', '在', '说', '问', '也', '都', '还', '就',
+    '是', '有', '没', '不', '和', '跟', '对', '把', '被', '去', '来', '刚', '正'
+]);
+
+function matchesSingleCharWithBoundary(hay, ch) {
+    if (!hay || !ch || ch.length !== 1) return false;
+    const stripped = hay.replace(SINGLE_CHAR_STRIP_PUNCT_RE, '');
+    if (stripped === ch) return true;
+
+    let pos = hay.indexOf(ch);
+    while (pos >= 0) {
+        const prev = pos > 0 ? hay[pos - 1] : '';
+        const next = pos + 1 < hay.length ? hay[pos + 1] : '';
+        const leftHard = !prev || SINGLE_CHAR_HARD_BOUNDARY_RE.test(prev);
+        const rightHard = !next || SINGLE_CHAR_HARD_BOUNDARY_RE.test(next);
+
+        if (leftHard && (rightHard || SINGLE_CHAR_RIGHT_PARTICLES.has(next))) {
+            return true;
+        }
+        if (prev && SINGLE_CHAR_LEFT_PARTICLES.has(prev) && (rightHard || SINGLE_CHAR_RIGHT_PARTICLES.has(next))) {
+            const prev2 = pos > 1 ? hay[pos - 2] : '';
+            if (!prev2 || SINGLE_CHAR_HARD_BOUNDARY_RE.test(prev2) || SINGLE_CHAR_RIGHT_PARTICLES.has(prev2) || /[我你他她它]/.test(prev2)) {
+                return true;
+            }
+        }
+        pos = hay.indexOf(ch, pos + 1);
+    }
+    return false;
+}
+
 export class AliasMatcher {
     constructor() {
         this._entries = []; // [{ term, lowerTerm, pageId, canonicalTitle, priority }]
+        this._singleCharEntries = []; // 仅收录单字实体正名与用户强制映射，走受控边界匹配
         this._canonicalMap = new Map(); // lowerAlias -> canonicalName
     }
 
     rebuild(pagesList = [], canonicalAliases = []) {
         this._entries = [];
+        this._singleCharEntries = [];
         this._canonicalMap.clear();
 
         const seen = new Map(); // lowerTerm -> entry
+        const seenSingle = new Map(); // lowerSingleChar -> entry
+
+        const addSingleChar = (t, pageId, canonicalTitle, priority) => {
+            const clean = String(t || '').trim();
+            if (clean.length !== 1) return;
+            const low = clean.toLowerCase();
+            if (!seenSingle.has(low) || seenSingle.get(low).priority < priority) {
+                seenSingle.set(low, {
+                    term: clean,
+                    lowerTerm: low,
+                    pageId,
+                    canonicalTitle,
+                    priority
+                });
+            }
+        };
 
         // 1. 用户强制正名映射表优先
         for (const row of canonicalAliases || []) {
@@ -30,6 +83,10 @@ export class AliasMatcher {
             if (!alias || !canonical) continue;
             this._canonicalMap.set(alias.toLowerCase(), canonical);
             const pid = normalizePageId(canonical);
+            if (alias.length === 1) {
+                addSingleChar(alias, pid, canonical, 2);
+                continue;
+            }
             seen.set(alias.toLowerCase(), {
                 term: alias,
                 lowerTerm: alias.toLowerCase(),
@@ -48,7 +105,7 @@ export class AliasMatcher {
 
             const addTerm = (t, priority) => {
                 const clean = String(t || '').trim();
-                if (clean.length < 2) return; // 跳过单字，防误触发
+                if (clean.length < 2) return; // 普通子串匹配跳过单字，防误触发
                 const low = clean.toLowerCase();
                 if (!seen.has(low) || seen.get(low).priority < priority) {
                     seen.set(low, {
@@ -61,7 +118,11 @@ export class AliasMatcher {
                 }
             };
 
-            addTerm(title, 3);
+            if (title.length === 1) {
+                addSingleChar(title, pid, title, 3);
+            } else {
+                addTerm(title, 3);
+            }
             for (const a of p.aliases || []) {
                 const cleanAlias = String(a || '').trim();
                 if (!cleanAlias || GENERIC_ALIAS_STOPWORDS.has(cleanAlias)) continue;
@@ -74,6 +135,7 @@ export class AliasMatcher {
 
         // 按词长降序，优先匹配更精确的长正名/长别名
         this._entries = Array.from(seen.values()).sort((a, b) => b.term.length - a.term.length);
+        this._singleCharEntries = Array.from(seenSingle.values());
     }
 
     resolveCanonical(name) {
@@ -84,23 +146,32 @@ export class AliasMatcher {
 
     matchText(text) {
         const hay = String(text || '').toLowerCase();
-        if (!hay || this._entries.length === 0) return [];
+        if (!hay || (this._entries.length === 0 && this._singleCharEntries.length === 0)) return [];
 
         const matchedByPage = new Map();
+        const recordHit = (entry) => {
+            if (!matchedByPage.has(entry.pageId)) {
+                matchedByPage.set(entry.pageId, {
+                    pageId: entry.pageId,
+                    canonicalTitle: entry.canonicalTitle,
+                    matchedTerms: [entry.term]
+                });
+            } else {
+                const prev = matchedByPage.get(entry.pageId);
+                if (!prev.matchedTerms.includes(entry.term)) {
+                    prev.matchedTerms.push(entry.term);
+                }
+            }
+        };
+
         for (const entry of this._entries) {
             if (hay.includes(entry.lowerTerm)) {
-                if (!matchedByPage.has(entry.pageId)) {
-                    matchedByPage.set(entry.pageId, {
-                        pageId: entry.pageId,
-                        canonicalTitle: entry.canonicalTitle,
-                        matchedTerms: [entry.term]
-                    });
-                } else {
-                    const prev = matchedByPage.get(entry.pageId);
-                    if (!prev.matchedTerms.includes(entry.term)) {
-                        prev.matchedTerms.push(entry.term);
-                    }
-                }
+                recordHit(entry);
+            }
+        }
+        for (const entry of this._singleCharEntries) {
+            if (matchesSingleCharWithBoundary(hay, entry.lowerTerm)) {
+                recordHit(entry);
             }
         }
         return Array.from(matchedByPage.values());

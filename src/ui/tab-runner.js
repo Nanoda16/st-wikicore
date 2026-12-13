@@ -652,15 +652,21 @@ export function createRunnerTab(app) {
         const triggerTimelineOrg = async (mode) => {
             const isAll = mode === 'all';
             const confirmMsg = isAll
-                ? '将按每批 100 条自动分批调用副模型，梳理全部历史 wiki/_meta/timeline.md（划分过往回忆并聚拢同步平行视角）。单批异常自动原样保留不丢记录，结果走独立提交可一键回滚。确定开始？'
-                : '将调用副模型 1 次梳理近期（最近 120 条）wiki/_meta/timeline.md，原始事实不删且可在时光机单独回滚。确定开始？';
+                ? '将按每批 60 条自动分批调用副模型，以轻量索引方式梳理全部历史 wiki/_meta/timeline.md，划分过往回忆并聚拢同步平行视角。原文与 cite 溯源一字不改，结果走独立提交可一键回滚。确定开始？'
+                : '将以轻量索引方式梳理最近 120 条（每批 60 条）wiki/_meta/timeline.md，原文与 cite 溯源一字不改，结果走独立提交可一键回滚。确定开始？';
             if (!window.confirm(confirmMsg)) return;
             showLogPanel = true;
             try {
-                const res = await app.jobQueue.runTimelineOrganizePass({ mode, chunkSize: 100, minEvents: 2, minNewFloors: 0 });
-                showToast(res?.changed
-                    ? `${isAll ? '时间线全量梳理' : '时间线梳理'}完成（回忆 ${res.flashbackCount} 条 · 年表 ${res.eventCount} 条）`
-                    : '当前时间线无需调整');
+                const res = await app.jobQueue.runTimelineOrganizePass({ mode, chunkSize: 60, minEvents: 2, minNewFloors: 0 });
+                if (res?.changed) {
+                    showToast(`${isAll ? '时间线全量梳理' : '时间线梳理'}完成，回忆 ${res.flashbackCount} 条 · 年表 ${res.eventCount} 条`, 'ok');
+                } else if (res?.skippedLocked) {
+                    showToast('timeline.md 已锁定，未作修改');
+                } else if (res?.rejectedShrink) {
+                    showToast('模型缩减条目过多，已触发防丢失拦截跳过', 'warn');
+                } else {
+                    showToast('当前时间线结构已很清晰，无需调整');
+                }
             } catch (err) {
                 showToast(`时间线梳理失败：${err?.message || err}`, 'danger');
             }

@@ -315,7 +315,7 @@ export function createDefaultSettings() {
         injection: {
             secretMode: 'gm', // 'gm' | 'pov'
             takeoverWindow: true,
-            injectEpisodeSummaries: true, // 关闭后仅注入人物/世界百科、未了之事与原话核对，适合与其他总结类记忆插件共存
+            injectEpisodeSummaries: true, // 关闭后切换为人物状态与设定共存模式：跳过幕摘要、整卷归档、场景进行中事件与人物历史流水账，适合与其他总结类记忆插件共存
             overlap: 4,
             historyCap: 28000,
             pinnedBudget: 3500,

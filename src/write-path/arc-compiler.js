@@ -267,16 +267,102 @@ export function parseArcLoopAuditResult(rawText) {
     }
 }
 
-// ==================== 编年史时间线智能梳理（划分过往回忆 + 整合同步平行视角，支持单批近期与分批全量） ====================
+// ==================== 编年史时间线智能梳理（轻量索引标注 + 划分过往回忆 + 整合同步平行视角） ====================
 
-export function chunkTimelineEvents(eventLines = [], chunkSize = 100) {
-    const safeSize = Math.max(20, Math.floor(Number(chunkSize) || 100));
+export function chunkTimelineEvents(eventLines = [], chunkSize = 60) {
+    const safeSize = Math.max(20, Math.floor(Number(chunkSize) || 60));
     const list = Array.isArray(eventLines) ? eventLines : [];
     const chunks = [];
     for (let i = 0; i < list.length; i += safeSize) {
         chunks.push(list.slice(i, i + safeSize));
     }
     return chunks;
+}
+
+function sanitizeTimelineTagText(raw = '') {
+    return String(raw || '')
+        .replace(/[\r\n\[\]]+/g, ' ')
+        .replace(/^(?:过往回忆|同步视角)\s*[·:：\-]?\s*/, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 32);
+}
+
+/** 在保留原始 [Fxxx]、正文与末尾 cite:... 一字不差的前提下，为单条时间线注入或更新过往回忆/剧情时间/同步视角标签。 */
+export function decorateTimelineBullet(rawLine = '', { kind = 'event', time = '', parallel = false } = {}) {
+    const line = String(rawLine || '').trim();
+    if (!line) return '';
+    const cleanTime = sanitizeTimelineTagText(time);
+    const isFlashback = String(kind || '').toLowerCase() === 'flashback';
+    const isParallel = !isFlashback && Boolean(parallel);
+
+    let tag = '';
+    if (isFlashback) {
+        tag = cleanTime ? `[过往回忆·${cleanTime}]` : '[过往回忆]';
+    } else if (isParallel) {
+        tag = cleanTime ? `[同步视角·${cleanTime}]` : '[同步视角]';
+    } else if (cleanTime) {
+        tag = `[${cleanTime}]`;
+    } else {
+        return line;
+    }
+
+    const floorMatch = line.match(/^(\[F\d+(?:[-–]F?\d+)?\])\s*(.*)$/i);
+    if (!floorMatch) {
+        const stripped = line.replace(/^\[(?:过往回忆|同步视角)(?:·[^\]]+)?\]\s*/, '');
+        return `${tag} ${stripped}`.trim();
+    }
+
+    const floorPrefix = floorMatch[1];
+    let rest = floorMatch[2] || '';
+    // 若原有紧邻楼层号的时间/回忆/同步坐标标签，替换之而不破坏正文内容
+    rest = rest.replace(/^\[(?:过往回忆|同步视角)(?:·[^\]]+)?\]\s*/, '');
+    rest = rest.replace(/^\[([^\]\n]{1,28})\]\s*/, (m, inner) => {
+        // 仅替换时间坐标类方括号，保留非时间标签（如 [dream] 等）
+        if (/^(?:dream|rumor|lie|hallucination|置顶)$/i.test(inner.trim())) return m;
+        return '';
+    });
+    return `${floorPrefix}${tag} ${rest.trim()}`.trim();
+}
+
+/** 将模型返回的轻量索引指令应用到原始事件列表，物理保证零丢条、零篡改正文与 cite 溯源。 */
+export function applyTimelineIndexPatch(sourceEvents = [], items = []) {
+    const src = Array.isArray(sourceEvents) ? sourceEvents : [];
+    const patchMap = new Map();
+    for (const it of Array.isArray(items) ? items : []) {
+        if (!it || typeof it !== 'object') continue;
+        const id = Math.floor(Number(it.id));
+        if (!Number.isFinite(id) || id < 1 || id > src.length) continue;
+        const kindRaw = String(it.kind || it.type || 'event').trim().toLowerCase();
+        const kind = (kindRaw === 'flashback' || kindRaw === 'memory' || kindRaw === 'past') ? 'flashback' : 'event';
+        const time = String(it.time || it.story_time || '').trim();
+        const parallel = Boolean(it.parallel || kindRaw === 'parallel');
+        patchMap.set(id, { kind, time, parallel });
+    }
+
+    const flashbacks = [];
+    const events = [];
+    for (let i = 0; i < src.length; i++) {
+        const raw = String(src[i] || '').trim();
+        if (!raw) continue;
+        const patch = patchMap.get(i + 1);
+        if (!patch) {
+            events.push(raw);
+            continue;
+        }
+        const decorated = decorateTimelineBullet(raw, patch);
+        if (patch.kind === 'flashback') {
+            flashbacks.push(decorated);
+        } else {
+            events.push(decorated);
+        }
+    }
+    return {
+        flashbacks,
+        events,
+        mode: 'index',
+        matchedCount: patchMap.size
+    };
 }
 
 export function buildTimelineOrganizeMessages({
@@ -303,31 +389,32 @@ export function buildTimelineOrganizeMessages({
     }
     const customRules = (settings?.prompts?.customRules || '').trim() || '（无额外自定义约束）';
     const chunkNote = chunkTotal > 1
-        ? `（当前为全量时间线分批梳理第 ${chunkIndex + 1}/${chunkTotal} 批，仅处理下方这一批待梳理事件，已有回忆列表仅作去重参考，不必把未在本批出现过的旧回忆整段重复抄入 flashbacks）`
+        ? `当前为分批梳理第 ${chunkIndex + 1}/${chunkTotal} 批，仅处理下方带编号的这一批事件。`
         : '';
 
     const userContent = [
-        `你是长篇角色扮演编年史时间线整理器。${chunkNote}`,
-        '请整理下方【待梳理事件年表】与【已有过往回忆】，解决两类常见问题：',
-        '1. 若事件年表中混入了回忆/插叙/前史事件（提到过去发生的事），请移入 flashbacks 数组，并用 [F原楼层][过往回忆·剧情时间] 标注；',
-        '2. 若不同楼层记述了同一剧情时间段内同步进行的平行视角，请在 events 数组中为它们统一标注相同的剧情时间坐标（如 [F310][第3天·夜] 与 [F315][同步视角·第3天·夜]），按故事内真实时间顺序排列；',
-        '3. 严禁编造新事件，严禁删除原有关键事实，务必完整保留每条原有的 [Fxxx] 楼层号与末尾 cite:... 溯源标签。',
+        `你是长篇角色扮演编年史时间线标注器。${chunkNote}`,
+        '请检查下方带编号 #1..#N 的【待梳理事件年表】，只输出需要修正分类或补充剧情时间坐标的索引指令，严禁复写事件正文与 cite 路径：',
+        '1. 若某条其实是过往回忆、插叙或前史补完，输出 {"id":编号,"kind":"flashback","time":"简短发生时期"}，系统会自动移入过往回忆区；',
+        '2. 若不同楼层记述了同一剧情时间段内同步进行的平行视角，请为它们输出完全一致的 time 坐标，并将后出现视角的 parallel 设为 true，系统会自动把它们聚拢到一起；',
+        '3. 若某条主线事件缺少清晰的剧情时间坐标且上下文能明确判断日期/时段，也可补充 {"id":编号,"kind":"event","time":"剧情时间"}；',
+        '4. 无需调整的普通主线条目可以直接省略，系统会原样保留其全部正文与 cite 溯源，绝不丢失任何条目；若全部无需改动，输出 {"items":[]}。',
         '',
         '严格输出单个 JSON 对象：',
-        '{"flashbacks":["[F500][过往回忆·三年前] ... cite:..."],"events":["[F310][第3天·夜] ... cite:...","[F315][同步视角·第3天·夜] ... cite:..."]}',
+        '{"items":[{"id":1,"kind":"event","time":"1月21日"},{"id":3,"kind":"event","time":"1月21日","parallel":true},{"id":8,"kind":"flashback","time":"三年前"}]}',
         '',
         '【用户自定义约束】',
         customRules,
         '',
-        '【已有过往回忆与前史补完】',
-        fbLines.slice(-40).map((l) => `- ${l}`).join('\n') || '（无）',
+        '【已有过往回忆与前史补完（仅供参照，勿重复输出）】',
+        fbLines.slice(-30).map((l) => `- ${l}`).join('\n') || '（无）',
         '',
         '【待梳理事件年表】',
-        targetEvents.map((l) => `- ${l}`).join('\n') || '（无）'
+        targetEvents.map((l, idx) => `#${idx + 1} ${l}`).join('\n') || '（无）'
     ].join('\n');
 
     return composeMessagesWithStPreset({
-        baseSystemContent: '你是长篇编年史时间线整理器，只输出合法 JSON 对象，不加解释。',
+        baseSystemContent: '你是长篇编年史时间线标注器，只输出紧凑合法的 JSON 对象，不复写原文，不加解释。',
         userTaskContent: userContent,
         settings,
         stContext,
@@ -335,7 +422,7 @@ export function buildTimelineOrganizeMessages({
     });
 }
 
-export function parseTimelineOrganizeResult(rawText) {
+export function parseTimelineOrganizeResult(rawText, sourceEvents = null) {
     let obj = null;
     try {
         obj = typeof rawText === 'string' ? repairTruncatedJson(rawText) : rawText;
@@ -343,17 +430,24 @@ export function parseTimelineOrganizeResult(rawText) {
         return null;
     }
     if (!obj || typeof obj !== 'object') return null;
+
+    // 优先解析轻量索引标注协议：{ items: [{ id, kind, time, parallel }] }
+    if (Array.isArray(obj.items) && Array.isArray(sourceEvents) && sourceEvents.length > 0) {
+        return applyTimelineIndexPatch(sourceEvents, obj.items);
+    }
+
+    // 向下兼容旧版全量复写协议：{ flashbacks: [...], events: [...] }
     const cleanLines = (arr) => (Array.isArray(arr) ? arr : [])
         .map((x) => String(x || '').replace(/^\s*[-*]\s+/, '').trim())
         .filter(Boolean);
     const flashbacks = cleanLines(obj.flashbacks);
     const events = cleanLines(obj.events);
     if (flashbacks.length === 0 && events.length === 0) return null;
-    return { flashbacks, events };
+    return { flashbacks, events, mode: 'legacy' };
 }
 
 /** 将模型梳理后的回忆与年表安全写回 timeline.md（支持 recent 近期窗口与 all 全量分批替换，严格防缩水与遵守锁保护）。 */
-export function applyTimelineOrganizationToPage(timelineMarkdown = '', organized = null, { compiledThrough = 0, scope = 'recent' } = {}) {
+export function applyTimelineOrganizationToPage(timelineMarkdown = '', organized = null, { compiledThrough = 0, scope = 'recent', recentWindowSize = 120 } = {}) {
     if (!organized) return { changed: false, skippedLocked: false, markdown: timelineMarkdown, flashbackCount: 0, eventCount: 0 };
     const page = parsePageMarkdown(timelineMarkdown || '');
     if (isPageLocked(page)) {
@@ -365,18 +459,27 @@ export function applyTimelineOrganizationToPage(timelineMarkdown = '', organized
     const oldEvents = parseSectionBullets(evSec.content || '');
     const oldFlashbacks = parseSectionBullets(fbSec.content || '');
     const isAllScope = scope === 'all';
-    const prefixOlder = (!isAllScope && oldEvents.length > 120) ? oldEvents.slice(0, oldEvents.length - 120) : [];
+    const safeWindow = Math.max(1, Math.floor(Number(recentWindowSize) || 120));
+    const prefixOlder = (!isAllScope && oldEvents.length > safeWindow) ? oldEvents.slice(0, oldEvents.length - safeWindow) : [];
 
-    // 防止模型抽风把原本大量事件删空（至少保留原条目 50% 以上才接受替换）
-    const totalInput = isAllScope
-        ? (oldFlashbacks.length + oldEvents.length)
-        : (oldFlashbacks.length + Math.min(oldEvents.length, 120));
-    const mergedFbCandidates = isAllScope
-        ? Array.from(new Set([...oldFlashbacks, ...(organized.flashbacks || [])]))
-        : (organized.flashbacks || []);
-    const totalOutput = mergedFbCandidates.length + (organized.events || []).length;
-    if (totalInput >= 6 && totalOutput < Math.floor(totalInput * 0.5)) {
-        return { changed: false, skippedLocked: false, markdown: timelineMarkdown, flashbackCount: oldFlashbacks.length, eventCount: oldEvents.length, rejectedShrink: true };
+    // 无论 recent 还是 all，回忆区始终与已有回忆去重合并，避免 recent 模式清空历史回忆或误触防缩水拦截
+    const mergedFbCandidates = Array.from(new Set([...oldFlashbacks, ...(organized.flashbacks || [])]));
+    const newFlashbacksAdded = Math.max(0, mergedFbCandidates.length - oldFlashbacks.length);
+
+    // 防止旧协议模型抽风或撞 max_tokens 截断把原本事件删空（至少保留本批输入条目 50% 以上才接受替换）
+    const windowInputCount = isAllScope ? oldEvents.length : Math.min(oldEvents.length, safeWindow);
+    const windowOutputCount = newFlashbacksAdded + (organized.events || []).length;
+    if (windowInputCount >= 6 && windowOutputCount < Math.floor(windowInputCount * 0.5)) {
+        return {
+            changed: false,
+            skippedLocked: false,
+            markdown: timelineMarkdown,
+            flashbackCount: oldFlashbacks.length,
+            eventCount: oldEvents.length,
+            rejectedShrink: true,
+            inputCount: windowInputCount,
+            outputCount: windowOutputCount
+        };
     }
 
     let changed = false;

@@ -172,7 +172,11 @@ export async function testConnection({ baseUrl, apiKey = '', model, useStProxy =
     };
 }
 
-export async function chatCompletion({
+/**
+ * 结构化单轮对话调用：原生保留 OpenAI tool_calls 数组（含 id 与多工具并行调用）及网关协议降级状态，
+ * 避免将结构化工具调用压扁为字符串再反序列化的无谓折返。
+ */
+export async function chatCompletionTurn({
     profile,
     apiKey = '',
     messages,
@@ -187,7 +191,7 @@ export async function chatCompletion({
     minTimeoutMs = 10000,
     minMaxTokens = 512
 }) {
-    // 模式 2 / 3：复用酒馆主 API 或酒馆 Connection Profile
+    // 模式 2 / 3：复用酒馆主 API 或酒馆 Connection Profile（宿主通道仅返回纯文本）
     if (connectionMode === 'st_main' || connectionMode === 'st_profile') {
         const ctx = stContext || (typeof window !== 'undefined' ? window.SillyTavern?.getContext?.() : null);
         if (connectionMode === 'st_profile' && ctx?.ConnectionManagerRequestService?.sendRequest) {
@@ -196,12 +200,13 @@ export async function chatCompletion({
                 messages,
                 profile?.maxTokens || 4096
             );
-            return typeof resp === 'string' ? resp : (resp?.content || resp?.choices?.[0]?.message?.content || '');
+            const content = typeof resp === 'string' ? resp : (resp?.content || resp?.choices?.[0]?.message?.content || '');
+            return { content: String(content || ''), toolCalls: [], usedNativeTools: false, finishReason: 'stop', model: profile?.model || '' };
         }
         if (typeof ctx?.generateQuietPrompt === 'function') {
             const flatPrompt = messages.map((m) => `[${m.role}]\n${m.content}`).join('\n\n');
             const out = await ctx.generateQuietPrompt(flatPrompt, false, false);
-            return String(out || '');
+            return { content: String(out || ''), toolCalls: [], usedNativeTools: false, finishReason: 'stop', model: profile?.model || '' };
         }
         throw new Error('当前宿主未暴露 SillyTavern 生成接口，请切换为“自定义 OpenAI 兼容直连”模式');
     }
@@ -223,6 +228,7 @@ export async function chatCompletion({
         max_tokens: Math.max(minMaxTokens, Number(profile.maxTokens ?? 8192)),
         messages
     };
+    let hasNativeToolsInPayload = false;
     // 推理模型（如 deepseek-reasoner）不支持部分采样参数与 json_object 约束，自动跳过以防空回/400
     if (!isReasoner) {
         payload.temperature = Number(profile.temperature ?? 0.2);
@@ -232,6 +238,7 @@ export async function chatCompletion({
         if (Array.isArray(tools) && tools.length > 0) {
             payload.tools = tools;
             payload.tool_choice = toolChoice || 'auto';
+            hasNativeToolsInPayload = true;
         }
     }
 
@@ -249,24 +256,45 @@ export async function chatCompletion({
                 signal
             });
             const choice = json?.choices?.[0];
-            // 优先兼容原生 OpenAI tool_calls 返回（解决 Gemini 4 等原生 Agent 模型触发 MALFORMED_FUNCTION_CALL 或 content=null）
-            const firstToolCall = Array.isArray(choice?.message?.tool_calls) ? choice.message.tool_calls[0] : null;
-            if (firstToolCall?.function?.name) {
+            const finishReason = choice?.finish_reason || '';
+            const rawToolCalls = Array.isArray(choice?.message?.tool_calls) ? choice.message.tool_calls : [];
+            const toolCalls = [];
+            for (let i = 0; i < rawToolCalls.length; i++) {
+                const tc = rawToolCalls[i];
+                const fnName = String(tc?.function?.name || '').trim();
+                if (!fnName) continue;
+                const rawArgs = tc.function?.arguments;
                 let parsedArgs = {};
-                const rawArgs = firstToolCall.function.arguments;
+                let rawArguments = '{}';
                 if (rawArgs && typeof rawArgs === 'object') {
                     parsedArgs = rawArgs;
+                    rawArguments = JSON.stringify(rawArgs);
                 } else if (typeof rawArgs === 'string' && rawArgs.trim()) {
+                    rawArguments = rawArgs;
                     try {
                         parsedArgs = JSON.parse(rawArgs);
                     } catch {
                         parsedArgs = {};
                     }
                 }
-                return JSON.stringify({ tool: String(firstToolCall.function.name), args: parsedArgs || {} });
+                toolCalls.push({
+                    id: String(tc.id || `call_${Date.now().toString(36)}_${i}`),
+                    name: fnName,
+                    args: parsedArgs || {},
+                    rawArguments
+                });
             }
+            if (toolCalls.length > 0) {
+                return {
+                    content: typeof choice?.message?.content === 'string' ? choice.message.content : '',
+                    toolCalls,
+                    usedNativeTools: true,
+                    finishReason: finishReason || 'tool_calls',
+                    model: json?.model || profile.model
+                };
+            }
+
             const content = choice?.message?.content;
-            const finishReason = choice?.finish_reason || '';
             if (typeof content !== 'string' || !content.trim()) {
                 const hasReasoning = Boolean(choice?.message?.reasoning_content);
                 if (hasReasoning && finishReason === 'length') {
@@ -275,7 +303,13 @@ export async function chatCompletion({
                 const preview = (text || '').slice(0, 160);
                 throw new Error(`接口返回空正文（finish_reason=${finishReason || 'unknown'}，原始片段：${preview || '空响应'}）`);
             }
-            return content;
+            return {
+                content,
+                toolCalls: [],
+                usedNativeTools: hasNativeToolsInPayload,
+                finishReason,
+                model: json?.model || profile.model
+            };
         } catch (err) {
             lastErr = err;
             // 若某些兼容网关不支持 response_format 或原生 tools，首错立即降级去掉该字段重试
@@ -283,6 +317,7 @@ export async function chatCompletion({
                 delete payload.response_format;
                 delete payload.tools;
                 delete payload.tool_choice;
+                hasNativeToolsInPayload = false;
                 continue;
             }
             // 明确的鉴权/路径配置错误、内容安全拦截或畸形函数调用直接早退，交由上层立刻拆分或纠偏重试
@@ -305,6 +340,15 @@ export async function chatCompletion({
         }
     }
     throw lastErr || new Error('未知 API 调用错误');
+}
+
+export async function chatCompletion(options) {
+    const turn = await chatCompletionTurn(options);
+    if (turn.toolCalls.length > 0) {
+        const first = turn.toolCalls[0];
+        return JSON.stringify({ tool: first.name, args: first.args || {} });
+    }
+    return turn.content;
 }
 
 export async function testEmbeddingConnection({ baseUrl, apiKey = '', model, useStProxy = false, timeoutMs = 25000, fetchImpl = globalThis.fetch }) {

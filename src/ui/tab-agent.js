@@ -4,7 +4,7 @@
 import { classifyApiProfile } from '../config/defaults.js';
 import { findOverlappingRawPaths } from '../engine/raw-slice.js';
 import { reconcileLedgerWithMarkdownDiff } from '../engine/loop-ledger.js';
-import { chatCompletion } from '../write-path/api-client.js';
+import { chatCompletionTurn } from '../write-path/api-client.js';
 import {
     WikiAgentTools,
     runAgentTurn,
@@ -175,7 +175,7 @@ export function createAgentTab(app) {
         const profile = customProfile || app.settingsStore.getProfileForTask('polish') || app.settingsStore.getProfileForTask('extract');
         if (!profile) throw new Error('还没有配置副模型 API（去「接口连接」页签配置）');
         const apiKey = await app.settingsStore.getApiKey(profile.id);
-        return chatCompletion({
+        return chatCompletionTurn({
             profile,
             apiKey,
             messages,

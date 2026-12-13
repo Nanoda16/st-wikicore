@@ -4182,6 +4182,199 @@ async function run() {
         console.log('[Phase1-Refactor] null-delete snapshot hygiene + cross-entry ledger reconciliation + shared entity ops + raw-slice unification tests passed');
     }
 
+    // 29. Phase 2 架构收敛回归：原生结构化 tool_calls 消息链与单步多工具并行 + 老网关一次降级锁定 + 声明式抽取重试规划
+    {
+        const { chatCompletionTurn } = await import('../src/write-path/api-client.js');
+        const {
+            AGENT_OPENAI_TOOLS,
+            WikiAgentTools,
+            buildAgentMessages,
+            compactAgentSession,
+            createAgentSession,
+            runAgentTurn
+        } = await import('../src/agent/wiki-agent.js');
+        const {
+            buildExtractionRecoveryPlan,
+            classifyExtractionError,
+            runBatchExtractionPipeline
+        } = await import('../src/write-path/extraction-runner.js');
+
+        // 29.1 chatCompletionTurn + runAgentTurn：原生多 tool_calls 单步并行执行，且第 2 步发送标准 assistant.tool_calls + role:'tool' 协议链
+        const fakePages = {
+            'wiki/characters/林雪.md': '---\ntitle: 林雪\ncategory: character\n---\n\n## 已知事实\n- [F303] 交接青玉佩\n',
+            'wiki/characters/陆沉.md': '---\ntitle: 陆沉\ncategory: character\n---\n\n## 已知事实\n- [F303] 收下青玉佩\n'
+        };
+        const p2Tools = new WikiAgentTools({
+            vaultManager: {
+                listPages: () => [
+                    { id: 'linxue', title: '林雪', category: 'character', rel_path: 'wiki/characters/林雪.md', summary: '' },
+                    { id: 'luchen', title: '陆沉', category: 'character', rel_path: 'wiki/characters/陆沉.md', summary: '' }
+                ]
+            },
+            getHeadFiles: async () => fakePages,
+            readRawRange: async (s, e) => `## F${s} | 林雪\n原文核对通过（F${s}-F${e}）`,
+            saveFiles: async () => {},
+            permission: 'readonly'
+        });
+
+        const capturedPayloads = [];
+        let nativeTurnStep = 0;
+        const nativeSess = createAgentSession('原生并行工具会话');
+        const nativeRes = await runAgentTurn({
+            session: nativeSess,
+            userText: '同时核对林雪、陆沉两页与 F303 原文',
+            tools: p2Tools,
+            callModel: async (messages, { tools, signal }) => chatCompletionTurn({
+                profile: { baseUrl: 'https://mock.local/v1', model: 'gemini-4-hydrogen', retries: 1 },
+                apiKey: 'ok',
+                messages,
+                tools,
+                signal,
+                fetchImpl: async (_url, init) => {
+                    const body = JSON.parse(init.body);
+                    capturedPayloads.push(body);
+                    nativeTurnStep++;
+                    if (nativeTurnStep === 1) {
+                        return {
+                            ok: true,
+                            status: 200,
+                            headers: { get: () => null },
+                            text: async () => JSON.stringify({
+                                choices: [{
+                                    finish_reason: 'tool_calls',
+                                    message: {
+                                        content: null,
+                                        tool_calls: [
+                                            { id: 'call_p1', type: 'function', function: { name: 'read_page', arguments: '{"page":"林雪"}' } },
+                                            { id: 'call_p2', type: 'function', function: { name: 'read_page', arguments: '{"page":"陆沉"}' } },
+                                            { id: 'call_r1', type: 'function', function: { name: 'read_raw', arguments: '{"startFloor":303,"endFloor":303}' } }
+                                        ]
+                                    }
+                                }]
+                            })
+                        };
+                    }
+                    return {
+                        ok: true,
+                        status: 200,
+                        headers: { get: () => null },
+                        text: async () => JSON.stringify({
+                            choices: [{
+                                finish_reason: 'stop',
+                                message: { content: '三处材料已在单步内并行核对完毕，记录完全一致。' }
+                            }]
+                        })
+                    };
+                }
+            })
+        });
+        assert.equal(nativeRes.protocol, 'native');
+        assert.equal(capturedPayloads.length, 2, '3 个并行查询工具应在 1 轮内全部执行完，总共只需 2 次模型请求');
+        assert.ok(!capturedPayloads[0].messages[0].content.includes('{"tool":"工具名"'), '原生 tools 模式应使用纯净系统提示词，不混杂纯文本 JSON 样例');
+        const step2Msgs = capturedPayloads[1].messages;
+        const asstToolMsg = step2Msgs.find((m) => m.role === 'assistant' && Array.isArray(m.tool_calls));
+        const roleToolMsgs = step2Msgs.filter((m) => m.role === 'tool');
+        assert.equal(asstToolMsg?.tool_calls?.length, 3, '第 2 步上下文必须包含标准 assistant.tool_calls 数组');
+        assert.equal(roleToolMsgs.length, 3, '第 2 步上下文必须包含 3 条标准 role:tool 响应');
+        assert.deepEqual(roleToolMsgs.map((m) => m.tool_call_id), ['call_p1', 'call_p2', 'call_r1']);
+
+        // 验证上下文压缩切分点若落在同一轮并行工具组中间，会自动前移保持成套完整
+        nativeSess.messages.unshift(
+            { role: 'user', content: '早期问题', ts: 1 },
+            { role: 'assistant', content: '早期回答'.repeat(80), ts: 2 }
+        );
+        await compactAgentSession({ session: nativeSess, keepRecent: 3 });
+        const afterCompactNative = buildAgentMessages(nativeSess, { protocol: 'native' });
+        const afterAsstCalls = afterCompactNative.find((m) => m.role === 'assistant' && Array.isArray(m.tool_calls));
+        const afterToolRes = afterCompactNative.filter((m) => m.role === 'tool');
+        assert.equal(afterAsstCalls?.tool_calls?.length, afterToolRes.length, '压缩后 assistant.tool_calls 与 role:tool 数量必须严格成套对齐');
+
+        // 29.2 老兼容网关首步不支持 tools 报 400 自动剥离降级后，后续步数应锁定 fallback 通道不再重复发 tools 撞 400
+        const legacySess = createAgentSession('老网关降级会话');
+        const legacyReqs = [];
+        let legacyLogicalStep = 0;
+        const legacyRes = await runAgentTurn({
+            session: legacySess,
+            userText: '列出页面并总结',
+            tools: p2Tools,
+            callModel: async (messages, { tools, signal }) => chatCompletionTurn({
+                profile: { baseUrl: 'https://legacy.local/v1', model: 'old-gateway-model', retries: 2 },
+                apiKey: 'ok',
+                messages,
+                tools,
+                signal,
+                fetchImpl: async (_url, init) => {
+                    const body = JSON.parse(init.body);
+                    legacyReqs.push({ hasTools: Boolean(body.tools) });
+                    if (body.tools) {
+                        return { ok: false, status: 400, headers: { get: () => null }, text: async () => '{"error":{"message":"tools unsupported"}}' };
+                    }
+                    legacyLogicalStep++;
+                    const replyText = legacyLogicalStep === 1
+                        ? '{"tool":"list_pages","args":{}}'
+                        : '已列出全部 2 张人物页。';
+                    return {
+                        ok: true,
+                        status: 200,
+                        headers: { get: () => null },
+                        text: async () => JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: replyText } }] })
+                    };
+                }
+            })
+        });
+        assert.equal(legacyRes.protocol, 'fallback', '检测到网关剥离 tools 后应自动锁定为 fallback 协议');
+        assert.equal(legacyReqs.length, 3, '仅第 1 步探测一次 400 重试，第 2 步应直接免 tools 一次通过（总共 3 次 HTTP 请求而非 4 次）');
+        assert.equal(legacyReqs[2].hasTools, false, '后续步数不得再携带 tools 字段');
+        assert.equal(AGENT_OPENAI_TOOLS.length, 9);
+
+        // 29.3 extraction-runner 声明式策略规划与鉴权错误早退
+        assert.equal(classifyExtractionError(Object.assign(new Error('Unauthorized'), { status: 401 })), 'fatal_auth');
+        assert.equal(classifyExtractionError(new Error('finish_reason=PROHIBITED_CONTENT')), 'content_refusal');
+        assert.equal(classifyExtractionError(new Error('副模型返回的 JSON 不完整')), 'format_or_truncated');
+
+        assert.deepEqual(buildExtractionRecoveryPlan('fatal_auth', { hasStPreset: true, floorSpan: 20 }), [], '鉴权错误不得生成任何盲目重试计划');
+        assert.deepEqual(
+            buildExtractionRecoveryPlan('content_refusal', { hasStPreset: true, floorSpan: 20 }).map((s) => s.id),
+            ['keep_preset_split', 'pure_framework_split'],
+            '内容拦截必须先保预设拆分，再回退纯净框架'
+        );
+        assert.deepEqual(
+            buildExtractionRecoveryPlan('format_or_truncated', { hasStPreset: true, floorSpan: 20 }).map((s) => s.id),
+            ['pure_framework_whole', 'pure_framework_split'],
+            '格式截断必须先关预设整批重试，再对半拆分'
+        );
+
+        let pipelineCalls = 0;
+        const pipeOut = await runBatchExtractionPipeline({
+            startFloor: 1,
+            endFloor: 4,
+            cleanedFullBatch: 'full',
+            formatSliceFn: (s, e) => `slice_${s}_${e}`,
+            settings: { prompts: { stPreset: { enabled: false } } },
+            callAndParseFn: async (raw, bid) => {
+                pipelineCalls++;
+                if (raw === 'full') throw new Error('JSON 截断不完整');
+                return {
+                    batch_id: bid,
+                    story_time: { start: '早', end: '晚' },
+                    locations: ['青云峰'],
+                    episode_summary: `摘要_${bid}`,
+                    active_cast: ['林雪'],
+                    events: [{ floor: raw.includes('1_2') ? 1 : 3, summary: `事件_${bid}` }],
+                    entity_ops: [],
+                    new_entities: [],
+                    foreshadowing_ops: [],
+                    loop_audit: [],
+                    conflicts: []
+                };
+            }
+        });
+        assert.equal(pipelineCalls, 3);
+        assert.equal(pipeOut.events.length, 2);
+
+        console.log('[Phase2-Refactor] native structured tool_calls + parallel read tools + gateway protocol lock + declarative extraction runner tests passed');
+    }
+
     vaultManager.dispose();
     console.log('[M2] ALL PIPELINE & ANTI-HALLUCINATION TESTS PASSED ✓');
 }

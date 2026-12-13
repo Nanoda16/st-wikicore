@@ -157,6 +157,18 @@ export const AGENT_OPENAI_TOOLS = Object.freeze([
     }
 ]);
 
+export const AGENT_NATIVE_SYSTEM_PROMPT = `你是 WikiCore 的 Wiki 维护助手，负责核查和修正 SillyTavern 长期记忆 Wiki。
+
+工作方式：
+- 接口已挂载原生函数工具，需要查页、检索、读原文或修改词条时直接发起工具调用；如需要同时核对多个页面或多段楼层，可在同一步并行调用多个只读查询工具以提高效率。
+- 全部核查或修改完成后，直接输出清晰的最终中文答复。
+
+规则：
+1. 核对事实正误只认 read_raw 读到的原始楼层，不凭印象脑补。
+2. 改动保持最小范围，能用 replace_text 就不整节重写；精简时保留 [Fxxx] 出处。
+3. 需要修改多处时连续调工具全部完成再汇报，最终答复写明改了哪页、哪处以及依据楼层。
+4. 找不到页面或原文时如实说明，不编造。`;
+
 export const AGENT_SYSTEM_PROMPT = `你是 WikiCore 的 Wiki 维护助手，负责核查和修正 SillyTavern 长期记忆 Wiki。
 
 回复格式：每轮只做一件事，要么调用一个工具，要么输出最终中文答复。
@@ -566,9 +578,70 @@ return { error: `未知写入工具：${tool}`};
 }
 
 /**
-* 跑一轮用户消息：组装上下文 → 可选自动压缩 → 模型/工具多轮循环 → 返回 {reply, activities, hitMaxRounds, aborted, compactedCount}。
-* callModel(messages, { signal }) -> Promise<string> 由宿主注入。
-*/
+ * 统一归一化 callModel 单步返回结果：
+ * - 原生结构化模式：直接接收 chatCompletionTurn 返回的 { content, toolCalls, usedNativeTools }，支持单步多工具与真实 tool_call_id；
+ * - 纯字符串兼容模式：兼容单测 mock 或降级网关返回的纯文本 / {"tool":"...","args":{...}}。
+ */
+export function normalizeAgentModelTurn(rawResponse) {
+    if (rawResponse && typeof rawResponse === 'object' && !Array.isArray(rawResponse)) {
+        const content = String(rawResponse.content ?? '');
+        const nativeCalls = Array.isArray(rawResponse.toolCalls) ? rawResponse.toolCalls : [];
+        if (nativeCalls.length > 0) {
+            return {
+                content,
+                usedNativeTools: true,
+                toolCalls: nativeCalls.map((tc, idx) => ({
+                    id: String(tc.id || `call_${Date.now().toString(36)}_${idx}`),
+                    name: String(tc.name || tc.tool || '').trim(),
+                    args: (tc.args && typeof tc.args === 'object') ? tc.args : {},
+                    rawArguments: typeof tc.rawArguments === 'string' ? tc.rawArguments : JSON.stringify(tc.args || {})
+                })).filter((tc) => Boolean(tc.name))
+            };
+        }
+        const parsedFromText = parseAgentToolCall(content);
+        if (parsedFromText) {
+            return {
+                content: '',
+                usedNativeTools: false,
+                toolCalls: [{
+                    id: null,
+                    name: parsedFromText.tool,
+                    args: parsedFromText.args || {},
+                    rawArguments: JSON.stringify(parsedFromText.args || {})
+                }]
+            };
+        }
+        return {
+            content,
+            usedNativeTools: Boolean(rawResponse.usedNativeTools),
+            toolCalls: []
+        };
+    }
+
+    const text = String(rawResponse ?? '');
+    const parsed = parseAgentToolCall(text);
+    if (parsed) {
+        return {
+            content: '',
+            usedNativeTools: false,
+            toolCalls: [{
+                id: null,
+                name: parsed.tool,
+                args: parsed.args || {},
+                rawArguments: JSON.stringify(parsed.args || {})
+            }]
+        };
+    }
+    return {
+        content: text,
+        usedNativeTools: false,
+        toolCalls: []
+    };
+}
+
+/**
+ * 跑一轮用户消息：组装上下文 → 可选自动压缩 → 双通道协议状态机（原生 tool_calls / 纯文本 JSON 自动降级） → 返回 {reply, activities, hitMaxRounds, aborted, compactedCount, protocol}。
+ */
 export async function runAgentTurn({
     session,
     userText,
@@ -580,12 +653,14 @@ export async function runAgentTurn({
     autoCompact = false,
     autoCompactThreshold = 0.8,
     keepRecentMessages = 8,
+    initialProtocol = 'native',
     signal = null
 }) {
     session.messages.push({ role: 'user', content: String(userText || ''), ts: Date.now() });
     const activities = [];
     const safeMaxRounds = Math.max(1, Math.min(120, Math.floor(Number(maxRounds) || AGENT_MAX_TOOL_ROUNDS)));
     let compactedCount = 0;
+    let activeProtocol = initialProtocol === 'fallback' ? 'fallback' : 'native';
     const note = (text) => {
         activities.push(text);
         if (onActivity) { try { onActivity(text); } catch { /* UI 回调不影响主流程 */ } }
@@ -595,7 +670,7 @@ export async function runAgentTurn({
         if (signal?.aborted) {
             const reply = '已按你的要求停止本轮核查，前面查到的内容已保留在当前会话中。';
             session.messages.push({ role: 'assistant', content: reply, ts: Date.now() });
-            return { reply, activities, hitMaxRounds: false, aborted: true, compactedCount };
+            return { reply, activities, hitMaxRounds: false, aborted: true, compactedCount, protocol: activeProtocol };
         }
 
         // 达到阈值时自动压缩早期上下文，防止多轮 read_page/read_raw 撑爆窗口
@@ -616,34 +691,43 @@ export async function runAgentTurn({
             }
         }
 
-        const messages = buildAgentMessages(session);
         note(`第 ${round + 1}/${safeMaxRounds} 步 · 思考下一步动作…`);
-        let raw = '';
+        let rawResp = null;
         let callErr = null;
-        for (let retry = 0; retry < 3; retry++) {
+        const maxRetries = activeProtocol === 'native' ? 3 : 1;
+        for (let retry = 0; retry < maxRetries; retry++) {
             try {
-                if (retry === 0) {
-                    raw = await callModel(messages, { signal, tools: AGENT_OPENAI_TOOLS });
-                } else if (retry === 1) {
-                    note(`第 ${round + 1}/${safeMaxRounds} 步 · 工具调用格式被模型侧拦截，正在纠偏重试…`);
-                    const retryMsgs = [
-                        ...messages,
-                        {
-                            role: 'user',
-                            content: '【系统纠偏】上一轮工具调用格式异常。请仅调用已声明的工具之一并确保参数均为合法 JSON；如无需再调工具，请直接输出最终中文答复。'
-                        }
-                    ];
-                    raw = await callModel(retryMsgs, { signal, tools: AGENT_OPENAI_TOOLS });
+                if (activeProtocol === 'fallback' || retry === 2) {
+                    if (retry === 2) {
+                        note(`第 ${round + 1}/${safeMaxRounds} 步 · 切换纯文本 JSON 模式重试…`);
+                        activeProtocol = 'fallback';
+                    }
+                    const fbMessages = buildAgentMessages(session, { protocol: 'fallback' });
+                    const reqMsgs = retry === 2
+                        ? [
+                            ...fbMessages,
+                            {
+                                role: 'user',
+                                content: '【系统纠偏】本次请求已关闭原生函数调用，严禁发起任何原生函数调用。请直接以普通纯文本输出单行 JSON 动作对象 {"tool":"...","args":{...}}，或直接输出中文答复。'
+                            }
+                        ]
+                        : fbMessages;
+                    rawResp = await callModel(reqMsgs, { signal, tools: null });
                 } else {
-                    note(`第 ${round + 1}/${safeMaxRounds} 步 · 切换纯文本 JSON 模式重试…`);
-                    const plainMsgs = [
-                        ...messages,
-                        {
-                            role: 'user',
-                            content: '【系统纠偏】本次请求已关闭原生函数调用，严禁发起任何原生函数调用。请直接以普通纯文本输出单行 JSON 动作对象 {"tool":"...","args":{...}}，或直接输出中文答复。'
-                        }
-                    ];
-                    raw = await callModel(plainMsgs, { signal, tools: null });
+                    const nativeMsgs = buildAgentMessages(session, { protocol: 'native' });
+                    if (retry === 0) {
+                        rawResp = await callModel(nativeMsgs, { signal, tools: AGENT_OPENAI_TOOLS });
+                    } else {
+                        note(`第 ${round + 1}/${safeMaxRounds} 步 · 工具调用格式被模型侧拦截，正在纠偏重试…`);
+                        const retryMsgs = [
+                            ...nativeMsgs,
+                            {
+                                role: 'user',
+                                content: '【系统纠偏】上一轮工具调用格式异常。请仅调用已声明的工具之一并确保参数均为合法 JSON；如无需再调工具，请直接输出最终中文答复。'
+                            }
+                        ];
+                        rawResp = await callModel(retryMsgs, { signal, tools: AGENT_OPENAI_TOOLS });
+                    }
                 }
                 callErr = null;
                 break;
@@ -651,36 +735,77 @@ export async function runAgentTurn({
                 callErr = err;
                 const msg = String(err?.message || err || '');
                 const isMalformedTool = /MALFORMED_FUNCTION_CALL|function_call_filter/i.test(msg);
-                if (signal?.aborted || !isMalformedTool || retry >= 2) {
+                if (signal?.aborted || !isMalformedTool || retry >= maxRetries - 1) {
                     throw err;
                 }
             }
         }
         if (callErr) throw callErr;
-        const call = parseAgentToolCall(raw);
-        if (!call) {
-            const reply = String(raw || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim() || '（助手没有返回内容）';
-            session.messages.push({ role: 'assistant', content: reply, ts: Date.now() });
-            return { reply, activities, hitMaxRounds: false, aborted: false, compactedCount };
+
+        // 若底层网络层报告当前网关不支持原生 tools 并已自动剥离降级，后续步数直接锁定 fallback 模式避免每步重复撞 400
+        if (rawResp && typeof rawResp === 'object' && rawResp.usedNativeTools === false && activeProtocol === 'native') {
+            activeProtocol = 'fallback';
         }
-        note(`第 ${round + 1}/${safeMaxRounds} 步 · 调用工具 ${call.tool}`);
-        const result = await tools.run(call.tool, call.args || {});
-        session.messages.push({
-            role: 'tool',
-            content: result.text,
-            tool: call.tool,
-            callJson: JSON.stringify({ tool: call.tool, args: call.args || {} }),
-            pending: result.pending || null,
-            ts: Date.now()
-        });
-        note(result.ok
-            ? `第 ${round + 1}/${safeMaxRounds} 步 · 工具 ${call.tool} 完成`
-            : `第 ${round + 1}/${safeMaxRounds} 步 · 工具 ${call.tool} 未成功：${result.text.slice(0, 60)}`);
+
+        const turn = normalizeAgentModelTurn(rawResp);
+        if (turn.toolCalls.length === 0) {
+            const reply = String(turn.content || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim() || '（助手没有返回内容）';
+            session.messages.push({ role: 'assistant', content: reply, ts: Date.now() });
+            return { reply, activities, hitMaxRounds: false, aborted: false, compactedCount, protocol: activeProtocol };
+        }
+
+        const calls = turn.toolCalls;
+        const turnGroupId = `tg_${Date.now().toString(36)}_${round}`;
+        const allReadOnly = calls.length > 1 && calls.every((tc) => !AGENT_WRITE_TOOLS.includes(tc.name));
+
+        if (allReadOnly) {
+            note(`第 ${round + 1}/${safeMaxRounds} 步 · 并行调用 ${calls.length} 个查询工具 (${calls.map((c) => c.name).join(', ')})`);
+            const results = await Promise.all(calls.map((tc) => tools.run(tc.name, tc.args || {})));
+            for (let ci = 0; ci < calls.length; ci++) {
+                const tc = calls[ci];
+                const result = results[ci];
+                session.messages.push({
+                    role: 'tool',
+                    content: result.text,
+                    tool: tc.name,
+                    toolCallId: tc.id || null,
+                    turnGroupId: tc.id ? turnGroupId : null,
+                    assistantContent: ci === 0 && turn.content ? turn.content : '',
+                    rawArguments: tc.rawArguments || JSON.stringify(tc.args || {}),
+                    callJson: JSON.stringify({ tool: tc.name, args: tc.args || {} }),
+                    pending: result.pending || null,
+                    ts: Date.now()
+                });
+            }
+            const okCount = results.filter((r) => r.ok).length;
+            note(`第 ${round + 1}/${safeMaxRounds} 步 · 并行工具完成 (${okCount}/${calls.length} 成功)`);
+        } else {
+            for (let ci = 0; ci < calls.length; ci++) {
+                const tc = calls[ci];
+                note(`第 ${round + 1}/${safeMaxRounds} 步 · 调用工具 ${tc.name}`);
+                const result = await tools.run(tc.name, tc.args || {});
+                session.messages.push({
+                    role: 'tool',
+                    content: result.text,
+                    tool: tc.name,
+                    toolCallId: tc.id || null,
+                    turnGroupId: tc.id ? turnGroupId : null,
+                    assistantContent: ci === 0 && turn.content ? turn.content : '',
+                    rawArguments: tc.rawArguments || JSON.stringify(tc.args || {}),
+                    callJson: JSON.stringify({ tool: tc.name, args: tc.args || {} }),
+                    pending: result.pending || null,
+                    ts: Date.now()
+                });
+                note(result.ok
+                    ? `第 ${round + 1}/${safeMaxRounds} 步 · 工具 ${tc.name} 完成`
+                    : `第 ${round + 1}/${safeMaxRounds} 步 · 工具 ${tc.name} 未成功：${result.text.slice(0, 60)}`);
+            }
+        }
     }
 
     const reply = `已达到单轮工具上限（${safeMaxRounds} 步），暂时停下来等你确认。前面查到的内容都已保存在会话里，点「接着继续」可无缝续跑，或去右上角「助手设置」调大单轮步数上限。`;
     session.messages.push({ role: 'assistant', content: reply, ts: Date.now() });
-    return { reply, activities, hitMaxRounds: true, aborted: false, compactedCount };
+    return { reply, activities, hitMaxRounds: true, aborted: false, compactedCount, protocol: activeProtocol };
 }
 
 /** 估算当前 Agent 会话的字符数、Token 数与预算占比。 */
@@ -760,9 +885,20 @@ export async function compactAgentSession({
         };
     }
 
-    const cutIdx = session.messages.length - keep;
-    const older = session.messages.slice(0, cutIdx);
+    let cutIdx = session.messages.length - keep;
+    // 若切分点恰好劈开了同一轮并行工具调用组，前移对齐至该组起点，保持 assistant.tool_calls 与 tool 消息成套完整
+    while (
+        cutIdx > 0
+        && session.messages[cutIdx]?.turnGroupId
+        && session.messages[cutIdx - 1]?.turnGroupId === session.messages[cutIdx].turnGroupId
+    ) {
+        cutIdx--;
+    }
+    const older = cutIdx > 0 ? session.messages.slice(0, cutIdx) : [];
     const recent = session.messages.slice(cutIdx);
+    if (older.length === 0) {
+        return { compacted: false, reason: '并行工具组保持完整未切分', beforeTokens: beforeStat.tokens, afterTokens: beforeStat.tokens };
+    }
 
     let summaryText = '';
     let mode = 'local';
@@ -782,7 +918,8 @@ export async function compactAgentSession({
                 { role: 'user', content: digest }
             ];
             const rawSum = await callModel(compactPrompt, { signal, tools: null });
-            const cleanSum = String(rawSum || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+            const rawSumText = (rawSum && typeof rawSum === 'object') ? String(rawSum.content || '') : String(rawSum || '');
+            const cleanSum = rawSumText.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
             if (cleanSum.length >= 20) {
                 summaryText = `【上下文压缩摘要】\n${cleanSum}`;
                 mode = 'llm';
@@ -810,30 +947,92 @@ export async function compactAgentSession({
     };
 }
 
-/** 组装发给模型的 messages：系统提示 + 会话历史（还原 assistant 工具调用并严格保持 user/assistant 交替）。 */
-export function buildAgentMessages(session) {
-const rawMsgs = [{ role: 'system', content: AGENT_SYSTEM_PROMPT }];
-for (const m of session.messages) {
-if (m.role === 'user') {
-rawMsgs.push({ role: 'user', content: m.content });
-} else if (m.role === 'assistant') {
-rawMsgs.push({ role: 'assistant', content: m.content });
-} else if (m.role === 'tool') {
-if (m.callJson) rawMsgs.push({ role: 'assistant', content: m.callJson });
-rawMsgs.push({ role: 'user', content: `[工具 ${m.tool || 'tool'} 返回]\n${m.content}` });
+function extractRawArgumentsFromToolMsg(m) {
+    if (typeof m.rawArguments === 'string' && m.rawArguments.trim()) return m.rawArguments;
+    if (m.callJson) {
+        try {
+            const parsed = JSON.parse(m.callJson);
+            return JSON.stringify(parsed?.args || {});
+        } catch { /* ignore */ }
+    }
+    return '{}';
 }
-}
-// 合并相邻同角色消息，保证兼容严格校验 user/assistant 交替的 API 后端
-const messages = [];
-for (const msg of rawMsgs) {
-const prev = messages[messages.length - 1];
-if (prev && prev.role === msg.role && msg.role !== 'system') {
-prev.content = `${prev.content}\n\n${msg.content}`;
-} else {
-messages.push({ ...msg });
-}
-}
-return messages;
+
+/**
+ * 组装发给模型的 messages：
+ * - protocol === 'native'：使用纯净版系统提示词，并将带 toolCallId 的工具记录构造为标准 OpenAI `assistant.tool_calls` + `role: 'tool'` 消息链；
+ * - protocol === 'fallback'（默认无参保持向后兼容）：使用含 JSON 格式教学的系统提示词与纯文本 user/assistant 交替历史。
+ */
+export function buildAgentMessages(session, { protocol = 'fallback' } = {}) {
+    const isNative = protocol === 'native';
+    const rawMsgs = [{
+        role: 'system',
+        content: isNative ? AGENT_NATIVE_SYSTEM_PROMPT : AGENT_SYSTEM_PROMPT
+    }];
+    const list = session?.messages || [];
+
+    for (let i = 0; i < list.length; i++) {
+        const m = list[i];
+        if (m.role === 'user') {
+            rawMsgs.push({ role: 'user', content: m.content });
+        } else if (m.role === 'assistant') {
+            rawMsgs.push({ role: 'assistant', content: m.content });
+        } else if (m.role === 'tool') {
+            if (isNative && m.toolCallId) {
+                const group = [m];
+                if (m.turnGroupId) {
+                    while (
+                        i + 1 < list.length
+                        && list[i + 1]?.role === 'tool'
+                        && list[i + 1]?.toolCallId
+                        && list[i + 1]?.turnGroupId === m.turnGroupId
+                    ) {
+                        group.push(list[++i]);
+                    }
+                }
+                rawMsgs.push({
+                    role: 'assistant',
+                    content: group[0].assistantContent ? String(group[0].assistantContent) : null,
+                    tool_calls: group.map((gm) => ({
+                        id: gm.toolCallId,
+                        type: 'function',
+                        function: {
+                            name: gm.tool || 'tool',
+                            arguments: extractRawArgumentsFromToolMsg(gm)
+                        }
+                    }))
+                });
+                for (const gm of group) {
+                    rawMsgs.push({
+                        role: 'tool',
+                        tool_call_id: gm.toolCallId,
+                        name: gm.tool || 'tool',
+                        content: String(gm.content ?? '')
+                    });
+                }
+            } else {
+                if (m.callJson) rawMsgs.push({ role: 'assistant', content: m.callJson });
+                rawMsgs.push({ role: 'user', content: `[工具 ${m.tool || 'tool'} 返回]\n${m.content}` });
+            }
+        }
+    }
+
+    // 合并相邻的普通纯文本同角色消息（绝不合并带 tool_calls 的 assistant 或独立的 role:'tool' 结果）
+    const messages = [];
+    for (const msg of rawMsgs) {
+        const prev = messages[messages.length - 1];
+        const canMerge = prev
+            && prev.role === msg.role
+            && (msg.role === 'user' || msg.role === 'assistant')
+            && !prev.tool_calls
+            && !msg.tool_calls;
+        if (canMerge) {
+            prev.content = `${prev.content || ''}\n\n${msg.content || ''}`.trim();
+        } else {
+            messages.push({ ...msg });
+        }
+    }
+    return messages;
 }
 
 /** 会话上下文字符数（给 UI 的「上下文字符数查看」用）：系统提示 + 全部消息。 */

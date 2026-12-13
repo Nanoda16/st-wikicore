@@ -587,10 +587,11 @@ export function createRunnerTab(app) {
                             <strong>时间线智能梳理</strong>
                             <span class="wc-tag">回忆与平行视角</span>
                         </div>
-                        <div class="wc-muted">将年表中的过往回忆分入前史区，并按剧情时间聚拢同步进行的平行视角</div>
+                        <div class="wc-muted">将年表中的过往回忆分入前史区，并按剧情时间聚拢同步进行的平行视角（千楼老存档可选全量分批梳理）</div>
                     </div>
                     <div class="wc-row">
-                        <button type="button" class="wc-btn wc-btn-sm" id="wc-timeline-org-btn" ${qState.isRunning || !head || !hasApi ? 'disabled' : ''}>梳理时间线</button>
+                        <button type="button" class="wc-btn wc-btn-sm" id="wc-timeline-org-btn" ${qState.isRunning || !head || !hasApi ? 'disabled' : ''}>梳理近期</button>
+                        <button type="button" class="wc-btn wc-btn-sm" id="wc-timeline-org-all-btn" ${qState.isRunning || !head || !hasApi ? 'disabled' : ''}>全量分批梳理</button>
                     </div>
                 </div>
                 ${legacyArchiveCount > 0 ? `
@@ -648,17 +649,25 @@ export function createRunnerTab(app) {
             }
             renderRunner(container);
         });
-        maintSection.querySelector('#wc-timeline-org-btn')?.addEventListener('click', async () => {
-            if (!window.confirm('将调用副模型 1 次梳理 wiki/_meta/timeline.md（划分过往回忆与聚拢同步平行视角），原始事实不删且可在时光机单独回滚。确定开始？')) return;
+        const triggerTimelineOrg = async (mode) => {
+            const isAll = mode === 'all';
+            const confirmMsg = isAll
+                ? '将按每批 100 条自动分批调用副模型，梳理全部历史 wiki/_meta/timeline.md（划分过往回忆并聚拢同步平行视角）。单批异常自动原样保留不丢记录，结果走独立提交可一键回滚。确定开始？'
+                : '将调用副模型 1 次梳理近期（最近 120 条）wiki/_meta/timeline.md，原始事实不删且可在时光机单独回滚。确定开始？';
+            if (!window.confirm(confirmMsg)) return;
             showLogPanel = true;
             try {
-                const res = await app.jobQueue.runTimelineOrganizePass({ minEvents: 2, minNewFloors: 0 });
-                showToast(res?.changed ? `时间线梳理完成（回忆 ${res.flashbackCount} 条 · 年表 ${res.eventCount} 条）` : '当前时间线无需调整');
+                const res = await app.jobQueue.runTimelineOrganizePass({ mode, chunkSize: 100, minEvents: 2, minNewFloors: 0 });
+                showToast(res?.changed
+                    ? `${isAll ? '时间线全量梳理' : '时间线梳理'}完成（回忆 ${res.flashbackCount} 条 · 年表 ${res.eventCount} 条）`
+                    : '当前时间线无需调整');
             } catch (err) {
                 showToast(`时间线梳理失败：${err?.message || err}`, 'danger');
             }
             renderRunner(container);
-        });
+        };
+        maintSection.querySelector('#wc-timeline-org-btn')?.addEventListener('click', () => triggerTimelineOrg('recent'));
+        maintSection.querySelector('#wc-timeline-org-all-btn')?.addEventListener('click', () => triggerTimelineOrg('all'));
         maintSection.querySelector('#wc-merge-arc-btn')?.addEventListener('click', async () => {
             if (!window.confirm(`确定将 ${legacyArchiveCount} 个旧版 *-archive.md 归档页里的全部事实无损合回对应人物主页，并清理归档拆页吗？（一笔独立提交，可在时光机回滚）`)) return;
             synthStatusCache = { commitId: null, at: 0, status: null };

@@ -267,20 +267,47 @@ export function parseArcLoopAuditResult(rawText) {
     }
 }
 
-// ==================== 编年史时间线智能梳理（划分过往回忆 + 整合同步平行视角） ====================
+// ==================== 编年史时间线智能梳理（划分过往回忆 + 整合同步平行视角，支持单批近期与分批全量） ====================
 
-export function buildTimelineOrganizeMessages({ timelineMarkdown = '', settings = null, stContext = null } = {}) {
-    const parsed = parsePageMarkdown(timelineMarkdown || '');
-    const fbSec = parsed.sections.find((s) => s.heading === '过往回忆与前史补完');
-    const evSec = parsed.sections.find((s) => s.heading === '事件年表');
-    const fbLines = fbSec ? parseSectionBullets(fbSec.content || '') : [];
-    const evLines = evSec ? parseSectionBullets(evSec.content || '') : [];
-    // 保留最近最多 120 条事件供梳理，避免极长存档撑爆输出窗口
-    const recentEvents = evLines.slice(-120);
+export function chunkTimelineEvents(eventLines = [], chunkSize = 100) {
+    const safeSize = Math.max(20, Math.floor(Number(chunkSize) || 100));
+    const list = Array.isArray(eventLines) ? eventLines : [];
+    const chunks = [];
+    for (let i = 0; i < list.length; i += safeSize) {
+        chunks.push(list.slice(i, i + safeSize));
+    }
+    return chunks;
+}
+
+export function buildTimelineOrganizeMessages({
+    timelineMarkdown = '',
+    eventLines = null,
+    flashbackLines = null,
+    chunkIndex = 0,
+    chunkTotal = 1,
+    settings = null,
+    stContext = null
+} = {}) {
+    let fbLines = Array.isArray(flashbackLines) ? flashbackLines : null;
+    let targetEvents = Array.isArray(eventLines) ? eventLines : null;
+    if (!fbLines || !targetEvents) {
+        const parsed = parsePageMarkdown(timelineMarkdown || '');
+        const fbSec = parsed.sections.find((s) => s.heading === '过往回忆与前史补完');
+        const evSec = parsed.sections.find((s) => s.heading === '事件年表');
+        if (!fbLines) fbLines = fbSec ? parseSectionBullets(fbSec.content || '') : [];
+        if (!targetEvents) {
+            const allEv = evSec ? parseSectionBullets(evSec.content || '') : [];
+            // 默认仅取最近 120 条事件供近期梳理；全量模式由上层显式传入 eventLines 分片
+            targetEvents = allEv.slice(-120);
+        }
+    }
     const customRules = (settings?.prompts?.customRules || '').trim() || '（无额外自定义约束）';
+    const chunkNote = chunkTotal > 1
+        ? `（当前为全量时间线分批梳理第 ${chunkIndex + 1}/${chunkTotal} 批，仅处理下方这一批待梳理事件，已有回忆列表仅作去重参考，不必把未在本批出现过的旧回忆整段重复抄入 flashbacks）`
+        : '';
 
     const userContent = [
-        '你是长篇角色扮演编年史时间线整理器。',
+        `你是长篇角色扮演编年史时间线整理器。${chunkNote}`,
         '请整理下方【待梳理事件年表】与【已有过往回忆】，解决两类常见问题：',
         '1. 若事件年表中混入了回忆/插叙/前史事件（提到过去发生的事），请移入 flashbacks 数组，并用 [F原楼层][过往回忆·剧情时间] 标注；',
         '2. 若不同楼层记述了同一剧情时间段内同步进行的平行视角，请在 events 数组中为它们统一标注相同的剧情时间坐标（如 [F310][第3天·夜] 与 [F315][同步视角·第3天·夜]），按故事内真实时间顺序排列；',
@@ -293,10 +320,10 @@ export function buildTimelineOrganizeMessages({ timelineMarkdown = '', settings 
         customRules,
         '',
         '【已有过往回忆与前史补完】',
-        fbLines.map((l) => `- ${l}`).join('\n') || '（无）',
+        fbLines.slice(-40).map((l) => `- ${l}`).join('\n') || '（无）',
         '',
         '【待梳理事件年表】',
-        recentEvents.map((l) => `- ${l}`).join('\n') || '（无）'
+        targetEvents.map((l) => `- ${l}`).join('\n') || '（无）'
     ].join('\n');
 
     return composeMessagesWithStPreset({
@@ -325,8 +352,8 @@ export function parseTimelineOrganizeResult(rawText) {
     return { flashbacks, events };
 }
 
-/** 将模型梳理后的回忆与年表安全写回 timeline.md（遵守整页锁/小节锁，保留超出窗口的更早历史条目）。 */
-export function applyTimelineOrganizationToPage(timelineMarkdown = '', organized = null, { compiledThrough = 0 } = {}) {
+/** 将模型梳理后的回忆与年表安全写回 timeline.md（支持 recent 近期窗口与 all 全量分批替换，严格防缩水与遵守锁保护）。 */
+export function applyTimelineOrganizationToPage(timelineMarkdown = '', organized = null, { compiledThrough = 0, scope = 'recent' } = {}) {
     if (!organized) return { changed: false, skippedLocked: false, markdown: timelineMarkdown, flashbackCount: 0, eventCount: 0 };
     const page = parsePageMarkdown(timelineMarkdown || '');
     if (isPageLocked(page)) {
@@ -337,24 +364,30 @@ export function applyTimelineOrganizationToPage(timelineMarkdown = '', organized
     const fbSec = ensureSection(page, '过往回忆与前史补完');
     const oldEvents = parseSectionBullets(evSec.content || '');
     const oldFlashbacks = parseSectionBullets(fbSec.content || '');
-    const prefixOlder = oldEvents.length > 120 ? oldEvents.slice(0, oldEvents.length - 120) : [];
+    const isAllScope = scope === 'all';
+    const prefixOlder = (!isAllScope && oldEvents.length > 120) ? oldEvents.slice(0, oldEvents.length - 120) : [];
 
     // 防止模型抽风把原本大量事件删空（至少保留原条目 50% 以上才接受替换）
-    const totalInput = oldFlashbacks.length + Math.min(oldEvents.length, 120);
-    const totalOutput = organized.flashbacks.length + organized.events.length;
+    const totalInput = isAllScope
+        ? (oldFlashbacks.length + oldEvents.length)
+        : (oldFlashbacks.length + Math.min(oldEvents.length, 120));
+    const mergedFbCandidates = isAllScope
+        ? Array.from(new Set([...oldFlashbacks, ...(organized.flashbacks || [])]))
+        : (organized.flashbacks || []);
+    const totalOutput = mergedFbCandidates.length + (organized.events || []).length;
     if (totalInput >= 6 && totalOutput < Math.floor(totalInput * 0.5)) {
         return { changed: false, skippedLocked: false, markdown: timelineMarkdown, flashbackCount: oldFlashbacks.length, eventCount: oldEvents.length, rejectedShrink: true };
     }
 
     let changed = false;
-    if (!isSectionLocked(page, '过往回忆与前史补完') && organized.flashbacks.length > 0) {
-        const nextFb = formatSectionBullets(organized.flashbacks);
+    if (!isSectionLocked(page, '过往回忆与前史补完') && mergedFbCandidates.length > 0) {
+        const nextFb = formatSectionBullets(mergedFbCandidates);
         if (nextFb !== fbSec.content) {
             fbSec.content = nextFb;
             changed = true;
         }
     }
-    if (!isSectionLocked(page, '事件年表') && organized.events.length > 0) {
+    if (!isSectionLocked(page, '事件年表') && (organized.events || []).length > 0) {
         const mergedEvents = organizeTimelineBullets([...prefixOlder, ...organized.events]);
         const nextEv = formatSectionBullets(mergedEvents);
         if (nextEv !== evSec.content) {

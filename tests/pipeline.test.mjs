@@ -4763,6 +4763,42 @@ async function run() {
         const parsedOrg = parseTimelineOrganizeResult('{"flashbacks":[],"events":["[F1] test"]}');
         assert.equal(parsedOrg.events.length, 1);
 
+        // 31.5 全量分批时间线梳理（30 条按每批 20 条切 2 批；模拟第 2 批抽风缩水时原样保底第 2 批不丢条目）
+        const bigEvents = Array.from({ length: 30 }, (_, i) => `- [F${i + 1}] 事件_${i + 1}`);
+        await tlVcs.createCommit({
+            vaultId: 'tl_org_vault',
+            filesMap: {
+                ...tlMerged.nextFiles,
+                'wiki/_meta/timeline.md': `---\ntitle: 编年史时间线\ncategory: _meta\n---\n## 过往回忆与前史补完\n\n## 事件年表\n${bigEvents.join('\n')}\n`
+            },
+            floorRange: [1, 30],
+            compiledThrough: 30,
+            activate: true
+        });
+        let chunkCallIdx = 0;
+        const allPassRes = await executeTimelineOrganizePass(tlQueue, {
+            mode: 'all',
+            chunkSize: 20,
+            minEvents: 2,
+            minNewFloors: 0,
+            callModelOverride: async () => {
+                chunkCallIdx++;
+                if (chunkCallIdx === 1) {
+                    return JSON.stringify({
+                        flashbacks: ['[F1][过往回忆·十年前] 事件_1'],
+                        events: Array.from({ length: 19 }, (_, i) => `[F${i + 2}][第1天] 事件_${i + 2}`)
+                    });
+                }
+                // 第 2 批模拟缩水异常（只返回 1 条），应被单批护栏拦截并原样保留原第 2 批 10 条
+                return JSON.stringify({ flashbacks: [], events: ['[F21] 被删光了'] });
+            }
+        });
+        assert.equal(chunkCallIdx, 2, '30 条按 chunkSize=20 应切为 2 批');
+        assert.equal(allPassRes.changed, true);
+        assert.equal(allPassRes.mode, 'all');
+        assert.equal(allPassRes.flashbackCount, 1);
+        assert.equal(allPassRes.eventCount, 29, '第 1 批正常归类 + 第 2 批原样保底，30 条一条不丢');
+
         console.log('[Phase3-Timeline] orthogonal flashback/parallel split + story_time clustering + timeline organizer pass tests passed');
     }
 

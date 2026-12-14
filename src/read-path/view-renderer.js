@@ -1,8 +1,7 @@
-import { selectEventSummary } from './event-focus.js';
 import { sectionReason, povReason } from '../engine/injection-policy.js';
 // 视角化精简视图渲染器：Token 估算、GM/POV 秘密隔离、非事实强标注与 <memory_archive> 组装
 
-import { extractBulletFloor, parsePageMarkdown, parseSectionBullets } from '../engine/markdown-ast.js';
+import { parsePageMarkdown, parseSectionBullets } from '../engine/markdown-ast.js';
 import { normalizePageId } from '../engine/vault-manager.js';
 
 import { estimateTokens, units, planRecall } from './recall-budget.js';
@@ -439,41 +438,143 @@ function filterPinned(markdown, category, settings, onFilter) {
     return kept.join('\n\n').trim();
 }
 
-// 年龄仅控制默认注入。点名相关旧事时仍可查阅，不更改库中的事实和秘密状态。
-const RECENT_CONTEXT_FLOORS = 80;
-const CONTEXT_SECTIONS = new Set(['过往历程', '认知边界', '秘密', '人际关系']);
-const EVENT_SECTIONS = new Set([...CONTEXT_SECTIONS, '已知事实', '非事实记录', '未兑现约定']);
+const CHAR_SECTION_ITEM_LIMITS = Object.freeze({
+    core: Object.freeze({ 人际关系: 12, 认知边界: 8, 秘密: 8 }),
+    major: Object.freeze({ 人际关系: 8, 认知边界: 5, 秘密: 5 }),
+    minor: Object.freeze({ 人际关系: 5, 认知边界: 3, 秘密: 3 })
+});
 
-function pageRelevance(fm, eventFocus, focusNames, userQuery, currentFloor) {
-    const selfNames = new Set([fm.title, ...(fm.aliases || [])]);
-    const peers = (eventFocus?.names || focusNames).filter(n => n && !selfNames.has(n));
-    let topicTerms = eventFocus?.topics;
-    function topicHit(line) {
-        topicTerms ??= extractWeightedTerms(userQuery, { maxTerms: 48, excludeTerms: selfNames }).map(t => t.term);
-        return topicTerms.some(t => t.length >= 2 && line.includes(t));
+// 面向人物成长型列表小节（人际关系/认知边界/秘密/过往历程）的通用相关性精选：
+// 与已知事实共用同一套 IDF 话题打分与焦点人物匹配模型，不按固定楼层一刀切，保护长期核心与置顶条目。
+export function selectSectionBulletsForInjection(bullets, {
+    heading = '',
+    maxItems = 8,
+    userQuery = '',
+    factQuery = '',
+    focusNames = [],
+    selfNames = []
+} = {}) {
+    const list = Array.isArray(bullets) ? bullets : [];
+    const cap = Math.max(1, Number(maxItems) || 8);
+    if (list.length <= cap) return list;
+
+    const normSet = (arr) => new Set((arr || []).map((x) => String(x || '').trim()).filter(Boolean));
+    const selfSet = normSet(selfNames);
+    const otherNames = Array.from(normSet(focusNames)).filter((n) => !selfSet.has(n));
+    const otherNameSet = new Set(otherNames);
+
+    const primaryQuery = String(userQuery || factQuery || '').trim();
+    const contextOnlyQuery = userQuery && factQuery && factQuery !== userQuery
+        ? String(factQuery).slice(0, 400)
+        : '';
+    const primaryTerms = extractWeightedTerms(primaryQuery, { maxTerms: 120, excludeTerms: selfSet });
+    const contextTerms = contextOnlyQuery
+        ? extractWeightedTerms(contextOnlyQuery, { maxTerms: 60, excludeTerms: selfSet })
+            .filter((ct) => !primaryTerms.some((pt) => pt.term === ct.term))
+        : [];
+
+    const totalDocs = Math.max(1, list.length);
+    const dfMap = new Map();
+    const activePrimary = [];
+    for (const t of primaryTerms) {
+        let df = 0;
+        for (let i = 0; i < list.length; i++) {
+            if (list[i].includes(t.term)) df++;
+        }
+        if (df > 0) {
+            dfMap.set(t.term, df);
+            activePrimary.push(t);
+        }
     }
-    const inEvent = line => {
-        const text = stripCiteSuffix(line);
-        return eventFocus.records.includes(text) || topicHit(text);
+    const activeContext = [];
+    for (const t of contextTerms) {
+        let df = 0;
+        for (let i = 0; i < list.length; i++) {
+            if (list[i].includes(t.term)) df++;
+        }
+        if (df > 0) {
+            dfMap.set(t.term, df);
+            activeContext.push(t);
+        }
+    }
+    const computeIdf = (term) => {
+        const df = dfMap.get(term) || 0;
+        if (!df) return 0;
+        if (totalDocs >= 8 && df / totalDocs > 0.6) return 0.15;
+        return Math.log((totalDocs + 8) / (df + 4)) + 0.85;
     };
-    function keepLine(heading, line) {
-        if (/^\[已被F\d+取代\]/.test(line)) return false;
-        if (heading === '人际关系' && (eventFocus || (currentFloor && peers.length))) {
-            const target = line.match(/^\[\[([^\]|]+)/)?.[1];
-            if (target && peers.includes(target)) return true;
-            if (eventFocus) return !target && peers.some(n => line.startsWith(n));
-            const floor = extractBulletFloor(line);
-            return !floor || currentFloor - floor <= RECENT_CONTEXT_FLOORS || topicHit(stripCiteSuffix(line));
+
+    const floors = list.map((b) => {
+        const clean = stripCiteSuffix(b);
+        const m = clean.match(/[（(\[]F0*(\d+)[）)\]]/i);
+        return m ? Number(m[1]) : 0;
+    });
+    const maxFloor = floors.reduce((mx, f) => Math.max(mx, f), 0);
+
+    const scored = list.map((b, idx) => {
+        const clean = stripCiteSuffix(b);
+        const pinned = /\[置顶\]|📌/.test(clean);
+        const relTarget = heading === '人际关系' ? (clean.match(/^\[\[([^\]|#]+)/)?.[1]?.trim() || '') : '';
+        const directPeer = Boolean(relTarget && otherNameSet.has(relTarget));
+        let otherHits = 0;
+        for (const n of otherNames) {
+            if (clean.includes(n)) otherHits++;
         }
-        if (heading === '秘密' || heading === '认知边界') {
-            const floor = extractBulletFloor(line);
-            if (eventFocus) return inEvent(line);
-            if (floor && currentFloor - floor > RECENT_CONTEXT_FLOORS) return topicHit(stripCiteSuffix(line));
+
+        let primaryScore = 0;
+        const matched = [];
+        for (const t of activePrimary) {
+            if (!clean.includes(t.term)) continue;
+            if (matched.some((longer) => longer.includes(t.term))) continue;
+            const lenMul = t.len >= 4 ? 2.6 : (t.len === 3 ? 1.7 : 1.0);
+            primaryScore += computeIdf(t.term) * lenMul * (t.clauseWeight || 1);
+            matched.push(t.term);
         }
-        if (eventFocus && ['已知事实', '过往历程', '非事实记录', '未兑现约定'].includes(heading)) return inEvent(line);
-        return true;
+        let contextScore = 0;
+        for (const t of activeContext) {
+            if (!clean.includes(t.term)) continue;
+            contextScore += computeIdf(t.term) * (t.isPhrase ? 0.4 : 0.2);
+        }
+        contextScore = Math.min(primaryScore > 0 ? 0.4 : 1.8, contextScore);
+
+        const posRecency = list.length > 1 ? (idx / (list.length - 1)) : 1;
+        const floorRecency = maxFloor > 0 && floors[idx] > 0 ? (floors[idx] / maxFloor) : posRecency;
+        const recency = (posRecency * 0.4 + floorRecency * 0.6);
+
+        let score = recency * (primaryScore > 0 ? 0.5 : 1.2);
+        score += primaryScore + contextScore;
+        if (directPeer) score += 8.0;
+        else if (otherHits > 0) score += Math.min(3.6, otherHits * 1.6);
+        if (pinned) score += 12.0;
+
+        return { b, idx, pinned, directPeer, primaryScore, score };
+    });
+
+    // 确定各小节的保护保底项，绝不靠硬楼层一刀切误杀长期核心设定
+    const reserved = new Set();
+    for (const x of scored) {
+        if (x.pinned || x.directPeer) reserved.add(x.idx);
     }
-    return { topicHit, inEvent, keepLine };
+    if (heading === '秘密') {
+        if (list.length > 0) reserved.add(0); // 保留首条奠基秘密
+        if (list.length > 1) reserved.add(list.length - 1); // 保留最新秘密
+    } else if (heading === '认知边界') {
+        for (let i = Math.max(0, list.length - 2); i < list.length; i++) reserved.add(i);
+    } else if (heading === '过往历程') {
+        if (list.length > 0) reserved.add(list.length - 1);
+    }
+
+    const effectiveCap = Math.max(cap, Math.min(list.length, reserved.size));
+    const remainSlots = Math.max(0, effectiveCap - reserved.size);
+    const picked = [
+        ...scored.filter((x) => reserved.has(x.idx)),
+        ...scored
+            .filter((x) => !reserved.has(x.idx))
+            .sort((a, b) => (b.score - a.score) || (b.idx - a.idx))
+            .slice(0, remainSlots)
+    ].sort((a, b) => a.idx - b.idx);
+
+    return picked.map((x) => x.b);
 }
 
 export function preparePageForInjection(markdown, {
@@ -487,8 +588,6 @@ export function preparePageForInjection(markdown, {
     archiveMarkdown = '',
     excludeFactKeys = null,
     onFilter = null,
-    currentFloor = 0,
-    eventFocus = null,
     skipHistorySections = false,
     skipRedundantPromises = false,
     tokenBudgetOverride = 0,
@@ -526,13 +625,11 @@ export function preparePageForInjection(markdown, {
     if (fm.aliases?.length) metaBadges.push(`别名:${fm.aliases.join('/')}`);
     if (metaBadges.length) headerBits.push(`[${metaBadges.join(' | ')}]`);
 
-    const { topicHit, inEvent, keepLine } = pageRelevance(fm, eventFocus, focusNames, userQuery, currentFloor);
-    if (eventFocus) archiveBullets = archiveBullets.filter(inEvent);
     const sections = [];
     const summaryReason = povReason('summary', secretMode) || (isChar && skipHistorySections ? '共存模式跳过人物页摘要' : '');
     if (fm.summary && summaryReason) {
         onFilter?.(summaryReason);
-    } else if (fm.summary && (!eventFocus || (fm.category !== 'episode' && (!isChar || topicHit(fm.summary))))) {
+    } else if (fm.summary) {
         sections.push({ heading: '摘要', prefix: '', items: [{ content: '> 摘要：' + fm.summary, priority: 70 }] });
     }
 
@@ -546,22 +643,15 @@ export function preparePageForInjection(markdown, {
             continue;
         }
 
-        if (eventFocus && fm.category === 'episode') {
-            if (heading === '关键事件索引') {
-                body = [...eventFocus.lines].join('\n');
-            } else if (heading === '客观剧情摘要') {
-                body = selectEventSummary(body, eventFocus);
-                if (!body) continue;
-            } else continue;
-        }
-        if (isChar && (eventFocus ? EVENT_SECTIONS : CONTEXT_SECTIONS).has(heading)) {
+        // 明确标记为已被取代的历史记录保留在 Wiki 中，但不作为当前有效现状注入。
+        if (isChar && heading === '过往历程') {
             const original = parseSectionBullets(body);
-            const selected = original.filter(line => keepLine(heading, line));
-            if (selected.length < original.length) {
-                onFilter?.(heading + '：已按主题、记录楼层或取代标记筛选');
-                body = selected.map(line => '- ' + line).join('\n');
+            const active = original.filter(line => !/^\[已被F\d+取代\]/.test(line));
+            if (active.length < original.length) {
+                onFilter?.('过往历程：已跳过标记为被取代的旧记录');
+                body = active.map(line => '- ' + line).join('\n');
             }
-            if (!body && !(heading === '已知事实' && archiveBullets.length)) continue;
+            if (!body) continue;
         }
         const order = classifyPrunableOrder(heading);
         const core = order === 0;
@@ -589,8 +679,25 @@ export function preparePageForInjection(markdown, {
             if (heading === '非事实记录') prefix += '\n[非客观事实：梦境/臆想/谎言/传言，严禁当作真实发生过的事件引用]';
             if (isChar && heading === '未兑现约定') prefix += '（尚未兑现的承诺与小约定）';
             const bullets = core ? [] : parseSectionBullets(body);
-            const texts = bullets.length >= (heading === '未兑现约定' ? 3 : 2)
-                ? bullets.map(b => '- ' + stripCiteSuffix(b))
+            const sectionLimits = isChar ? CHAR_SECTION_ITEM_LIMITS[tierCfg?.tier || 'major'] : null;
+            const softLimit = sectionLimits?.[heading] || 0;
+            let chosenBullets = bullets;
+            if (softLimit > 0 && bullets.length > softLimit) {
+                chosenBullets = selectSectionBulletsForInjection(bullets, {
+                    heading,
+                    maxItems: softLimit,
+                    userQuery,
+                    factQuery,
+                    focusNames,
+                    selfNames: [fm.title, ...(fm.aliases || [])]
+                });
+                if (chosenBullets.length < bullets.length) {
+                    const totalSec = bullets.length;
+                    countLabel = count => '\n（共 ' + totalSec + ' 条，已按相关性精选 ' + count + ' 条）';
+                }
+            }
+            const texts = chosenBullets.length >= (heading === '未兑现约定' ? 3 : 2)
+                ? chosenBullets.map(b => '- ' + stripCiteSuffix(b))
                 : stripCiteSuffix(body).split(/\n(?=[-*] )/).filter(Boolean);
             items = texts.map(content => ({ content, core, priority,
                 dedupKey: heading === '关键事件索引' ? normalizeFactDedupKey(content.replace(/^- /, '')) : '' }));

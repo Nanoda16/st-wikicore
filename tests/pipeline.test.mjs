@@ -5012,6 +5012,55 @@ async function run() {
         console.log('[Phase3-Timeline] orthogonal flashback/parallel split + story_time clustering + timeline organizer pass tests passed');
     }
 
+    // 25. 客观事件共同参与者写路径分发 + 已取代记录不作为有效现状注入
+    {
+        const summary = '白舟与苏黎在冬至一同乘渡船并交换礼物。';
+        const rawRelPath = 'raw/chats/f0021-0040.md';
+        const res = await mergeChangeset({
+            currentFiles: {},
+            rawRelPath,
+            floorRange: [21, 40],
+            rawMarkdown: `[F31] ${summary}`,
+            changeset: {
+                batch_id: 'F0021-F0040',
+                story_time: {},
+                locations: [],
+                active_cast: ['旁白角色'],
+                episode_summary: summary,
+                events: [{
+                    floor: 31,
+                    reality: 'fact',
+                    temporal: 'present',
+                    actors: ['白舟', '苏黎'],
+                    witnesses: [],
+                    summary,
+                    importance: 4
+                }],
+                entity_ops: [],
+                new_entities: [],
+                foreshadowing_ops: [],
+                conflicts: []
+            },
+            settings: {}
+        });
+        for (const name of ['白舟', '苏黎']) {
+            const page = res.nextFiles[`wiki/characters/${name}.md`] || '';
+            assert.ok(page.includes(summary), `共同当事人 ${name} 人物页必须写入客观事件`);
+            assert.match(page, /cite:raw\/chats\/f0021-0040\.md#F0031/);
+        }
+        assert.ok(!res.nextFiles['wiki/characters/旁白角色.md']?.includes(summary), '仅在批末在场名单中的角色不得凭空获得未参与事件');
+
+        const supersededMd = [
+            '---', 'title: 白舟', 'category: character', '---',
+            '## 过往历程',
+            '- [已被F230取代] [F8] 原先住在北岸',
+            '- [F12][过往回忆·三年前] 曾在南港学艺'
+        ].join('\n');
+        const renderedSuperseded = renderPageForInjection(supersededMd, { userQuery: '今天出发' });
+        assert.ok(!renderedSuperseded.includes('原先住在北岸'), '已明确标记为被取代的记录不得作为当前现状注入');
+        assert.ok(renderedSuperseded.includes('曾在南港学艺'), '正常过往历程记录应保留');
+    }
+
     vaultManager.dispose();
     console.log('[M2] ALL PIPELINE & ANTI-HALLUCINATION TESTS PASSED ✓');
 }

@@ -614,7 +614,7 @@ export async function mergeChangeset({
                 riskSignals.push({
                     kind: 'secretChanged',
                     entity: entry.name,
-                    detail: `${entry.name} 新增或变更核心秘密：${op.value.slice(0, 60)}`
+                    detail: `${entry.name} 新增或变更核心秘密：${op.value.slice(0, 140)}`
                 });
             }
         } else if (op.op === 'reveal_secret') {
@@ -630,7 +630,7 @@ export async function mergeChangeset({
                 riskSignals.push({
                     kind: 'secretChanged',
                     entity: entry.name,
-                    detail: `${entry.name} 秘密已曝光核销：${query.slice(0, 60)}`
+                    detail: `${entry.name} 秘密已曝光核销：${query.slice(0, 140)}`
                 });
             }
         } else if (op.op === 'add_promise') {
@@ -843,6 +843,56 @@ export async function mergeChangeset({
     // 新建本幕摘要页 wiki/episodes/ep-XXXX-YYYY.md
     const epRelPath = `wiki/episodes/ep-${padFloor(floorRange[0])}-${padFloor(floorRange[1])}.md`;
     const epBatchId = makeBatchId(floorRange[0], floorRange[1]);
+    const activeCastResolved = [];
+    for (const c of changeset.active_cast || []) {
+        const name = resolveName(c);
+        if (name && !isBlacklisted(name) && !activeCastResolved.includes(name)) activeCastResolved.push(name);
+    }
+    // 汇总本幕实际参与事件的所有当事人与见证人，补齐批末离场角色的双链，使图谱一跳能天然连通事件与当事人
+    const involvedCharLinks = [...activeCastResolved];
+    for (const ev of normalizedEvents) {
+        for (const who of [...(ev.actors || []), ...(ev.witnesses || [])]) {
+            const name = resolveName(who);
+            if (name && !isBlacklisted(name) && !involvedCharLinks.includes(name)) involvedCharLinks.push(name);
+        }
+    }
+    const locationLinkSet = new Set();
+    const epLocationsText = (changeset.locations || []).map((l) => {
+        const normLoc = resolveName(l, 'location');
+        if (pageIdToPath.has(normalizePageId(normLoc))) {
+            locationLinkSet.add(normLoc);
+            return `[[${normLoc}]]`;
+        }
+        return l;
+    }).join('、') || '未记录';
+    const relatedEntityLinks = [];
+    for (const op of changeset.entity_ops || []) {
+        const cat = op.category || '';
+        if (!cat || cat === 'character' || cat === 'location') continue;
+        const name = resolveName(op.entity, cat);
+        if (name && pageIdToPath.has(normalizePageId(name)) && !locationLinkSet.has(name) && !relatedEntityLinks.includes(name)) {
+            relatedEntityLinks.push(name);
+        }
+    }
+    for (const ne of changeset.new_entities || []) {
+        const cat = ne.category || '';
+        if (!cat || cat === 'character' || cat === 'location') continue;
+        const name = resolveName(ne.name, cat);
+        if (name && pageIdToPath.has(normalizePageId(name)) && !locationLinkSet.has(name) && !relatedEntityLinks.includes(name)) {
+            relatedEntityLinks.push(name);
+        }
+    }
+    const epOverviewBullets = [
+        `时间跨度：${changeset.story_time?.start || '?'} → ${changeset.story_time?.end || '?'}`,
+        `涉及地点：${epLocationsText}`,
+        `在场角色：${activeCastResolved.map((c) => `[[${c}]]`).join('、') || '未记录'}`
+    ];
+    if (involvedCharLinks.length > activeCastResolved.length) {
+        epOverviewBullets.push(`涉及角色：${involvedCharLinks.map((c) => `[[${c}]]`).join('、')}`);
+    }
+    if (relatedEntityLinks.length > 0) {
+        epOverviewBullets.push(`关联实体：${relatedEntityLinks.map((e) => `[[${e}]]`).join('、')}`);
+    }
     const epMd = serializePageMarkdown({
         frontmatter: {
             title: `幕摘要 ${epBatchId}`,
@@ -858,14 +908,7 @@ export async function mergeChangeset({
             {
                 heading: '本幕概况',
                 locked: false,
-                content: formatSectionBullets([
-                    `时间跨度：${changeset.story_time?.start || '?'} → ${changeset.story_time?.end || '?'}`,
-                    `涉及地点：${(changeset.locations || []).map((l) => {
-                        const normLoc = resolveName(l, 'location');
-                        return pageIdToPath.has(normalizePageId(normLoc)) ? `[[${normLoc}]]` : l;
-                    }).join('、') || '未记录'}`,
-                    `在场角色：${(changeset.active_cast || []).map((c) => `[[${resolveName(c)}]]`).join('、') || '未记录'}`
-                ])
+                content: formatSectionBullets(epOverviewBullets)
             },
             {
                 heading: '客观剧情摘要',

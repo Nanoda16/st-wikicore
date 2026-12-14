@@ -1,4 +1,3 @@
-import { findEventFocus } from './event-focus.js';
 import { excludedCategories, povReason } from '../engine/injection-policy.js';
 // 前台只读检索管线与阶梯式原文窗口裁剪拦截器（零修改原始 chat，最大化 Prompt Cache 命中）
 
@@ -35,6 +34,41 @@ function extractEndpointHost(rawUrl = '', fallbackHost = '') {
     } catch {
         return s.replace(/^https?:\/\//i, '').split('/')[0].toLowerCase() || fallbackHost;
     }
+}
+
+const LEXICAL_FUNC_SPLIT_RE = /[的了着过吗呢吧啊呀么是在有和跟把被让给这那我你他她它都还也就又才只很太几多什哪怎别向与为替谁]/;
+const LEXICAL_STOP_WORDS = new Set([
+    '我们', '你们', '他们', '她们', '自己', '这里', '那里', '这个', '那个', '什么', '怎么', '为什么',
+    '一些', '一下', '一起', '已经', '现在', '刚才', '今天', '昨天', '明天', '以前', '之后', '时候',
+    '因为', '所以', '但是', '不过', '如果', '虽然', '还是', '或者', '而且', '然后', '接着', '就是',
+    '不是', '没有', '可以', '应该', '需要', '想要', '知道', '觉得', '看到', '看见', '看着', '听到',
+    '听见', '告诉', '说道', '回答', '笑着', '轻轻', '微微', '慢慢', '突然', '忽然', '不由得'
+]);
+
+// 通用中文检索词提纯：仅剥离高频语法虚词与标点，保留本轮点名实体与实词短语，防止长 RP 消息中的口语虚词淹没 WASM BM25 信号
+function distillLexicalQuery(rawQuery, directAliasHits = []) {
+    const raw = String(rawQuery || '').trim();
+    if (!raw) return '';
+    let remainder = raw;
+    const preserved = [];
+    const aliasTerms = directAliasHits
+        .flatMap((h) => [h.canonicalTitle, ...(h.matchedTerms || [])])
+        .filter(Boolean)
+        .sort((a, b) => b.length - a.length);
+    for (const term of aliasTerms) {
+        if (remainder.includes(term)) {
+            if (!preserved.includes(term)) preserved.push(term);
+            remainder = remainder.replaceAll(term, ' ');
+        }
+    }
+    const contentSegs = remainder
+        .replace(/[^\u4e00-\u9fa5a-zA-Z0-9]+/g, ' ')
+        .split(/\s+/)
+        .flatMap((seg) => seg.split(LEXICAL_FUNC_SPLIT_RE))
+        .map((s) => s.trim())
+        .filter((s) => s.length >= 2 && !LEXICAL_STOP_WORDS.has(s));
+    const combined = [...new Set([...preserved, ...contentSegs])].join(' ').trim();
+    return combined.length >= 2 ? combined : raw;
 }
 
 export function isSameApiEndpointHost(decisionCfg = null, embCfg = null) {
@@ -109,7 +143,6 @@ export class ReadPipeline {
         this.lastInspection = null;
         this._stageListener = typeof onStage === 'function' ? onStage : null;
         this._aliasCacheKey = '';
-        this._episodeExcludedCategories = [];
         this._metaCacheKey = '';
         this._metaCache = null;
     }
@@ -139,7 +172,6 @@ export class ReadPipeline {
         }
         const pagesList = main ? main.listPages() : [];
         this.aliasMatcher.rebuild(pagesList, canonicalAliases);
-        this._episodeExcludedCategories = [...new Set(pagesList.map(p => p.category))].filter(category => category && category !== 'episode');
         this._aliasCacheKey = cacheKey;
     }
 
@@ -304,9 +336,12 @@ export class ReadPipeline {
                 addCandidate(h.page_id, tier, reasonBuilder(h), h.fused_score);
             }
         };
-        // 优先用本轮 userQuery 单独跑一次极快 WASM 检索（<0.5ms），避免上一楼长回复冲淡当前话题；再用 combinedQuery 进 Tier 4 补位
-        if (userQuery) {
-            const userSearchRes = main.search(userQuery, topK * 2, {
+        // 优先用本轮去噪后的 userQuery 单独跑一次极快 WASM 检索（<0.5ms），避免长句口语虚词和上一楼长回复冲淡当前话题；再用 combinedQuery 进 Tier 4 补位
+        let bestLocalEpisodeId = '';
+        let bestLocalEpisodeBm25 = 0;
+        const distilledUserQuery = distillLexicalQuery(userQuery, directAliasHits);
+        if (distilledUserQuery) {
+            const userSearchRes = main.search(distilledUserQuery, Math.max(topK * 3, 12), {
                 exclude_categories: wasmExcludeCategories
             });
             initialWasmHits = userSearchRes.hits || [];
@@ -315,6 +350,53 @@ export class ReadPipeline {
                     ? `图一跳扩展(${h.graph_boost.toFixed(3)})`
                     : `本轮混合检索(BM25:${h.bm25_score.toFixed(2)} / 图:${h.graph_boost.toFixed(3)})`
             ), 3);
+
+            // 通用检索显著度晋升：结合头部比例与背景基线尖峰比（Peak-to-Baseline），
+            // 仅将显著高出本轮背景噪声的头部词法命中晋升 Tier 2 与在场角色公平竞争；日常泛句分布平坦时零误晋升。
+            const positiveBm25 = initialWasmHits.map((h) => Number(h.bm25_score || 0)).filter((v) => v > 0).sort((a, b) => b - a);
+            const topOverallBm25 = positiveBm25[0] || 0;
+            const bgBm25 = positiveBm25.length >= 6 ? positiveBm25[Math.min(7, positiveBm25.length - 1)] : 0;
+            const episodeBm25Floor = retrospectiveQuery
+                ? Math.max(2.0, topOverallBm25 * 0.40, bgBm25 * 1.12)
+                : Math.max(3.5, topOverallBm25 * 0.55, bgBm25 * 1.18);
+            const entityBm25Floor = Math.max(3.0, topOverallBm25 * 0.55, bgBm25 * 1.18);
+
+            const lexicalEntityHits = [];
+            for (const h of initialWasmHits) {
+                if (!(h.bm25_score > 0)) continue;
+                const hitMeta = main.getPage(h.page_id);
+                if (!hitMeta?.found || skipPage(hitMeta.category)) continue;
+                if (hitMeta.category === 'episode') {
+                    if (injectEpisodeSummaries && h.bm25_score >= episodeBm25Floor && h.bm25_score > bestLocalEpisodeBm25) {
+                        bestLocalEpisodeId = hitMeta.page_id;
+                        bestLocalEpisodeBm25 = h.bm25_score;
+                    }
+                    continue;
+                }
+                if (hitMeta.category === 'arc' || hitMeta.category === '_meta') continue;
+                let targetId = hitMeta.page_id;
+                if (hitMeta.category === 'archive' && String(hitMeta.rel_path || '').endsWith('-archive.md')) {
+                    const parentRel = hitMeta.rel_path.replace(/-archive\.md$/, '.md');
+                    const parentPage = main.listPages().find((p) => (p.relPath || p.rel_path) === parentRel);
+                    if (!parentPage) continue;
+                    targetId = parentPage.id || parentPage.page_id;
+                }
+                lexicalEntityHits.push({ pageId: targetId, bm25: h.bm25_score });
+            }
+            if (topOverallBm25 >= entityBm25Floor) {
+                let promotedLexical = 0;
+                const promotedIds = new Set();
+                for (const item of lexicalEntityHits.sort((a, b) => b.bm25 - a.bm25)) {
+                    if (promotedLexical >= 2) break;
+                    if (promotedIds.has(item.pageId)) continue;
+                    if (item.bm25 < entityBm25Floor) continue;
+                    const ratio = Math.min(1, item.bm25 / topOverallBm25);
+                    const boostedScore = 0.91 + 0.06 * ratio;
+                    addCandidate(item.pageId, 2, `本轮强检索(BM25:${item.bm25.toFixed(2)})`, boostedScore);
+                    promotedIds.add(item.pageId);
+                    promotedLexical += 1;
+                }
+            }
         }
         if (combinedQuery && combinedQuery !== userQuery) {
             const searchRes = main.search(combinedQuery, topK * 2, {
@@ -480,60 +562,62 @@ export class ReadPipeline {
             }
         }
 
-        let eventFocus = null;
-        if (injectEpisodeSummaries && directAliasHits.length && head?.tree && this.vcs.readTreePaths) {
-            try {
-                eventFocus = await findEventFocus({
-                    searchEpisodes: query => main.search(query, 3, {
-                        exclude_categories: this._episodeExcludedCategories
-                    }).hits || [],
-                    direct: directAliasHits, main, matcher: this.aliasMatcher,
-                    read: paths => this.vcs.readTreePaths(head.tree, paths),
-                    currentFloor: currentFloorEst, retrospective: retrospectiveQuery, query: userQuery
-                });
-            } catch { onFilter('历史事件索引不可用，保留常规召回'); }
+        // 统一幕摘要补位目标：外接高置信语义幕优先，其次本地 WASM 高分词法幕；
+        // 若该幕在图谱中通过 [[WikiLink]] 关联了本轮已有检索正分的人物，按本轮检索得分降序顺带做一次零读盘图谱一跳加权。
+        const spotlightEpisodeId = bestRetroEpisodeId || bestLocalEpisodeId;
+        const spotlightEpisodeReason = bestRetroEpisodeId
+            ? `回忆幕摘要补位(${bestRetroEpisodeSim.toFixed(2)})`
+            : (bestLocalEpisodeId ? `本轮幕摘要补位(BM25:${bestLocalEpisodeBm25.toFixed(2)})` : '');
+        if (spotlightEpisodeId && injectEpisodeSummaries) {
+            const epMeta = main.getPage(spotlightEpisodeId);
+            const linkedIds = Array.isArray(epMeta?.out_links) ? epMeta.out_links : [];
+            if (linkedIds.length > 0 && initialWasmHits.length > 0) {
+                const hitScoreMap = new Map(initialWasmHits.map((h) => [h.page_id, h]));
+                const rankedLinked = linkedIds
+                    .map((linkedId) => {
+                        const h = hitScoreMap.get(linkedId);
+                        if (!h || !(h.bm25_score > 0 || h.graph_boost > 0)) return null;
+                        const lm = main.getPage(linkedId);
+                        if (!lm?.found || lm.category !== 'character') return null;
+                        return { linkedId, bm25: Number(h.bm25_score || 0), fused: Number(h.fused_score || 0) };
+                    })
+                    .filter(Boolean)
+                    .sort((a, b) => (b.bm25 - a.bm25) || (b.fused - a.fused));
+                let graphLinkedPromoted = 0;
+                for (const item of rankedLinked) {
+                    if (graphLinkedPromoted >= 2) break;
+                    const existing = candidateMap.get(item.linkedId);
+                    const alreadyHigh = existing && (existing.priorityTier === 1 || (existing.priorityTier === 2 && existing.score > 0.90));
+                    addCandidate(item.linkedId, 2, '幕图谱关联人物', 0.915);
+                    if (!alreadyHigh) graphLinkedPromoted += 1;
+                }
+            }
         }
-        if (eventFocus) {
-            const reason = '同一历史事件 ' + [...eventFocus.floors].map(f => 'F' + f).join('、');
-            for (const actor of eventFocus.actors) addCandidate(actor.pageId, 1, reason, 0.88);
-            addCandidate(eventFocus.episode, 2, reason, 0.9);
-            onFilter('本轮检索到历史事件，已为幕摘要和相关人物补位');
-        }
+
         // 按 4 档优先级阶梯排序并截取 topK：
-        // Tier 1 本轮显式目标/决策指名/高分向量 > Tier 2 当前在场/近楼别名/决策改写 > Tier 3 本轮检索补位 > Tier 4 近楼上下文弱补位
+        // Tier 1 本轮显式目标/决策指名/高分向量 > Tier 2 本轮强检索/当前在场/近楼别名/决策改写 > Tier 3 本轮检索补位 > Tier 4 近楼上下文弱补位
         // 同档内以真实相关性分数为主，不再允许非在场 core 角色凭 charTierRank 压死在场 major/minor 角色或精准命中的设定页；
         // 仅在分数接近时以 charTierRank 作为温和决胜。
         this._emitStage(onStage, 'assemble', { candidateCount: candidateMap.size });
-        const mentions = new Map(eventFocus?.actors.map(a => [a.pageId, a.mentions]));
         const ordered = Array.from(candidateMap.values())
-            .filter(c => c.pageId !== eventFocus?.episode)
             .sort((a, b) => {
-                if (eventFocus) {
-                    const direct = Number(directHitIds.has(b.pageId)) - Number(directHitIds.has(a.pageId));
-                    const historical = (mentions.get(b.pageId) || 0) - (mentions.get(a.pageId) || 0);
-                    if (direct || historical) return direct || historical;
-                }
                 if (a.priorityTier !== b.priorityTier) return a.priorityTier - b.priorityTier;
                 if (Math.abs(b.score - a.score) > 0.015) return b.score - a.score;
                 if (a.priorityTier > 1 && a.charTierRank !== b.charTierRank) return a.charTierRank - b.charTierRank;
                 if (b.score !== a.score) return b.score - a.score;
                 return a.pageId.localeCompare(b.pageId);
             }).slice(0, topK);
-        if (eventFocus) {
-            const episode = candidateMap.get(eventFocus.episode);
-            if (episode && !ordered.includes(episode)) ordered.push(episode);
-        }
-        // 回忆过往或高置信语义命中幕摘要时，为最高分 episode 保留 1 个不挤占核心角色的专属补位槽
-        if (!eventFocus && bestRetroEpisodeId && !ordered.some((c) => c.pageId === bestRetroEpisodeId)) {
-            const epCand = candidateMap.get(bestRetroEpisodeId);
+        // 完整模式下命中高相关幕摘要时，为最高分 episode 保留 1 个不挤占核心角色的专属补位槽
+        if (spotlightEpisodeId && !ordered.some((c) => c.pageId === spotlightEpisodeId)) {
+            const epCand = candidateMap.get(spotlightEpisodeId);
             if (epCand) {
-                epCand.reasons.push(`回忆幕摘要补位(${bestRetroEpisodeSim.toFixed(2)})`);
+                epCand.reasons.push(spotlightEpisodeReason);
                 ordered.push(epCand);
             }
         }
 
         // 焦点人物集合：若本轮用户已直接点名特定角色，则以本轮点名对象为主（避免上一楼离场角色把无关旧事顶上高分）
-        const focusNames = eventFocus ? eventFocus.names : directAliasHits.length > 0
+        const focusNames = directAliasHits.length > 0
             ? directAliasHits.map((h) => h.canonicalTitle || h.pageId).filter(Boolean)
             : [
                 ...aliasHits.map((h) => h.canonicalTitle || h.pageId),
@@ -564,8 +648,6 @@ export class ReadPipeline {
                 : '';
             const archiveMd = archiveRel ? (selectedFiles[archiveRel] || '') : '';
             const isDirectFocus = directHitIds.has(cand.pageId);
-            const pageEvent = cand.pageId === eventFocus?.episode || mentions.has(cand.pageId) || isDirectFocus
-                ? eventFocus : null;
             const baseCharBudget = cand.charTokenBudget || 1600;
             const tokenBudgetOverride = (!characterStateOnly && cand.category === 'character' && isDirectFocus && retrospectiveQuery)
                 ? Math.max(baseCharBudget, Math.min(Math.round(recallBudgetTotal * 0.7), Math.max(baseCharBudget, 4200)))
@@ -576,9 +658,7 @@ export class ReadPipeline {
                 characterTiers: inj.characterTiers,
                 isPresentInScene: presentSet.has(cand.pageId),
                 userQuery,
-                factQuery: pageEvent ? userQuery : combinedQuery,
-                currentFloor: currentFloorEst,
-                eventFocus: pageEvent,
+                factQuery: combinedQuery,
                 focusNames,
                 archiveMarkdown: archiveMd,
                 onFilter,

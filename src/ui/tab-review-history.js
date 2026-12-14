@@ -215,11 +215,14 @@ export function createReviewHistoryTab(app) {
         for (const rev of sortedReviews) {
             const box = document.createElement('div');
             box.className = 'wc-section-block';
+            const reasonsHtml = (rev.reasons || []).length > 0
+                ? `<div class="wc-review-reasons">${(rev.reasons || []).map((r) => `<div class="wc-review-reason">${esc(r)}</div>`).join('')}</div>`
+                : '';
             box.innerHTML = `
                 <div class="wc-section-head">
-                    <div>
+                    <div class="wc-review-head-meta">
                         <strong class="wc-mono">${esc(rev.batchId)}</strong>
-                        <span class="wc-tag wc-tag-warn" style="margin-left:6px;">${esc((rev.reasons || []).join('；'))}</span>
+                        ${reasonsHtml}
                     </div>
                     <div class="wc-row">
                         <button type="button" class="wc-btn wc-btn-sm wc-btn-primary" data-approve="${esc(rev.id)}">合入已勾选变更</button>

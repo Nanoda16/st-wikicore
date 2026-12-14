@@ -51,9 +51,97 @@ function escapeRegExp(s) {
     return String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+const SKIP_TIME_EXTRACT_TAG_RE = /^(?:think|thought|reasoning|cot|comment|style|script)/i;
+const TIME_KEY_ORDER = ['date', 'year', 'month', 'day', 'day_count', 'weekday', 'week', 'time', 'period'];
+const TIME_KEY_ALIASES = new Map([
+    ['date', 'date'], ['日期', 'date'], ['年月日', 'date'], ['纪年', 'date'],
+    ['year', 'year'], ['年份', 'year'], ['month', 'month'], ['月份', 'month'],
+    ['day', 'day'], ['天数', 'day_count'], ['第几天', 'day_count'], ['day_count', 'day_count'],
+    ['weekday', 'weekday'], ['星期', 'weekday'], ['周几', 'weekday'], ['week', 'week'],
+    ['time', 'time'], ['时间', 'time'], ['时刻', 'time'], ['clock', 'time'],
+    ['period', 'period'], ['时段', 'period']
+]);
+const NATURAL_TIME_LINE_RE = /(?:\d{2,4}年\s*\d{1,2}月(?:\s*\d{1,2}[日号])?|\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|第[0-9一二三四五六七八九十百]+[天日])|(?:\b(?:[01]?\d|2[0-3]):[0-5]\d\b)/;
+
+function parseTimeFromMetadataBlock(blockText) {
+    const clean = String(blockText || '')
+        .replace(/<[^>]+>/g, '\n')
+        .replace(/\r/g, '\n')
+        .trim();
+    if (!clean) return '';
+
+    // 1. 优先识别通用键值对格式（如 date=... | weekday=... | time=... 或 日期：... 时间：...）
+    const fields = new Map();
+    const segments = clean.split(/[\n|｜;；]+/).map((x) => x.trim()).filter(Boolean);
+    for (const seg of segments) {
+        const kv = seg.match(/^([a-zA-Z_\u4e00-\u9fa5]{1,12})\s*[:=：]\s*(.+)$/);
+        if (!kv) continue;
+        const normKey = TIME_KEY_ALIASES.get(kv[1].trim().toLowerCase());
+        if (!normKey) continue;
+        const val = kv[2].trim().replace(/^["'「『]|["'」』]$/g, '').replace(/\s+/g, ' ');
+        if (!val || val.length > 40 || /[{};<>]/.test(val)) continue;
+        if (!fields.has(normKey)) fields.set(normKey, val);
+    }
+    if (fields.size > 0) {
+        const ordered = [];
+        for (const key of TIME_KEY_ORDER) {
+            const val = fields.get(key);
+            if (val && !ordered.includes(val)) ordered.push(val);
+        }
+        const joined = ordered.join(' ').trim();
+        if (joined && joined.length <= 80) return joined;
+    }
+
+    // 2. 回退匹配无键名的自然时间行（例如状态栏单行写出“2026年5月3日 周一 08:30”）
+    for (const seg of segments) {
+        if (seg.length < 4 || seg.length > 64) continue;
+        if (/[{};<>]|https?:\/\/|JSONPatch/i.test(seg)) continue;
+        if (NATURAL_TIME_LINE_RE.test(seg)) {
+            return seg.replace(/^[-*•·\s]+/, '').replace(/\s+/g, ' ').trim();
+        }
+    }
+    return '';
+}
+
+// 在清洗 HTML 注释与自定义状态栏标签之前，通用抽取其中包含的剧情时间元数据，兼容各类时间/状态栏插件
+export function extractExternalTimeMarkers(rawText, stripTags = DEFAULT_STRIP_TAGS) {
+    const s = String(rawText || '');
+    if (!s) return [];
+    const candidates = [];
+    const pushMarker = (text) => {
+        const parsed = parseTimeFromMetadataBlock(text);
+        if (parsed && !candidates.includes(parsed)) candidates.push(parsed);
+    };
+
+    // 扫描 HTML 注释块
+    for (const m of s.matchAll(/<!--([\s\S]*?)-->/g)) {
+        if (candidates.length >= 2) break;
+        pushMarker(m[1]);
+    }
+
+    // 扫描即将被剥离的非思考类自定义标签块（如 <status> 等），严格排除思考链与点评标签
+    const tags = Array.isArray(stripTags) && stripTags.length > 0 ? stripTags : DEFAULT_STRIP_TAGS;
+    for (const rawTag of tags) {
+        if (candidates.length >= 2) break;
+        const clean = String(rawTag || '').trim().replace(/^<\/?|\/?>$/g, '');
+        if (!clean || SKIP_TIME_EXTRACT_TAG_RE.test(clean)) continue;
+        const pattern = clean.endsWith('*')
+            ? `${escapeRegExp(clean.slice(0, -1))}[a-zA-Z0-9_-]*`
+            : escapeRegExp(clean);
+        const pairRe = new RegExp(`<(${pattern})\\b[^>]*>([\\s\\S]*?)<\\/\\1>`, 'gi');
+        for (const m of s.matchAll(pairRe)) {
+            if (candidates.length >= 2) break;
+            pushMarker(m[2]);
+        }
+    }
+    return candidates;
+}
+
 // 清洗酒馆 RP 单楼中的自定义闭合标签（如 <think_nya>、<UpdateVariable>、<comment>）、<style>/<script> 与冗余 HTML 标记
 export function sanitizeRpMessageForCompile(rawText, { maxCharsPerFloor = 3600, stripTags = DEFAULT_STRIP_TAGS } = {}) {
-    let s = String(rawText || '');
+    const raw = String(rawText || '');
+    const externalTimeMarkers = extractExternalTimeMarkers(raw, stripTags);
+    let s = raw;
     // 1. 始终剥离样式表、脚本与 HTML 注释
     s = s.replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '');
     s = s.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '');
@@ -76,7 +164,7 @@ export function sanitizeRpMessageForCompile(rawText, { maxCharsPerFloor = 3600, 
             s = s.replace(unclosedRe, '');
         }
         // 再剥离自闭合标签，如 <StatusPlaceHolderImpl/>
-        const selfCloseRe = new RegExp(`<${pattern}\\b[^>]*\\/?>`, 'gi');
+        const selfCloseRe = new RegExp(`<(${pattern})\\b[^>]*\\/?>`, 'gi');
         s = s.replace(selfCloseRe, '');
     }
 
@@ -86,6 +174,13 @@ export function sanitizeRpMessageForCompile(rawText, { maxCharsPerFloor = 3600, 
 
     // 4. 清理多余空白与空行
     s = s.replace(/[ \t]{2,}/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+    if (externalTimeMarkers.length > 0) {
+        const freshMarkers = externalTimeMarkers.filter((mk) => !s.includes(mk));
+        if (freshMarkers.length > 0) {
+            const prefix = `[外部时间标记：${freshMarkers.join(' | ')}]`;
+            s = s ? `${prefix}\n${s}` : prefix;
+        }
+    }
     if (s.length > maxCharsPerFloor) {
         const head = Math.floor(maxCharsPerFloor * 0.65);
         const tail = maxCharsPerFloor - head;
@@ -221,7 +316,7 @@ export function buildExtractionMessages({ rawBatch, batchId, entityIndex, settin
         '楼层标题中的用户输入和模型回复仅表示消息来源。只按正文识别人物及其身份，不把来源标签当作人物，不猜测尚未揭示的设定。',
         '严格返回单个合法 JSON 对象，不输出解释文字或多余围栏；若前置指令触发思考过程，最终 JSON 必须完整放入 <wikicore_json>...</wikicore_json> 标签内。',
         '字段约束：\n1. set_status 只允许 alive / dead / missing / sealed，禁止写入剧情句子。\n2. set_state 的 field 固定选用 状态 / 身体状况 / 所在地 / 目标 / 进度，只记本批结束时仍持续成立的状态，不记一次性瞬时动作。\n3. set_relation 对照实体简表，关系明显深化或改变时更新为本批结束时的真实关系。\n4. 角色定下新承诺发 add_promise，可标 scope 为 immediate（日常短期）/ arc（篇章目标）/ long_term（全书主线）；对照【当前未回收伏笔与本批待核查约定】在 loop_audit 中逐项按原 id 表态：仍有效填 keep，有推进填 progressed，已兑现或已揭晓填 resolved，因剧情转向作废失效填 expired；也可通过 resolve_promise 或 foreshadowing_ops 的 resolve / expire 及时核销。\n5. 角色新隐藏的心事或暗中行动发 add_secret；对照实体简表中「当前秘密」，若旧秘密在本批已被揭穿、当事方主动坦白或公开，必须发 reveal_secret 并在 value 填入该旧秘密的核心关键词，系统会自动将其核销并转入已知事实。\n6. 当人物旧伤痊愈、阵营转变或长期状态被新事实彻底推翻时，可发 supersede_fact 标出被取代的旧事实关键词，避免新旧状态共存冲突。\n7. 不为无名群体或一次性路人建 new_entities。\n8. 所有 floor 填原文标题中的绝对楼层号，禁止填批内相对序号。',
-        '按场景记录可独立核对的人物互动。即使玩家角色缺席，也要把有意义的对话、共同经历和关系转折写成独立事件。共同动作的双方均填 actors，摘要写明双方姓名、动作和结果。只旁观的人填 witnesses。幕摘要中的关键人物互动也需有对应的 events 条目及来源楼层。',
+        '按场景记录可独立核对的人物互动。即使玩家角色缺席，也要把有意义的对话、共同经历和关系转折写成独立事件。共同动作的双方均填 actors，摘要写明双方姓名、动作和结果。只旁观的人填 witnesses。幕摘要中的关键人物互动也需有对应的 events 条目及来源楼层。若楼层正文顶部带有 [外部时间标记：...]，视为该楼剧情时间锚点，优先用于填写 story_time 与事件时间坐标。',
         '底层 JSON Schema 契约：',
         LOCKED_EXTRACTION_SCHEMA
     ].join('\n\n');

@@ -908,6 +908,35 @@ dialog.wc-workspace input[type="range"].wc-range:focus-visible::-webkit-slider-t
     color: var(--wc-danger);
 }
 
+.wc-review-head-meta {
+    flex: 1 1 220px;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.wc-review-reasons {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+    max-width: 100%;
+}
+
+.wc-review-reason {
+    padding: 5px 10px;
+    border-radius: 8px;
+    background: var(--wc-warn-bg);
+    color: var(--wc-warn);
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1.5;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+}
+
 .wc-chip-bar {
     display: flex;
     flex-wrap: wrap;

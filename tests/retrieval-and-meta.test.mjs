@@ -162,21 +162,25 @@ test('人物列表小节按统一相关性精选，不靠 80 楼一刀切误杀�
         '- [F398] 刚确认明日启程渡海',
         '- [F399] 得知白舟已在码头等候',
         '## 秘密',
-        '- [F5] 真实身份是失踪多年的前任守塔人之子',
+        '- [F5] 曾在旧市集丢过一把雨伞',
         '- [F45] 曾因误会短暂疏远路人甲',
         '- [F55] 藏起过一张旧船票',
         '- [F65] 曾担心冬试落榜',
+        '- [F6] [置顶] 真实身份是失踪多年的前任守塔人之子',
         '- [F75] 曾私下抄录旧琴谱',
         '- [F85] 曾瞒着众人去过西市',
         '- [F399] 怀中暗藏开启钟塔暗门的铜钥'
     ].join('\n');
 
     const dailyView = renderPageForInjection(md, { userQuery: '今天准备出发', focusNames: ['江枫'] });
-    assert.match(dailyView, /前任守塔人之子/, '几百楼前建立的首条奠基核心秘密绝不能被楼层一刀切掉');
+    assert.match(dailyView, /前任守塔人之子/, '显式置顶的旧秘密应保留');
+    assert.doesNotMatch(dailyView, /旧市集丢过一把雨伞/, '无关首条秘密不占保留名额');
     assert.match(dailyView, /开启钟塔暗门的铜钥/, '最新秘密必须保留');
     assert.match(dailyView, /明日启程渡海/, '最新认知必须保留');
     assert.match(dailyView, /共 8 条，已按相关性精选 5 条/, '超软上限的列表小节应展示精选提示');
 
     const topicView = renderPageForInjection(md, { userQuery: '南港灯塔到底废弃了吗', focusNames: ['江枫'] });
     assert.match(topicView, /误以为南港灯塔早已废弃/, '提及旧认知话题时应按 IDF 相关性自动捞回');
+    const secretView = renderPageForInjection(md, { userQuery: '旧市集丢过一把雨伞', focusNames: ['江枫'] });
+    assert.match(secretView, /旧市集丢过一把雨伞/, '首条秘密与话题相关时仍应入选');
 });

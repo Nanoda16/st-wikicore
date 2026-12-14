@@ -452,15 +452,6 @@ function extractMatchBigrams(rawLine = '', stripNames = []) {
     return grams;
 }
 
-function scoreBigramOverlap(aSet, bSet) {
-    if (!aSet.size || !bSet.size) return { hits: 0, ratio: 0 };
-    let hits = 0;
-    for (const g of aSet) {
-        if (bSet.has(g)) hits++;
-    }
-    return { hits, ratio: hits / Math.min(aSet.size, bSet.size) };
-}
-
 /**
  * 将时间线梳理出的时间坐标、同步视角与过往回忆同步回写到对应人物页（严守整页锁与小节锁）：
  * 1. 优先通过 wiki/_meta/event-links.json 中的稳定事件 ID 精确命中并校验正文指纹未冲突；
@@ -562,60 +553,39 @@ export function syncTimelineAnnotationsToCharacters(filesMap = {}, annotations =
 
             // 1. 优先按稳定事件 ID 精确匹配，并校验正文指纹未发生人工编辑冲突
             let matchedCand = null;
-            let matchSource = '';
+            const legacyCandidates = [];
             for (const c of cands) {
-                if (!c.linkedEvent) continue;
-                const targetEntry = (c.linkedEvent.targets || []).find((t) => t.relPath === relPath);
-                if (!targetEntry) continue;
-                if (targetEntry.fingerprint && curFp === targetEntry.fingerprint) {
-                    matchedCand = c;
-                    matchSource = 'event_id';
-                    break;
+                const targetEntry = c.linkedEvent?.targets?.find((t) => t.relPath === relPath);
+                if (!targetEntry?.fingerprint) {
+                    legacyCandidates.push(c);
+                    continue;
                 }
-                // 同楼层仅此一条但指纹已不符：说明用户手动编辑过正文，记入冲突且保守跳过
-                if (floorBullets.length === 1 && targetEntry.fingerprint && curFp !== targetEntry.fingerprint) {
+                if (curFp === targetEntry.fingerprint) {
+                    matchedCand ||= c;
+                } else if (floorBullets[0]?.idx === bIdx && !floorBullets.some((x) => x.fp === targetEntry.fingerprint)) {
+                    // 同楼层找不到登记的正文时，每条目标注解只记一次冲突。
                     skippedConflict += 1;
                 }
             }
 
-            // 2. 旧档无事件 ID 时走保守匹配：精确一致 / 仅省人名唯一一致 / 高置信实词唯一重合
+            // 2. 无目标指纹时，仅同楼层唯一的完整正文或去名正文允许回写
             if (!matchedCand) {
-                let bestCandidate = null;
-                for (const c of cands) {
+                for (const c of legacyCandidates) {
                     if (!c.sourceLine) continue;
                     const cStrict = normalizeForStrictMatch(c.sourceLine, charNames);
                     const exactFp = Boolean(c.fingerprint && curFp === c.fingerprint);
                     const exactStripped = Boolean(cStrict && curStrict && curStrict === cStrict);
                     if (exactFp || exactStripped) {
-                        const peerMatches = floorBullets.filter((x) => x.fp === c.fingerprint || (cStrict && x.strictNorm === cStrict));
+                        const peerMatches = floorBullets.filter((x) =>
+                            (c.fingerprint && x.fp === c.fingerprint) || (cStrict && x.strictNorm === cStrict));
                         if (peerMatches.length === 1) {
-                            bestCandidate = { cand: c, level: 'exact', hits: 99, ratio: 1 };
+                            matchedCand = c;
                             break;
                         }
                         skippedAmbiguous += 1;
-                        continue;
+                    } else if ([...extractMatchBigrams(c.sourceLine, charNames)].some((gram) => curGrams.has(gram))) {
+                        skippedAmbiguous += 1;
                     }
-                    const cGrams = extractMatchBigrams(c.sourceLine, charNames);
-                    const ov = scoreBigramOverlap(curGrams, cGrams);
-                    if (ov.hits >= 4 && ov.ratio >= 0.55) {
-                        // 确认该注解在同楼层内仅唯一高置信命中当前这一条，防多目标误伤
-                        const competing = floorBullets.filter((x) => {
-                            if (x.idx === bIdx) return false;
-                            const otherOv = scoreBigramOverlap(x.grams, cGrams);
-                            return otherOv.hits >= 4 && otherOv.ratio >= 0.55;
-                        });
-                        if (competing.length === 0) {
-                            if (!bestCandidate || ov.ratio > bestCandidate.ratio || (ov.ratio === bestCandidate.ratio && ov.hits > bestCandidate.hits)) {
-                                bestCandidate = { cand: c, level: 'high_conf', hits: ov.hits, ratio: ov.ratio };
-                            }
-                        } else {
-                            skippedAmbiguous += 1;
-                        }
-                    }
-                }
-                if (bestCandidate) {
-                    matchedCand = bestCandidate.cand;
-                    matchSource = bestCandidate.level;
                 }
             }
 
@@ -651,13 +621,6 @@ export function syncTimelineAnnotationsToCharacters(filesMap = {}, annotations =
                 } else if (matchedCand.time) {
                     patchToApply = { kind: 'event', time: matchedCand.time, parallel: false };
                 }
-            } else if (!matchedCand) {
-                // 仅补充非回忆、非平行的同楼层唯一共享剧情时间坐标（绝不因此添加同步视角或移入回忆）
-                const nonFlashbacks = cands.filter((c) => c.kind === 'event' && !c.parallel && c.time);
-                const sharedTimes = Array.from(new Set(nonFlashbacks.map((c) => c.time)));
-                if (sharedTimes.length === 1 && nonFlashbacks.length === cands.length && cands.every((c) => !c.sourceLine)) {
-                    patchToApply = { kind: 'event', time: sharedTimes[0], parallel: false };
-                }
             }
 
             if (patchToApply) {
@@ -666,7 +629,7 @@ export function syncTimelineAnnotationsToCharacters(filesMap = {}, annotations =
                     nextKnown.push(decorated);
                     pageChanged = true;
                     pageTagged += 1;
-                    if (canWriteLinks && eventIndex && matchedCand && (matchSource === 'event_id' || matchSource === 'exact' || matchSource === 'high_conf')) {
+                    if (canWriteLinks && eventIndex && matchedCand) {
                         upsertEventLink(eventIndex, {
                             id: matchedCand.linkedEvent?.id || '',
                             floor,

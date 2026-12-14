@@ -3,7 +3,71 @@
 // 统一执行切聊防串库校验、空键清理、待办账本一致性协调（含损坏账本保护）、
 // 并发 HEAD 漂移三方合并与受控后置副作用（指针持久化、楼层隐藏、向量同步、事件广播）。
 
-import { reconcileLedgerWithMarkdownDiff } from '../engine/loop-ledger.js';
+import { EVENT_LINKS_PATH, threeWayMergeEventLinksJson } from '../engine/event-links.js';
+import { LOOPS_LEDGER_PATH, reconcileLedgerWithMarkdownDiff, threeWayMergeLedgerJson } from '../engine/loop-ledger.js';
+import { isPageLocked, parsePageMarkdown, serializePageMarkdown } from '../engine/markdown-ast.js';
+
+// 待审与并发合入时的类型感知三方合并（按文件类型分派：loops.json 走结构化账本合并，.md 走 Markdown AST 行级并集合并）：
+// - current 与 base 相同（没人动过）-> 直接用 incoming
+// - current 已等于 incoming -> 跳过
+// - 两边都改过同一页 -> 按类型合并，杜绝把 JSON 喂给 Markdown 解析器静默吞变更或拼坏语法。
+export function threeWayMergeFile(base, current, incoming, relPath = '') {
+    if (incoming === undefined) return current;
+    if (current === incoming) return current;
+    if (current === base || current === undefined) return incoming;
+    const isLedgerJson = relPath === LOOPS_LEDGER_PATH
+        || (!relPath && typeof incoming === 'string' && incoming.trim().startsWith('{') && incoming.includes('"items"') && incoming.includes('"updatedThrough"'));
+    if (isLedgerJson) {
+        return threeWayMergeLedgerJson(base, current, incoming);
+    }
+    const isEventLinksJson = relPath === EVENT_LINKS_PATH
+        || (!relPath && typeof incoming === 'string' && incoming.trim().startsWith('{') && incoming.includes('"events"') && incoming.includes('"updatedThrough"'));
+    if (isEventLinksJson) {
+        return threeWayMergeEventLinksJson(base, current, incoming);
+    }
+    try {
+        const basePage = parsePageMarkdown(base || '');
+        const curPage = parsePageMarkdown(current);
+        const inPage = parsePageMarkdown(incoming);
+        const baseSecs = new Map(basePage.sections.map((s) => [s.heading, s.content || '']));
+        let changed = false;
+        for (const inSec of inPage.sections) {
+            const curSec = curPage.sections.find((s) => s.heading === inSec.heading);
+            const baseLines = new Set((baseSecs.get(inSec.heading) || '').split('\n').map((l) => l.trim()));
+            const addedLines = (inSec.content || '').split('\n').filter((l) => l.trim() && !baseLines.has(l.trim()));
+            if (!curSec) {
+                if (addedLines.length) { curPage.sections.push({ heading: inSec.heading, content: addedLines.join('\n'), locked: false }); changed = true; }
+                continue;
+            }
+            const curLines = new Set((curSec.content || '').split('\n').map((l) => l.trim()));
+            const toAppend = addedLines.filter((l) => !curLines.has(l.trim()));
+            if (toAppend.length) {
+                curSec.content = [curSec.content, ...toAppend].filter((x) => x !== '').join('\n');
+                changed = true;
+            }
+        }
+        // 合并 frontmatter 中可累加的数组字段（aliases / sources），避免仅改元数据却无小节新增时丢失
+        for (const listKey of ['aliases', 'sources']) {
+            const baseArr = new Set(Array.isArray(basePage.frontmatter?.[listKey]) ? basePage.frontmatter[listKey] : []);
+            const curArr = Array.isArray(curPage.frontmatter?.[listKey]) ? [...curPage.frontmatter[listKey]] : [];
+            const curSet = new Set(curArr);
+            const inArr = Array.isArray(inPage.frontmatter?.[listKey]) ? inPage.frontmatter[listKey] : [];
+            for (const item of inArr) {
+                if (item && !baseArr.has(item) && !curSet.has(item)) {
+                    curArr.push(item);
+                    curSet.add(item);
+                    changed = true;
+                }
+            }
+            if (curArr.length && curPage.frontmatter) curPage.frontmatter[listKey] = curArr;
+        }
+        return changed ? serializePageMarkdown(curPage) : current;
+    } catch { /* 解析失败走行级兜底 */ }
+    const baseSet = new Set(String(base || '').split('\n').map((l) => l.trim()));
+    const curSet = new Set(String(current).split('\n').map((l) => l.trim()));
+    const extra = String(incoming).split('\n').filter((l) => l.trim() && !baseSet.has(l.trim()) && !curSet.has(l.trim()));
+    return extra.length ? `${current}\n${extra.join('\n')}` : current;
+}
 
 export function cleanFilesMap(filesMap = {}) {
     const out = {};
@@ -19,6 +83,16 @@ function disposeStagingSafe(stagingVault) {
     }
 }
 
+function restoreLockedPages(referenceFiles, files, protectedPaths, restoreFrom = referenceFiles) {
+    for (const [relPath, content] of Object.entries(referenceFiles || {})) {
+        if (!relPath.startsWith('wiki/') || !relPath.endsWith('.md') || files[relPath] === restoreFrom[relPath]) continue;
+        if (typeof content !== 'string' || !isPageLocked(parsePageMarkdown(content))) continue;
+        if (restoreFrom[relPath] === undefined) delete files[relPath];
+        else files[relPath] = restoreFrom[relPath];
+        protectedPaths.add(relPath);
+    }
+}
+
 export async function commitVaultTransaction({
     vcs,
     baseHead = null,
@@ -26,7 +100,8 @@ export async function commitVaultTransaction({
     nextFiles = {},
     isContextValid = null,
     reconcileLedger = null,
-    threeWayMergeFile = null,
+    threeWayMergeFile: mergeFile = threeWayMergeFile,
+    onHeadConflict = 'merge',
     onRebased = null,
     commitMeta = {},
     afterCommit = null
@@ -36,26 +111,75 @@ export async function commitVaultTransaction({
     }
     const checkCtx = typeof isContextValid === 'function' ? isContextValid : () => true;
     let effectiveStaging = commitMeta.stagingVault || null;
+    const discardStaging = () => {
+        disposeStagingSafe(effectiveStaging);
+        effectiveStaging = null;
+    };
 
     if (!checkCtx()) {
-        disposeStagingSafe(effectiveStaging);
+        discardStaging();
         return {
             committed: false,
             switchedContext: true,
             commit: null,
             finalFiles: null,
             rebased: false,
-            ledgerCorruptProtected: false
+            ledgerCorruptProtected: false,
+            lockedProtectedPaths: []
         };
     }
+
+    let liveHead = null;
+    try {
+        if (baseHead) liveHead = await vcs.getHeadCommit();
+    } catch (err) {
+        discardStaging();
+        throw err;
+    }
+    if (baseHead?.vaultId && liveHead?.vaultId && liveHead.vaultId !== baseHead.vaultId) {
+        discardStaging();
+        const err = new Error(`事务提交跨库冲突：活跃记忆库已从 ${baseHead.vaultId} 切换为 ${liveHead.vaultId}，已阻止写入`);
+        err.code = 'VAULT_CONFLICT';
+        throw err;
+    }
+    const headDrifted = Boolean(liveHead && liveHead.vaultId === baseHead.vaultId && liveHead.commitId !== baseHead.commitId);
+    const headConflict = (detail, cause) => {
+        discardStaging();
+        return new Error(`事务提交并发冲突：HEAD 已从 ${baseHead.commitId} 变为 ${liveHead.commitId}，${detail}`, { cause });
+    };
+    if (headDrifted && onHeadConflict === 'throw') throw headConflict('请基于最新版本重试');
+    if (headDrifted && (typeof mergeFile !== 'function' || typeof vcs.readTreeFiles !== 'function' || !liveHead.tree)) {
+        throw headConflict('无法安全执行三方合并');
+    }
+
+    let baseline = baseFiles;
+    let liveFiles = null;
+    try {
+        if (!baseline && baseHead?.tree && typeof vcs.readTreeFiles === 'function') {
+            baseline = await vcs.readTreeFiles(baseHead.tree);
+        }
+        if (headDrifted) liveFiles = await vcs.readTreeFiles(liveHead.tree);
+    } catch (err) {
+        if (headDrifted) throw headConflict('无法读取三方合并所需的文件', err);
+        discardStaging();
+        throw err;
+    }
+    if (headDrifted && (!baseline || !liveFiles)) throw headConflict('缺少三方合并所需的文件');
 
     let finalFiles = cleanFilesMap(nextFiles);
     let ledgerCorruptProtected = false;
     let ledgerWarning = '';
+    const lockedPaths = new Set();
+    const restoreBeforeMerge = () => {
+        if (commitMeta.source === 'manual-edit') return;
+        restoreLockedPages(baseline, finalFiles, lockedPaths);
+        // 先撤销本次事务对并发侧新锁页面的改动，再按基准协调账本。
+        if (liveFiles) restoreLockedPages(liveFiles, finalFiles, lockedPaths, baseline);
+    };
+    restoreBeforeMerge();
 
     if (reconcileLedger?.enabled) {
-        const prev = baseFiles || (baseHead ? await vcs.readTreeFiles(baseHead.tree) : {});
-        const rec = reconcileLedgerWithMarkdownDiff(prev, finalFiles, {
+        const rec = reconcileLedgerWithMarkdownDiff(baseline || {}, finalFiles, {
             removedPromiseMode: reconcileLedger.removedPromiseMode || 'delete',
             currentFloor: Number(reconcileLedger.currentFloor ?? commitMeta.compiledThrough ?? baseHead?.compiledThrough ?? 0),
             forceMarkdownPriority: Boolean(reconcileLedger.forceMarkdownPriority),
@@ -63,6 +187,7 @@ export async function commitVaultTransaction({
             onCorrupt: reconcileLedger.onCorrupt || 'preserve'
         });
         finalFiles = rec.filesMap;
+        restoreBeforeMerge();
         if (rec.corruptProtected) {
             ledgerCorruptProtected = true;
             ledgerWarning = rec.warning || '';
@@ -72,43 +197,34 @@ export async function commitVaultTransaction({
     let effectiveParentId = commitMeta.parentId !== undefined
         ? commitMeta.parentId
         : (baseHead?.commitId || null);
-    let rebased = false;
-
-    if (baseHead && baseFiles && typeof threeWayMergeFile === 'function') {
-        const liveHead = await vcs.getHeadCommit();
-        if (liveHead && liveHead.vaultId === baseHead.vaultId && liveHead.commitId !== baseHead.commitId) {
-            const liveFiles = await vcs.readTreeFiles(liveHead.tree);
-            const reconciled = { ...liveFiles };
-            const allKeys = new Set([...Object.keys(liveFiles), ...Object.keys(finalFiles), ...Object.keys(baseFiles)]);
-            for (const k of allKeys) {
-                if (finalFiles[k] === baseFiles[k]) continue;
-                // 若本次事务显式删除了 base 中存在的文件且并发侧未修改该文件，尊重删除而不复活
-                if (!(k in finalFiles) && (k in baseFiles)) {
-                    if (liveFiles[k] === baseFiles[k]) {
-                        delete reconciled[k];
-                    }
-                    continue;
-                }
-                const mergedVal = threeWayMergeFile(baseFiles[k], liveFiles[k], finalFiles[k], k);
-                if (mergedVal === undefined || mergedVal === null) {
-                    delete reconciled[k];
-                } else {
-                    reconciled[k] = mergedVal;
-                }
+    const rebased = headDrifted;
+    if (rebased) {
+        const reconciled = { ...liveFiles };
+        const changedKeys = new Set([...Object.keys(finalFiles), ...Object.keys(baseline)]);
+        for (const k of changedKeys) {
+            if (finalFiles[k] === baseline[k]) continue;
+            // 仅在并发侧未修改该文件时接受本次删除。
+            if (!(k in finalFiles) && (k in baseline)) {
+                if (liveFiles[k] === baseline[k]) delete reconciled[k];
+                continue;
             }
-            finalFiles = reconciled;
-            effectiveParentId = liveHead.commitId;
-            disposeStagingSafe(effectiveStaging);
-            effectiveStaging = null;
-            rebased = true;
-            if (typeof onRebased === 'function') {
-                onRebased({ liveHead, baseHead });
+            const mergedVal = mergeFile(baseline[k], liveFiles[k], finalFiles[k], k);
+            if (mergedVal === undefined || mergedVal === null) {
+                delete reconciled[k];
+            } else {
+                reconciled[k] = mergedVal;
             }
         }
+        finalFiles = reconciled;
+        effectiveParentId = liveHead.commitId;
+        discardStaging();
+        if (typeof onRebased === 'function') onRebased({ liveHead, baseHead });
     }
 
+    const lockedProtectedPaths = [...lockedPaths].sort();
+    if (lockedProtectedPaths.length) discardStaging();
     if (!checkCtx()) {
-        disposeStagingSafe(effectiveStaging);
+        discardStaging();
         return {
             committed: false,
             switchedContext: true,
@@ -116,16 +232,24 @@ export async function commitVaultTransaction({
             finalFiles: null,
             rebased,
             ledgerCorruptProtected,
-            ledgerWarning
+            ledgerWarning,
+            lockedProtectedPaths
         };
     }
 
-    const commit = await vcs.createCommit({
-        ...commitMeta,
-        parentId: effectiveParentId,
-        filesMap: finalFiles,
-        stagingVault: effectiveStaging
-    });
+    let commit;
+    try {
+        commit = await vcs.createCommit({
+            ...commitMeta,
+            parentId: effectiveParentId,
+            filesMap: finalFiles,
+            stagingVault: effectiveStaging,
+            expectedHeadCommitId: baseHead ? (liveHead?.commitId ?? null) : undefined
+        });
+    } catch (err) {
+        if (err.code === 'HEAD_CONFLICT') discardStaging();
+        throw err;
+    }
 
     if (checkCtx() && afterCommit) {
         if (typeof afterCommit.onPersisted === 'function') {
@@ -149,6 +273,7 @@ export async function commitVaultTransaction({
         finalFiles,
         rebased,
         ledgerCorruptProtected,
-        ledgerWarning
+        ledgerWarning,
+        lockedProtectedPaths
     };
 }

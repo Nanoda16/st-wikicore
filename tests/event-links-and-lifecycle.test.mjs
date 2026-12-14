@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EVENT_LINKS_PATH, inspectEventLinks } from '../src/engine/event-links.js';
+import { parsePageMarkdown, parseSectionBullets } from '../src/engine/markdown-ast.js';
 import { syncTimelineAnnotationsToCharacters } from '../src/write-path/arc-compiler.js';
 import { buildEntityBriefTable, parseAndValidateChangeset } from '../src/write-path/extractor.js';
 import { threeWayMergeFile } from '../src/write-path/job-queue.js';
@@ -90,17 +91,42 @@ test('新事件生成稳定 ID、支持重试复用、按 ID 精确回写并保�
     ]);
     assert.equal(syncAgain.updatedCharacters, 0);
 
-    // 手动修改人物页正文后，再次按旧 ID 回写应识别指纹冲突并保守跳过，不覆盖手改
+    // 手改仍保留大部分正文，同楼层还有另一条事实。
+    const charPath = 'wiki/characters/小林.md';
+    const originalFact = '小林在北站购买前往南港的车票。';
+    const editedFact = '小林在北站购买前往东港的车票。';
     const manualFiles = {
         ...r1.nextFiles,
-        'wiki/characters/小林.md': r1.nextFiles['wiki/characters/小林.md']
-            .replace('小林在北站购买前往南港的车票。', '小林改签了前往东港的头等车票。')
+        [charPath]: r1.nextFiles[charPath].replace(originalFact, editedFact)
     };
-    const conflictSync = syncTimelineAnnotationsToCharacters(manualFiles, [
-        { floor: 12, kind: 'event', parallel: true, time: '第2天·午', eventId: idTicket, sourceLine: '[F12] 小林在北站购买前往南港的车票。' }
+    const flashback = { floor: 12, kind: 'flashback', time: '五年前', sourceLine: `[F12] ${originalFact}` };
+    const conflictFixtures = [
+        { files: manualFiles, annotation: flashback },
+        // 即使旧档去人名规则可精确命中，也应服从现有索引的指纹冲突。
+        { files: { ...manualFiles, [charPath]: r1.nextFiles[charPath].replace(originalFact, originalFact.slice(2)) },
+            annotation: { ...flashback, kind: 'event', parallel: true } }
+    ];
+    for (const { files, annotation } of conflictFixtures) {
+        const sync = syncTimelineAnnotationsToCharacters(files, [{ ...annotation, eventId: idTicket }]);
+        assert.equal(sync.skippedConflict, 1);
+        assert.equal(sync.movedFlashbacks, 0);
+        assert.equal(sync.taggedFacts, 0);
+        assert.deepEqual(sync.updatedFiles, {});
+    }
+
+    const legacyFiles = { [charPath]: manualFiles[charPath] };
+    const legacyPartial = syncTimelineAnnotationsToCharacters(legacyFiles, [flashback]);
+    assert.equal(legacyPartial.movedFlashbacks, 0);
+    assert.equal(legacyPartial.skippedAmbiguous, 1);
+    assert.deepEqual(legacyPartial.updatedFiles, {});
+
+    const timeOnly = syncTimelineAnnotationsToCharacters(legacyFiles, [{ floor: 12, kind: 'event', time: '正午' }]);
+    assert.equal(timeOnly.taggedFacts, 0, '楼层和时间不足以确认旧档事实的正文');
+
+    const legacyExact = syncTimelineAnnotationsToCharacters(legacyFiles, [
+        { ...flashback, sourceLine: `[F12] ${editedFact.slice(2)}` }
     ]);
-    assert.equal(conflictSync.taggedFacts, 0, '人工修改过的条目不应被旧事件 ID 强制覆盖');
-    assert.ok(!conflictSync.updatedFiles['wiki/characters/小林.md']);
+    assert.equal(legacyExact.movedFlashbacks, 1, '去人名后同楼层唯一一致的旧档仍可回写');
 
     // 损坏索引保护：损坏的 event-links.json 绝不被静默覆盖，仍能走保守旧档匹配
     const corruptFiles = { ...r1.nextFiles, [EVENT_LINKS_PATH]: '{broken json' };
@@ -267,6 +293,60 @@ test('认知边界更新/核销与秘密演变/消解生命周期闭环，区间
     assert.ok(recompileRes.nextFiles['wiki/characters/林雪.md'].includes('暗中追查幕后主使'), '区间重编不得误触最新秘密状态');
 });
 
+test('秘密生命周期遇到高分并列保留原样，调换顺序也不会泄露到严格 POV', async () => {
+    const relPath = 'wiki/characters/雾棠.md';
+    const secrets = [
+        '[F10] 雾棠把苍蓝密约的签名藏在蜡像底座。',
+        '[F20] 雾棠把苍蓝密约的副本缝进渡鸦布偶。'
+    ];
+    const runLifecycle = async (bullets, op, target) => {
+        const md = [
+            '---', 'title: 雾棠', 'category: character', '---',
+            '## 已知事实', '- [F8] 雾棠在集市买了一盏灯。',
+            '## 秘密', ...bullets.map((b) => '- ' + b)
+        ].join('\n');
+        return await mergeChangeset({
+            currentFiles: { [relPath]: md },
+            rawRelPath: 'raw/chats/f0021-0030.md',
+            rawMarkdown: '[F25] 集市打烊。',
+            floorRange: [21, 30],
+            changeset: {
+                batch_id: 'F0021-F0030',
+                events: [],
+                entity_ops: [{
+                    entity: '雾棠', category: 'character', op, target,
+                    value: op === 'evolve_secret' ? '雾棠决定把证物带走。' : target,
+                    floor: 25
+                }]
+            },
+            settings: {}
+        });
+    };
+
+    for (const op of ['evolve_secret', 'retire_secret', 'reveal_secret']) {
+        const outcomes = [];
+        for (const order of [secrets, [...secrets].reverse()]) {
+            const result = await runLifecycle(order, op, '苍蓝密约');
+            const md = result.nextFiles[relPath];
+            const page = parsePageMarkdown(md);
+            const secretSec = page.sections.find((sec) => sec.heading === '秘密');
+            assert.deepEqual(parseSectionBullets(secretSec.content), order);
+            assert.ok(!result.changeLog.some((entry) => entry.type === op));
+            assert.doesNotMatch(md, /秘密已曝光|已消解|决定把证物带走/);
+            const view = renderPageForInjection(md, { secretMode: 'pov', isPresentInScene: true, userQuery: '苍蓝密约' });
+            assert.match(view, /在集市买了一盏灯/);
+            assert.doesNotMatch(view, /蜡像底座|渡鸦布偶/);
+            outcomes.push(view);
+        }
+        assert.equal(outcomes[0], outcomes[1]);
+    }
+
+    const uniqueReveal = await runLifecycle(secrets, 'reveal_secret', '苍蓝密约的签名藏在蜡像底座');
+    const view = renderPageForInjection(uniqueReveal.nextFiles[relPath], { secretMode: 'pov', isPresentInScene: true });
+    assert.match(view, /秘密已曝光.*蜡像底座/);
+    assert.doesNotMatch(view, /渡鸦布偶/);
+});
+
 test('删楼清理、实体合页/重命名与三方合并同步维护 event-links.json', async () => {
     const r = await mergeChangeset({
         currentFiles: {},
@@ -345,3 +425,42 @@ test('删楼清理、实体合页/重命名与三方合并同步维护 event-lin
     assert.equal(mergedIdx.status, 'valid');
     assert.equal(mergedIdx.index.events.length, 3, '并发三方合并应同时保留 F5、F22、F28 三条事件');
 });
+
+test('认知边界歧义更新与核销保守跳过，不凭空追加重复条且与顺序无关', async () => {
+    const relPath = 'wiki/characters/雾棠.md';
+    const hearsays = [
+        '[F10] 听闻蓝塔谜题的线索藏在南岸钟楼地下室。',
+        '[F20] 听闻蓝塔谜题的线索刻在北岸风车叶片上。'
+    ];
+    for (const op of ['update_hearsay', 'retire_hearsay']) {
+        for (const order of [hearsays, [...hearsays].reverse()]) {
+            const md = [
+                '---', 'title: 雾棠', 'category: character', '---',
+                '## 认知边界', ...order.map((line) => '- ' + line)
+            ].join('\n');
+            const res = await mergeChangeset({
+                currentFiles: { [relPath]: md },
+                rawRelPath: 'raw/chats/f0021-0030.md',
+                rawMarkdown: '[F25] 听说蓝塔谜题另有隐情。',
+                floorRange: [21, 30],
+                changeset: {
+                    batch_id: 'F0021-F0030',
+                    events: [],
+                    entity_ops: [{
+                        entity: '雾棠',
+                        category: 'character',
+                        op,
+                        target: '蓝塔谜题',
+                        value: op === 'update_hearsay' ? '听说蓝塔谜题的线索其实在灯塔顶层。' : '',
+                        floor: 25
+                    }]
+                },
+                settings: {}
+            });
+            const sec = parsePageMarkdown(res.nextFiles[relPath]).sections.find((s) => s.heading === '认知边界');
+            assert.deepEqual(parseSectionBullets(sec.content), order, `${op} 遇到两条相似认知歧义时应保持原样不追加也不误删`);
+            assert.ok(!res.changeLog.some((entry) => entry.type === op));
+        }
+    }
+});
+

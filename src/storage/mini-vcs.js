@@ -221,8 +221,16 @@ export class MiniVCS {
         boundaryAnchor = null,
         floorOffset = null,
         stagingVault = null,
-        activate = true
+        activate = true,
+        expectedHeadCommitId = undefined
     }) {
+        const assertExpectedHead = () => {
+            if (expectedHeadCommitId !== undefined && this.activeHeadCommitId !== expectedHeadCommitId) {
+                const err = new Error(`事务提交并发冲突：落盘期间 HEAD 已从 ${expectedHeadCommitId} 变为 ${this.activeHeadCommitId}，请基于最新版本重试`);
+                err.code = 'HEAD_CONFLICT';
+                throw err;
+            }
+        };
         this._writeDepth += 1;
         try {
             let resolvedFloorOffset = 0;
@@ -272,7 +280,14 @@ export class MiniVCS {
                 boundaryAnchor: boundaryAnchor || null
             };
 
+            assertExpectedHead();
             await this.storage.set('commits', commitId, commit);
+            try {
+                assertExpectedHead();
+            } catch (err) {
+                await this.storage.del('commits', commitId);
+                throw err;
+            }
 
             // 将已验证的 StagingVault 晋升为 MainVault，或直接用 filesMap 重建 MainVault 并落盘二进制快照
             if (activate) {

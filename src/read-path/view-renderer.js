@@ -477,6 +477,7 @@ export function inspectCharacterFactsForRerank(markdown, {
             idx,
             key: normalizeFactDedupKey(b),
             text: clean,
+            floor: extractFloorNumFromBullet(clean),
             lexScore,
             peerHits
         };
@@ -489,35 +490,41 @@ export function inspectCharacterFactsForRerank(markdown, {
     let chosen = scored;
     const cap = Math.max(12, Math.floor(Number(maxCandidates) || 80));
     if (scored.length > cap) {
+        const compareByTime = (a, b) => (a.floor - b.floor)
+            || (a.text < b.text ? -1 : a.text > b.text ? 1 : 0);
+        const chronological = [...scored].sort(compareByTime);
         const pickedIdx = new Set();
         const peerCap = Math.floor(cap * 0.55);
         for (const item of scored
             .filter((x) => x.peerHits > 0)
-            .sort((a, b) => (b.peerHits - a.peerHits) || (b.lexScore - a.lexScore) || (b.idx - a.idx))
+            .sort((a, b) => (b.peerHits - a.peerHits) || (b.lexScore - a.lexScore) || compareByTime(b, a))
             .slice(0, peerCap)) {
+            if (pickedIdx.size >= cap) break;
             pickedIdx.add(item.idx);
         }
         for (const item of scored
             .filter((x) => x.lexScore > 0 && !pickedIdx.has(x.idx))
-            .sort((a, b) => (b.lexScore - a.lexScore) || (b.idx - a.idx))
+            .sort((a, b) => (b.lexScore - a.lexScore) || compareByTime(b, a))
             .slice(0, 18)) {
+            if (pickedIdx.size >= cap) break;
             pickedIdx.add(item.idx);
         }
         const recentKeep = Math.min(16, Math.floor(cap / 4));
-        for (let i = Math.max(0, scored.length - recentKeep); i < scored.length; i++) {
+        for (let i = chronological.length - 1; i >= chronological.length - recentKeep; i--) {
             if (pickedIdx.size >= cap) break;
-            pickedIdx.add(scored[i].idx);
+            pickedIdx.add(chronological[i].idx);
         }
-        const remaining = scored.filter((x) => !pickedIdx.has(x.idx));
+        const remaining = chronological.filter((x) => !pickedIdx.has(x.idx));
         const needMore = Math.max(0, cap - pickedIdx.size);
         if (needMore > 0 && remaining.length > 0) {
             const step = remaining.length / needMore;
             for (let i = 0; i < needMore; i++) {
+                if (pickedIdx.size >= cap) break;
                 const pick = remaining[Math.min(remaining.length - 1, Math.floor(i * step))];
                 if (pick) pickedIdx.add(pick.idx);
             }
         }
-        chosen = scored.filter((x) => pickedIdx.has(x.idx)).slice(0, cap);
+        chosen = chronological.filter((x) => pickedIdx.has(x.idx));
     }
 
     return {
@@ -722,13 +729,8 @@ export function selectSectionBulletsForInjection(bullets, {
     for (const x of scored) {
         if (x.pinned || x.directPeer) reserved.add(x.idx);
     }
-    if (heading === '秘密') {
-        if (list.length > 0) reserved.add(0); // 保留首条奠基秘密
-        if (list.length > 1) reserved.add(list.length - 1); // 保留最新秘密
-    } else if (heading === '认知边界') {
-        for (let i = Math.max(0, list.length - 2); i < list.length; i++) reserved.add(i);
-    } else if (heading === '过往历程') {
-        if (list.length > 0) reserved.add(list.length - 1);
+    if (heading === '秘密' || heading === '认知边界' || heading === '过往历程') {
+        reserved.add(floors.lastIndexOf(maxFloor));
     }
 
     const effectiveCap = Math.max(cap, Math.min(list.length, reserved.size));

@@ -12,10 +12,10 @@ import {
 import { VaultManager } from '../src/engine/vault-manager.js';
 import { DecisionRouter } from '../src/read-path/decision-router.js';
 import { ReadPipeline } from '../src/read-path/interceptor.js';
+import { estimateTokens, inspectCharacterFactsForRerank } from '../src/read-path/view-renderer.js';
 import { MemoryStorageAdapter } from '../src/storage/adapter.js';
 import { MiniVCS } from '../src/storage/mini-vcs.js';
 import { callGeminiDecisions, callGeminiDecisionsBatched } from '../src/write-path/api-client.js';
-import { threeWayMergeFile } from '../src/write-path/job-queue.js';
 import { mergeChangeset, mergeEntityPages, purgeFloorRangeFromFiles, renameEntityPage } from '../src/write-path/merger.js';
 import { commitVaultTransaction } from '../src/write-path/vault-transaction.js';
 import { extractJsonObjectSlice, parseJsonObjectFromLlm, stripReasoningTags, unwrapCodeFence } from '../src/engine/llm-output.js';
@@ -88,6 +88,11 @@ ${facts.join('\n')}
 `;
 }
 
+function countKnownFacts(text) {
+    const section = String(text || '').match(/#### 已知事实[\s\S]*?(?=\n#### |\n### |\n<\/|$)/);
+    return (section?.[0].match(/^- \[F\d+\]/gm) || []).length;
+}
+
 test('第 1 层大预算自适应：默认 6000 预算维持 8 条基线，大预算为直点名人物动态放宽事实条数上限', async (t) => {
     const files = {
         'wiki/_meta/canon.md': '---\ntitle: 设定\ncategory: _meta\n---\n\n## 世界规则\n海港小镇日常。',
@@ -106,11 +111,6 @@ test('第 1 层大预算自适应：默认 6000 预算维持 8 条基线，大�
         recentMessages: [{ is_user: true, mes: '沈璃今天在忙什么？' }],
         allMessages: [{ is_user: true, mes: '沈璃今天在忙什么？' }]
     });
-    const countKnownFacts = (text) => {
-        const m = String(text || '').match(/#### 已知事实[\s\S]*?(?=\n#### |\n### |\n<\/|$)/);
-        return m ? (m[0].match(/^- \[F\d+\]/gm) || []).length : 0;
-    };
-
     const defaultFacts = countKnownFacts(resDefault.recallText);
     assert.equal(defaultFacts, 8, '默认 6000 预算应保持 8 条已知事实基线不膨胀');
 
@@ -127,6 +127,55 @@ test('第 1 层大预算自适应：默认 6000 预算维持 8 条基线，大�
     const largeFacts = countKnownFacts(resLarge.recallText);
     assert.ok(largeFacts > 12, `大预算下应动态放宽直点名人物的事实条数（实际 ${largeFacts} 条）`);
     assert.ok(resLarge.inspection.recallTokens <= 16000, '总注入 Token 仍不得超过 recallBudget');
+});
+
+test('大预算按实际事实长度放宽短事实条数，并遵守总 Token 上限', async (t) => {
+    const budget = 7000;
+    const shortPage = buildLongCharacterPage('沈璃', 40);
+    const longPage = shortPage.replace(/( cite:raw\/chats\/[^\n]+)/g,
+        '。' + '巡夜时逐一检查防潮箱的封条，抄录潮汛刻度并把观测纸卷放进带铜扣的帆布袋。'.repeat(6) + '$1');
+    const query = '沈璃今天在忙什么？';
+    const messages = [{ is_user: true, mes: query }];
+    const retrieve = async (md, recallBudget) => {
+        const { vaultManager, vcs } = await setupVaultWithFiles({ 'wiki/characters/沈璃.md': md }, t);
+        const pipeline = new ReadPipeline({
+            vaultManager,
+            vcs,
+            settingsStore: makeSettingsStore({ injection: { recallBudget, maxFactsPerCharacter: 8 } })
+        });
+        const result = await pipeline.retrieveAndAssemble({
+            queryText: query, recentMessages: messages, allMessages: messages
+        });
+        assert.ok(result.inspection.recallTokens <= recallBudget);
+        assert.ok(estimateTokens(result.recallText) <= recallBudget);
+        return countKnownFacts(result.recallText);
+    };
+
+    const shortCount = await retrieve(shortPage, budget);
+    const longCount = await retrieve(longPage, budget);
+    assert.equal(shortCount, 36, '短事实应使用实际成本释放额外条数，并受 28 条增量上限约束');
+    assert.ok(longCount > 8 && longCount < shortCount, `较长事实应放宽较少条数，实际 ${longCount}`);
+    assert.ok(await retrieve(shortPage, 2500) <= 8, '低预算不得放宽条数');
+});
+
+test('深度精排候选池按优先级补齐上限，输入反转时保留相同主题候选', () => {
+    const peers = Array.from({ length: 10 }, (_, i) => `[F${i + 1}] 岑叶在西丘记下第 ${i} 次巡更。`);
+    const topic = Array.from({ length: 20 }, (_, i) => `[F${i + 30}] 第 ${i} 次在峡湾发现星砂。`);
+    const unrelated = Array.from({ length: 10 }, (_, i) => `[F${i + 60}] 第 ${i} 批木板运到桥面。`);
+    const bullets = [...peers, ...topic, ...unrelated];
+    const cap = 12;
+    const inspect = (list) => inspectCharacterFactsForRerank([
+        '---', 'title: 沈璃', 'category: character', '---', '## 已知事实',
+        ...list.map((bullet) => '- ' + bullet)
+    ].join('\n'), { userQuery: '星砂', focusNames: ['岑叶'], maxCandidates: cap });
+    const forward = inspect(bullets);
+    const reverse = inspect([...bullets].reverse());
+    for (const probe of [forward, reverse]) {
+        assert.equal(probe.totalFacts, bullets.length);
+        assert.equal(probe.candidates.length, cap);
+        assert.equal(probe.candidates.filter(({ text }) => text.includes('星砂')).length, 6);
+    }
+    assert.deepEqual(forward.candidates, reverse.candidates);
 });
 
 test('Decisions API 兼容协商（state/input 自动回退并缓存）与深度受限 auto-split 拆批', async () => {
@@ -460,9 +509,11 @@ test('待办账本统一领域入口：所有写入口遇到损坏 loops.json �
 });
 
 test('轻量统一事务提交器：切聊阻断落盘、空键清理、并发 HEAD 漂移三方合并与损坏账本保护', async (t) => {
+    const lockedDuringRebase = 'wiki/items/釉灯.md';
     const initFiles = {
         'wiki/characters/沈璃.md': '---\ntitle: 沈璃\ncategory: character\n---\n\n## 核心设定\n灯塔守望员。\n\n## 已知事实\n- [F0001] 来到北岸\n',
-        'wiki/characters/旧草稿.md': '---\ntitle: 旧草稿\ncategory: character\n---\n\n## 核心设定\n临时。\n'
+        'wiki/characters/旧草稿.md': '---\ntitle: 旧草稿\ncategory: character\n---\n\n## 核心设定\n临时。\n',
+        [lockedDuringRebase]: '---\ntitle: 釉灯\ncategory: item\n---\n## 概述\n灯罩是青色。'
     };
     const { vcs, commit: baseHead } = await setupVaultWithFiles(initFiles, t);
 
@@ -495,7 +546,8 @@ test('轻量统一事务提交器：切聊阻断落盘、空键清理、并发 H
     // 2. 模拟并发编辑导致 HEAD 移动，事务提交器应自动三方合并并清理 null 删除键
     const manualFiles = {
         ...initFiles,
-        'wiki/characters/沈璃.md': initFiles['wiki/characters/沈璃.md'].replace('灯塔守望员。', '灯塔守望员（手改补充）。')
+        'wiki/characters/沈璃.md': initFiles['wiki/characters/沈璃.md'].replace('灯塔守望员。', '灯塔守望员（手改补充）。'),
+        [lockedDuringRebase]: initFiles[lockedDuringRebase].replace('category: item', 'category: item\nlocked: true')
     };
     const manualHead = await vcs.createCommit({
         vaultId: baseHead.vaultId,
@@ -512,14 +564,21 @@ test('轻量统一事务提交器：切聊阻断落盘、空键清理、并发 H
     const incomingFiles = {
         ...initFiles,
         'wiki/characters/沈璃.md': initFiles['wiki/characters/沈璃.md'] + '- [F0081] 新增编译事实\n',
-        'wiki/characters/旧草稿.md': null
+        'wiki/characters/旧草稿.md': null,
+        [lockedDuringRebase]: initFiles[lockedDuringRebase].replace('青色', '白色')
     };
+    await assert.rejects(commitVaultTransaction({
+        vcs, baseHead, nextFiles: incomingFiles, onHeadConflict: 'throw'
+    }), /并发冲突.*HEAD.*请基于最新版本重试/);
+    await assert.rejects(commitVaultTransaction({
+        vcs, baseHead: { ...baseHead, tree: null }, nextFiles: incomingFiles
+    }), /并发冲突.*缺少三方合并所需的文件/);
+    assert.equal((await vcs.getHeadCommit()).commitId, manualHead.commitId);
+
     const txRebased = await commitVaultTransaction({
         vcs,
         baseHead,
-        baseFiles: initFiles,
         nextFiles: incomingFiles,
-        threeWayMergeFile,
         onRebased: () => { rebaseNotified = true; },
         commitMeta: {
             vaultId: baseHead.vaultId,
@@ -543,6 +602,78 @@ test('轻量统一事务提交器：切聊阻断落盘、空键清理、并发 H
     assert.ok(txRebased.finalFiles['wiki/characters/沈璃.md'].includes('手改补充'), '三方合并必须保留并发人工修改');
     assert.ok(txRebased.finalFiles['wiki/characters/沈璃.md'].includes('[F0081] 新增编译事实'), '三方合并必须保留本次编译新增事实');
     assert.equal('wiki/characters/旧草稿.md' in txRebased.finalFiles, false, 'null 删除键应被统一清理');
+    assert.deepEqual(txRebased.lockedProtectedPaths, [lockedDuringRebase]);
+    assert.equal(txRebased.finalFiles[lockedDuringRebase], manualFiles[lockedDuringRebase]);
+});
+
+test('HEAD 在提交落盘期间推进时，拒绝激活旧事务并清理未生效的提交', async (t) => {
+    const relPath = 'wiki/items/铜铃.md';
+    const files = { [relPath]: '---\ntitle: 铜铃\ncategory: item\n---\n## 概述\n放在城门上。' };
+    const { storage, vcs, commit: baseHead } = await setupVaultWithFiles(files, t);
+    const persisted = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    const originalSet = storage.set.bind(storage);
+    storage.set = async (table, key, value) => {
+        await originalSet(table, key, value);
+        if (table === 'commits' && value.summary === '旧事务') {
+            persisted.resolve();
+            await resume.promise;
+        }
+    };
+    const rejected = assert.rejects(commitVaultTransaction({
+        vcs, baseHead, baseFiles: files,
+        nextFiles: { [relPath]: files[relPath].replace('城门', '钟塔') },
+        commitMeta: { summary: '旧事务' }
+    }), /并发冲突.*落盘期间 HEAD/);
+    let newHead;
+    try {
+        await Promise.race([persisted.promise, rejected]);
+        newHead = await vcs.createCommit({
+            filesMap: { [relPath]: files[relPath].replace('城门', '城楼') },
+            summary: '并发手改'
+        });
+    } finally {
+        resume.resolve();
+    }
+    await rejected;
+    assert.equal((await vcs.getHeadCommit()).commitId, newHead.commitId);
+    assert.deepEqual(new Set((await vcs.listVaultCommits()).map((commit) => commit.commitId)),
+        new Set([baseHead.commitId, newHead.commitId]));
+});
+
+test('提交器从基准树复核整页锁，后台改写和删除均保留原文，手动编辑可保存', async (t) => {
+    const lockedPath = 'wiki/characters/雾棠.md';
+    const deletedPath = 'wiki/locations/白鹭洲.md';
+    const unlockedPath = 'wiki/items/锡灯.md';
+    const files = {
+        [lockedPath]: '---\ntitle: 雾棠\ncategory: character\nlocked: true\n---\n## 已知事实\n- [F8] 保管旧票。',
+        [deletedPath]: '---\ntitle: 白鹭洲\ncategory: location\nlocked_sections: ["*"]\n---\n## 概述\n被潮水环绕。',
+        [unlockedPath]: '---\ntitle: 锡灯\ncategory: item\n---\n## 概述\n灯芯未点燃。'
+    };
+    const { vcs, commit: baseHead } = await setupVaultWithFiles(files, t);
+    const nextFiles = {
+        [lockedPath]: files[lockedPath].replace('保管旧票', '丢弃旧票'),
+        [deletedPath]: null,
+        [unlockedPath]: files[unlockedPath].replace('未点燃', '已点燃')
+    };
+    let stagingDisposed = false;
+    const guarded = await commitVaultTransaction({
+        vcs, baseHead, nextFiles,
+        commitMeta: { source: 'auto', stagingVault: { dispose: () => { stagingDisposed = true; } } }
+    });
+    assert.equal(stagingDisposed, true);
+    assert.deepEqual(guarded.lockedProtectedPaths, [lockedPath, deletedPath]);
+    assert.deepEqual(await vcs.readTreeFiles(guarded.commit.tree), {
+        ...files, [unlockedPath]: nextFiles[unlockedPath]
+    });
+
+    const saved = await commitVaultTransaction({
+        vcs, baseHead: guarded.commit, baseFiles: guarded.finalFiles,
+        nextFiles: { ...guarded.finalFiles, [lockedPath]: nextFiles[lockedPath] },
+        commitMeta: { source: 'manual-edit' }
+    });
+    assert.deepEqual(saved.lockedProtectedPaths, []);
+    assert.equal((await vcs.readTreeFiles(saved.commit.tree))[lockedPath], nextFiles[lockedPath]);
 });
 
 test('公共组件单一事实源：llm-output 清洗抽取、profile-protocol 识别规范化、dom-utils 转义与体积格式化', () => {
@@ -568,4 +699,87 @@ test('公共组件单一事实源：llm-output 清洗抽取、profile-protocol �
     assert.equal(formatBytes(512), '512 B');
     assert.equal(formatBytes(2048), '2.0 KB');
 });
+
+test('深度精排补位初始 topK 之外的新历史幕不抛出异常并成功注入', async (t) => {
+    const files = {
+        'wiki/_meta/canon.md': '---\ntitle: 设定\ncategory: _meta\n---\n\n## 世界规则\n海港小镇。',
+        'wiki/_meta/state.md': '---\ntitle: 当前状态\ncategory: _meta\n---\n\n## 在场人物\n- [[沈璃]]\n- [[林舟]]',
+        'wiki/characters/沈璃.md': buildLongCharacterPage('沈璃', 24),
+        'wiki/characters/林舟.md': '---\ntitle: 林舟\ncategory: character\ntier: major\nupdated_through: 80\n---\n\n## 核心设定\n船坞木匠。',
+        'wiki/episodes/ep-overflow.md': '---\ntitle: F0011-F0015 暗匣往事\ncategory: episode\nsummary: 沈璃将旧物锁入暗匣的秘密经过。\nupdated_through: 15\n---\n\n## 本幕摘要\n沈璃将旧物锁入暗匣的秘密经过。'
+    };
+    const { vaultManager, vcs } = await setupVaultWithFiles(files, t);
+    const mockFetch = async (_url, init) => {
+        const body = JSON.parse(init.body);
+        const ctxText = String(body.state || body.input || '');
+        const answers = {};
+        for (const [qKey, qDef] of Object.entries(body.questions || {})) {
+            if (qKey.startsWith('ep_')) {
+                const code = qDef.instructions.match(/\[(EP\d+)\]/)?.[1];
+                const line = ctxText.split('\n').find((l) => l.startsWith(`[${code}]`)) || '';
+                answers[qKey] = { noul: line.includes('暗匣') ? 0.92 : 0.05 };
+            } else {
+                answers[qKey] = { noul: 0.1 };
+            }
+        }
+        return { ok: true, status: 200, text: async () => JSON.stringify({ answers }) };
+    };
+    const settingsStore = makeSettingsStore({
+        injection: {
+            topK: 1,
+            recallBudget: 6000,
+            maxFactsPerCharacter: 8,
+            decision: { mode: 'auto', timeoutMs: 2800 }
+        },
+        api: {
+            activeProfiles: { decision: 'dec_or' },
+            profiles: [{
+                id: 'dec_or',
+                protocol: 'gemini_decisions',
+                baseUrl: 'https://openrouter.ai/api/alpha/decisions',
+                model: 'perplexity/pplx-decider-v1.3:free'
+            }]
+        }
+    });
+    const decisionRouter = new DecisionRouter({ settingsStore, fetchImpl: mockFetch });
+    const pipe = new ReadPipeline({ vaultManager, vcs, settingsStore, decisionRouter });
+    const msgs = [{ is_user: true, mes: '沈璃藏起来的珍贵旧物到底收在哪？' }];
+    const res = await pipe.retrieveAndAssemble({ queryText: msgs[0].mes, recentMessages: msgs, allMessages: msgs });
+    assert.ok(res.recallText.includes('F0011-F0015 暗匣往事'), 'topK 已满时深度精排补位的新历史幕应安全进入 recallText 而不崩溃');
+});
+
+test('统一事务提交器：活跃库已切换到另一 vaultId 时拒绝提交并抛出 VAULT_CONFLICT', async (t) => {
+    const initFiles = {
+        'wiki/characters/沈璃.md': '---\ntitle: 沈璃\ncategory: character\n---\n\n## 核心设定\n灯塔守望员。\n'
+    };
+    const { vcs, commit: baseHead } = await setupVaultWithFiles(initFiles, t);
+    await vcs.createCommit({
+        vaultId: 'vault_other_chat',
+        chatId: 'chat_other',
+        filesMap: { 'wiki/characters/陌生人.md': '---\ntitle: 陌生人\ncategory: character\n---\n\n## 核心设定\n另一聊天角色。\n' },
+        floorRange: [1, 5],
+        compiledThrough: 5,
+        source: 'manual',
+        summary: '切换到另一个记忆库'
+    });
+    let disposed = false;
+    await assert.rejects(
+        () => commitVaultTransaction({
+            vcs,
+            baseHead,
+            baseFiles: initFiles,
+            nextFiles: { ...initFiles, 'wiki/characters/沈璃.md': initFiles['wiki/characters/沈璃.md'] + '\n- [F81] 错库写入\n' },
+            commitMeta: {
+                vaultId: baseHead.vaultId,
+                source: 'auto',
+                summary: '跨库提交应被阻止',
+                stagingVault: { dispose: () => { disposed = true; } }
+            }
+        }),
+        (err) => err?.code === 'VAULT_CONFLICT'
+    );
+    assert.equal(disposed, true, '跨库冲突时应及时销毁暂存库');
+    assert.equal((await vcs.getHeadCommit()).vaultId, 'vault_other_chat', '跨库冲突绝不得篡改当前活跃库 HEAD');
+});
+
 

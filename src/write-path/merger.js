@@ -145,16 +145,21 @@ function strictBigrams(normText) {
 }
 
 /**
- * 高置信单条条目定位器（用于 supersede_fact / update_hearsay / retire_hearsay / evolve_secret / retire_secret）：
+ * 高置信单条条目定位器，用于事实、认知和秘密的生命周期操作：
  * 优先按稳定事件 ID 精确匹配；无 ID 时仅接受精确子串或高覆盖实词 2-gram 唯一胜出项，
  * 单条指令最多匹配 1 条，杜绝模糊关键词一次扫射整页历史。
  */
-export function findBestMatchingBulletIndex(bullets = [], queryText = '', {
+export function findBestMatchingBulletIndex(bullets = [], queryText = '', options = {}) {
+    return locateMatchingBullet(bullets, queryText, options) ?? -1;
+}
+
+// null 表示存在竞争候选，-1 表示没有候选。
+function locateMatchingBullet(bullets, queryText, {
     selfNames = [],
     eventIndex = null,
     relPath = '',
     eventId = ''
-} = {}) {
+}) {
     if (!Array.isArray(bullets) || bullets.length === 0) return -1;
 
     // 1. 优先按稳定事件 ID 精确命中
@@ -212,12 +217,12 @@ export function findBestMatchingBulletIndex(bullets = [], queryText = '', {
     }
 
     if (scored.length === 0) return -1;
-    scored.sort((a, b) => (b.score - a.score) || (b.idx - a.idx));
-    if (scored.length >= 2) {
-        // 多条同分歧义且非完全指纹命中时，宁可保守跳过也不误取代无关事实
-        if (scored[0].score < 80 && Math.abs(scored[0].score - scored[1].score) < 6) return -1;
+    scored.sort((a, b) => b.score - a.score);
+    const [best, runnerUp] = scored;
+    if (runnerUp && (best.score === 100 ? runnerUp.score === 100 : best.score - runnerUp.score < 6)) {
+        return null;
     }
-    return scored[0].idx;
+    return best.idx;
 }
 
 /**
@@ -231,29 +236,23 @@ export function revealSecretInPage(page, { queryText = '', bulletIndex = -1, flo
     const secretSec = page.sections.find((s) => s.heading === '秘密');
     if (!secretSec) return { revealedCount: 0, locked: false };
     const prevSecrets = parseSectionBullets(secretSec.content);
-    const revealed = [];
-    const remainSecrets = [];
-    for (let i = 0; i < prevSecrets.length; i++) {
-        const line = prevSecrets[i];
-        const hit = bulletIndex >= 0
-            ? i === bulletIndex
-            : (Boolean(queryText) && isSameLoopTopic(line, queryText));
-        if (hit) revealed.push(line);
-        else remainSecrets.push(line);
+    const hitIdx = bulletIndex >= 0 ? bulletIndex : findBestMatchingBulletIndex(prevSecrets, queryText, {
+        selfNames: [page.frontmatter?.title, ...(page.frontmatter?.aliases || [])]
+    });
+    if (!Number.isInteger(hitIdx) || hitIdx < 0 || hitIdx >= prevSecrets.length) {
+        return { revealedCount: 0, locked: false };
     }
-    if (revealed.length === 0) return { revealedCount: 0, locked: false };
-    secretSec.content = formatSectionBullets(remainSecrets);
+    const [oldSecret] = prevSecrets.splice(hitIdx, 1);
+    secretSec.content = formatSectionBullets(prevSecrets);
     if (!isSectionLocked(page, '已知事实')) {
         const factSec = ensureSection(page, '已知事实');
         const flPrefix = floor > 0 ? `[F${floor}]` : '';
-        for (const oldSecret of revealed) {
-            const oldCite = extractBulletCite(oldSecret);
-            const effectiveCite = cite || (oldCite ? ` ${oldCite}` : '');
-            const cleanBody = stripWikiCite(oldSecret).replace(/^\[F\d+\]\s*/i, '').trim();
-            appendUniqueBullet(factSec, `${flPrefix}[秘密已曝光] ${cleanBody}${effectiveCite}`);
-        }
+        const oldCite = extractBulletCite(oldSecret);
+        const effectiveCite = cite || (oldCite ? ` ${oldCite}` : '');
+        const cleanBody = stripWikiCite(oldSecret).replace(/^\[F\d+\]\s*/i, '').trim();
+        appendUniqueBullet(factSec, `${flPrefix}[秘密已曝光] ${cleanBody}${effectiveCite}`);
     }
-    return { revealedCount: revealed.length, locked: false };
+    return { revealedCount: 1, locked: false };
 }
 
 // 生死/失踪/封印严格枚举白名单：防止副模型把长句剧情塞进 frontmatter.status 造成永久脏状态
@@ -764,7 +763,8 @@ export async function mergeChangeset({
             const prevItems = parseSectionBullets(sec.content);
             const selfNames = [entry.name, ...(entry.page.frontmatter?.aliases || [])];
             const matchQuery = op.target || op.value;
-            const hitIdx = findBestMatchingBulletIndex(prevItems, matchQuery, { selfNames });
+            const hitIdx = locateMatchingBullet(prevItems, matchQuery, { selfNames });
+            if (hitIdx === null) continue;
             const fromTag = op.from ? `[转述自:${resolveName(op.from)}] ` : '';
             if (op.op === 'retire_hearsay' || !op.value) {
                 if (hitIdx >= 0) {
@@ -807,7 +807,8 @@ export async function mergeChangeset({
             const prevSecrets = secretSec ? parseSectionBullets(secretSec.content) : [];
             const selfNames = [entry.name, ...(entry.page.frontmatter?.aliases || [])];
             const matchQuery = op.target || op.value;
-            const hitIdx = findBestMatchingBulletIndex(prevSecrets, matchQuery, { selfNames });
+            const hitIdx = locateMatchingBullet(prevSecrets, matchQuery, { selfNames });
+            if (hitIdx === null) continue;
             if (op.op === 'retire_secret' || !op.value) {
                 if (hitIdx >= 0) {
                     const [removedSecret] = prevSecrets.splice(hitIdx, 1);

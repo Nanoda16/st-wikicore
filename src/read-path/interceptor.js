@@ -24,7 +24,8 @@ import {
     isRetrospectiveQuery,
     parseActiveCastFromState,
     preparePageForInjection,
-    resolveCharacterTierConfig
+    resolveCharacterTierConfig,
+    stripCiteSuffix
 } from './view-renderer.js';
 
 function extractEndpointHost(rawUrl = '', fallbackHost = '') {
@@ -656,7 +657,12 @@ export class ReadPipeline {
                 const targetCharBudget = Math.min(Math.round(recallBudgetTotal * 0.6), Math.round(perPageBudgetEst * 1.15));
                 const extraBudget = Math.max(0, targetCharBudget - baseCharBudget);
                 if (extraBudget >= 500) {
-                    dynamicFactHeadroom = Math.min(28, Math.floor(extraBudget / 140));
+                    const page = parsePageMarkdown(selectedFiles[cand.relPath] || '');
+                    const factSec = page.sections.find((s) => s.heading === '已知事实');
+                    const facts = parseSectionBullets(factSec?.content || '');
+                    const factTokens = facts.reduce((total, fact) => total + estimateTokens('- ' + stripCiteSuffix(fact)), 0);
+                    const avgFactTokens = factTokens / Math.max(1, facts.length);
+                    dynamicFactHeadroom = Math.min(28, Math.floor(extraBudget / Math.max(24, avgFactTokens)));
                     tokenBudgetOverride = Math.max(tokenBudgetOverride, targetCharBudget);
                 }
             }
@@ -664,8 +670,9 @@ export class ReadPipeline {
                 ? resolveCharacterTierConfig(cand.charTier, inj.characterTiers, baseMaxFactsSetting)
                 : null;
             const effectiveMaxFacts = (tierCfg ? tierCfg.maxFacts : baseMaxFactsSetting) + dynamicFactHeadroom;
-            return { isDirectFocus, tokenBudgetOverride, dynamicFactHeadroom, effectiveMaxFacts };
+            return { tokenBudgetOverride, dynamicFactHeadroom, effectiveMaxFacts };
         };
+        const charHeadroom = new Map(ordered.map((cand) => [cand.pageId, planCharHeadroom(cand)]));
 
         // 第 3 层按需深度语义精排：
         // 当决策模型已开启且焦点人物存在超配额历史事实时，对同义/概括词漏筛做单跳并行语义精排（含历史幕补位），
@@ -688,7 +695,7 @@ export class ReadPipeline {
                 const rawMd = selectedFiles[cand.relPath] || '';
                 const archiveRel = cand.relPath?.endsWith('.md') ? cand.relPath.replace(/\.md$/, '-archive.md') : '';
                 const archiveMd = archiveRel ? (selectedFiles[archiveRel] || '') : '';
-                const { effectiveMaxFacts } = planCharHeadroom(cand);
+                const { effectiveMaxFacts } = charHeadroom.get(cand.pageId);
                 const isDecisionsProto = decisionCfg.protocol === 'gemini_decisions';
                 const maxCandForChar = isDecisionsProto
                     ? (focusChars.length > 1 ? 48 : 80)
@@ -801,7 +808,7 @@ export class ReadPipeline {
                 ? cand.relPath.replace(/\.md$/, '-archive.md')
                 : '';
             const archiveMd = archiveRel ? (selectedFiles[archiveRel] || '') : '';
-            const { tokenBudgetOverride, dynamicFactHeadroom } = planCharHeadroom(cand);
+            const { tokenBudgetOverride = 0, dynamicFactHeadroom = 0 } = charHeadroom.get(cand.pageId) || {};
             const semanticFactScores = deepFactScoresByPage.get(cand.pageId) || null;
             const page = preparePageForInjection(rawMd, {
                 secretMode: inj.secretMode || 'gm',

@@ -16,17 +16,8 @@ import {
     parseAndValidateChangeset
 } from './extractor.js';
 import { mergeChangeset, purgeFloorRangeFromFiles } from './merger.js';
-import {
-    EVENT_LINKS_PATH,
-    threeWayMergeEventLinksJson
-} from '../engine/event-links.js';
-import {
-    LOOPS_LEDGER_PATH,
-    threeWayMergeLedgerJson
-} from '../engine/loop-ledger.js';
-import { commitVaultTransaction } from './vault-transaction.js';
+import { commitVaultTransaction, threeWayMergeFile } from './vault-transaction.js';
 import { evaluateReviewGate, runCombinedLint } from './rp-lint.js';
-import { parsePageMarkdown, serializePageMarkdown } from '../engine/markdown-ast.js';
 import {
     executeArcCompilationPass,
     executeAutoHideAfterCompile,
@@ -43,67 +34,7 @@ import {
     runAutoMaintenanceHooks
 } from './vault-maintenance.js';
 
-// 待审与并发合入时的类型感知三方合并（按文件类型分派：loops.json 走结构化账本合并，.md 走 Markdown AST 行级并集合并）：
-// - current 与 base 相同（没人动过）-> 直接用 incoming
-// - current 已等于 incoming -> 跳过
-// - 两边都改过同一页 -> 按类型合并，杜绝把 JSON 喂给 Markdown 解析器静默吞变更或拼坏语法。
-export function threeWayMergeFile(base, current, incoming, relPath = '') {
-    if (incoming === undefined) return current;
-    if (current === incoming) return current;
-    if (current === base || current === undefined) return incoming;
-    const isLedgerJson = relPath === LOOPS_LEDGER_PATH
-        || (!relPath && typeof incoming === 'string' && incoming.trim().startsWith('{') && incoming.includes('"items"') && incoming.includes('"updatedThrough"'));
-    if (isLedgerJson) {
-        return threeWayMergeLedgerJson(base, current, incoming);
-    }
-    const isEventLinksJson = relPath === EVENT_LINKS_PATH
-        || (!relPath && typeof incoming === 'string' && incoming.trim().startsWith('{') && incoming.includes('"events"') && incoming.includes('"updatedThrough"'));
-    if (isEventLinksJson) {
-        return threeWayMergeEventLinksJson(base, current, incoming);
-    }
-    try {
-        const basePage = parsePageMarkdown(base || '');
-        const curPage = parsePageMarkdown(current);
-        const inPage = parsePageMarkdown(incoming);
-        const baseSecs = new Map(basePage.sections.map((s) => [s.heading, s.content || '']));
-        let changed = false;
-        for (const inSec of inPage.sections) {
-            const curSec = curPage.sections.find((s) => s.heading === inSec.heading);
-            const baseLines = new Set((baseSecs.get(inSec.heading) || '').split('\n').map((l) => l.trim()));
-            const addedLines = (inSec.content || '').split('\n').filter((l) => l.trim() && !baseLines.has(l.trim()));
-            if (!curSec) {
-                if (addedLines.length) { curPage.sections.push({ heading: inSec.heading, content: addedLines.join('\n'), locked: false }); changed = true; }
-                continue;
-            }
-            const curLines = new Set((curSec.content || '').split('\n').map((l) => l.trim()));
-            const toAppend = addedLines.filter((l) => !curLines.has(l.trim()));
-            if (toAppend.length) {
-                curSec.content = [curSec.content, ...toAppend].filter((x) => x !== '').join('\n');
-                changed = true;
-            }
-        }
-        // 合并 frontmatter 中可累加的数组字段（aliases / sources），避免仅改元数据却无小节新增时丢失
-        for (const listKey of ['aliases', 'sources']) {
-            const baseArr = new Set(Array.isArray(basePage.frontmatter?.[listKey]) ? basePage.frontmatter[listKey] : []);
-            const curArr = Array.isArray(curPage.frontmatter?.[listKey]) ? [...curPage.frontmatter[listKey]] : [];
-            const curSet = new Set(curArr);
-            const inArr = Array.isArray(inPage.frontmatter?.[listKey]) ? inPage.frontmatter[listKey] : [];
-            for (const item of inArr) {
-                if (item && !baseArr.has(item) && !curSet.has(item)) {
-                    curArr.push(item);
-                    curSet.add(item);
-                    changed = true;
-                }
-            }
-            if (curArr.length && curPage.frontmatter) curPage.frontmatter[listKey] = curArr;
-        }
-        return changed ? serializePageMarkdown(curPage) : current;
-    } catch { /* 解析失败走行级兜底 */ }
-    const baseSet = new Set(String(base || '').split('\n').map((l) => l.trim()));
-    const curSet = new Set(String(current).split('\n').map((l) => l.trim()));
-    const extra = String(incoming).split('\n').filter((l) => l.trim() && !baseSet.has(l.trim()) && !curSet.has(l.trim()));
-    return extra.length ? `${current}\n${extra.join('\n')}` : current;
-}
+export { threeWayMergeFile } from './vault-transaction.js';
 
 const QUEUE_STATE_KEY = 'compile_queue_state_v1';
 const REVIEWS_KEY = 'pending_reviews_v1';
@@ -634,7 +565,6 @@ export class CompileJobQueue {
             baseFiles: currentFiles,
             nextFiles: merged.nextFiles,
             isContextValid: () => this._isSameChatAndVault(targetVaultId, targetChatId),
-            threeWayMergeFile,
             onRebased: () => {
                 this._pushLog(`[${batchId}] 检测到编译期间有手动编辑，已自动三方合并保留你的修改`);
             },

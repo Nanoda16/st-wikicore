@@ -80,6 +80,14 @@ async function run() {
 
     // 预先建立角色“李青-青云宗”（不在场，且给其「核心设定」小节加锁）以及已死亡角色“赵铁柱”
     const initFiles = await vcs.getActiveFiles();
+    assert.ok(!Object.keys(initFiles).some(p => p.startsWith('wiki/characters/')));
+    // 以下锁保护及在场测试使用显式人物夹具，不依赖宿主预建人物。
+    const { createCharacterTemplate } = await import('../src/engine/markdown-ast.js');
+    for (const title of ['林雪', '主角']) {
+        initFiles['wiki/characters/' + title + '.md'] = createCharacterTemplate({
+            title, tier: 'core', firstFloor: 0, coreSetting: title === '林雪' ? '青云宗外门剑修' : '玩家角色'
+        });
+    }
     const liqingPage = parsePageMarkdown([
         '---',
         'title: 李青-青云宗',
@@ -4136,6 +4144,7 @@ async function run() {
         // 28.3 共享 renameEntityPage：级联修双链 + 同步迁移 *-archive.md + 同步迁移 loops.json 归属
         const filesBeforeRename = {
             ...reconciledManual.filesMap,
+            'wiki/_meta/canon.md': reconciledManual.filesMap['wiki/_meta/canon.md'] + '\n- [[林雪]] 负责保管宗门令牌。\n',
             'wiki/characters/林雪-archive.md': '---\ntitle: 林雪 历史归档\ncategory: archive\n---\n\n## 归档事实\n- [F1] 初入山门\n'
         };
         const renamedRes = renameEntityPage(filesBeforeRename, {

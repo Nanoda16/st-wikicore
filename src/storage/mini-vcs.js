@@ -1,6 +1,6 @@
 // 内容寻址版本库 Mini-VCS：SHA-256 Blob 去重、Commit 树、50ms 回滚、分支自动隔离与 0 楼自动建库
 
-import { buildCoreMetaPageAst, createCharacterTemplate, serializePageMarkdown } from '../engine/markdown-ast.js';
+import { buildCoreMetaPageAst, CORE_META_PATHS, serializePageMarkdown } from '../engine/markdown-ast.js';
 import {
     computeFloorBoundaryAnchor,
     createFloorSpace,
@@ -487,61 +487,12 @@ export class MiniVCS {
         }
     }
 
-    // 0 楼新聊天自动初始化 Vault（根据当前角色卡 name/description 与用户名生成初始骨架）
-    async initializeNewVault({
-        characterName = '角色',
-        characterDescription = '',
-        userName = '主角',
-        worldNotes = ''
-    } = {}) {
+    // 新库只建元数据骨架。卡名和账户昵称不能证明人物身份或在场状态。
+    async initializeNewVault() {
         const vaultId = generateId('vault');
-        const safeChar = String(characterName || '角色').trim() || '角色';
-        const safeUser = String(userName || '主角').trim() || '主角';
-        const shortDesc = String(characterDescription || '').trim().slice(0, 600);
-
-        const canonMd = serializePageMarkdown(buildCoreMetaPageAst('wiki/_meta/canon.md', {
-            characterName: safeChar,
-            userName: safeUser,
-            worldNotes
-        }));
-        const stateMd = serializePageMarkdown(buildCoreMetaPageAst('wiki/_meta/state.md', {
-            characterName: safeChar,
-            userName: safeUser,
-            withInitialScene: true
-        }));
-        const timelineMd = serializePageMarkdown(buildCoreMetaPageAst('wiki/_meta/timeline.md'));
-        const foreshadowMd = serializePageMarkdown(buildCoreMetaPageAst('wiki/_meta/foreshadowing.md'));
-
-        const charMd = createCharacterTemplate({
-            title: safeChar,
-            summary: shortDesc ? shortDesc.split('\n')[0].slice(0, 80) : `${safeChar} 初始角色档案`,
-            status: 'alive',
-            tier: 'core',
-            firstFloor: 0,
-            updatedThrough: 0,
-            coreSetting: shortDesc || '待随剧情展开补充。'
-        });
-
-        const userMd = createCharacterTemplate({
-            title: safeUser,
-            summary: `${safeUser}（玩家角色）基础档案`,
-            status: 'alive',
-            tier: 'core',
-            firstFloor: 0,
-            updatedThrough: 0,
-            coreSetting: '玩家操控角色，随剧情推进持续更新。'
-        });
-
-        const filesMap = {
-            'wiki/_meta/canon.md': canonMd,
-            'wiki/_meta/state.md': stateMd,
-            'wiki/_meta/timeline.md': timelineMd,
-            'wiki/_meta/foreshadowing.md': foreshadowMd,
-            [`wiki/characters/${safeChar}.md`]: charMd
-        };
-        if (safeUser !== safeChar) {
-            filesMap[`wiki/characters/${safeUser}.md`] = userMd;
-        }
+        const filesMap = Object.fromEntries(CORE_META_PATHS.map(path => [
+            path, serializePageMarkdown(buildCoreMetaPageAst(path))
+        ]));
 
         const commit = await this.createCommit({
             vaultId,
@@ -550,7 +501,7 @@ export class MiniVCS {
             floorRange: [0, 0],
             compiledThrough: 0,
             source: 'auto',
-            summary: `初始化记忆库（${safeChar} / ${safeUser}）`,
+            summary: '初始化空白记忆库',
             activate: true
         });
         return commit;
@@ -572,9 +523,6 @@ export class MiniVCS {
         chatMetadata = {},
         validFloorCount = 0,
         autoInitThreshold = 20,
-        characterName = '角色',
-        characterDescription = '',
-        userName = '主角',
         persistMetadata = null
     }) {
         this._bindingDepth += 1;
@@ -595,11 +543,7 @@ export class MiniVCS {
 
             // 未绑定记忆库：区分新开局与存量老档
             if (validFloorCount <= autoInitThreshold) {
-                const commit = await this.initializeNewVault({
-                    characterName,
-                    characterDescription,
-                    userName
-                });
+                const commit = await this.initializeNewVault();
                 const nextPtr = this.buildMetadataPointer(commit);
                 if (chatMetadata && typeof chatMetadata === 'object') {
                     chatMetadata.wikicore = nextPtr;

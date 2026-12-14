@@ -69,9 +69,7 @@ export async function bootstrapWikiCoreApp({
         const ctx = getCtx();
         const ch = ctx?.characters?.[ctx?.characterId];
         return {
-            characterName: ch?.name || ctx?.name2 || '林雪',
-            characterDescription: ch?.description || '',
-            userName: ctx?.name1 || '主角'
+            characterName: ch?.name || ctx?.name2 || 'vault'
         };
     };
 
@@ -231,15 +229,11 @@ export async function bootstrapWikiCoreApp({
             app.sendStatusBar?.reset();
             const msgs = getMessages();
             const validFloors = totalFloors(msgs); // 含 /hide 楼：楼层口径统一为 chat 数组位置
-            const charInfo = getCharacterInfo();
             const chatMetadata = getChatMetadata();
             const res = await vcs.bindChatContext({
                 chatMetadata,
                 validFloorCount: validFloors,
                 autoInitThreshold: Number(settingsStore.get().runner.batchSize || 20),
-                characterName: charInfo.characterName,
-                characterDescription: charInfo.characterDescription,
-                userName: charInfo.userName,
                 persistMetadata: async (pointer) => {
                     if (myGen !== chatBindGen) return;
                     await persistMetadataPointer(pointer);

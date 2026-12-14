@@ -181,7 +181,7 @@
 
     <script type="module">
         import { bootstrapWikiCoreApp } from '../index.js';
-        import { parsePageMarkdown, serializePageMarkdown, setSectionLocked } from '../src/engine/markdown-ast.js';
+        import { createCharacterTemplate, parsePageMarkdown, serializePageMarkdown, setSectionLocked } from '../src/engine/markdown-ast.js';
 
         // 构造 30 楼仙侠测试剧本（带内嵌小白X 旧总结块）
         const STORY_BEATS = [
@@ -396,9 +396,9 @@
         await app.settingsStore.setApiKey('default-openai', 'sk-playground-demo-key');
 
         // 预跑一次 1-10 楼编译，使知识库立刻有真实双链、别名与历史节点
-        const initCommit = await app.vcs.initializeNewVault(app.getCharacterInfo());
+        const initCommit = await app.vcs.initializeNewVault();
         const baseFiles = await app.vcs.readTreeFiles(initCommit.tree);
-        const lx = parsePageMarkdown(baseFiles['wiki/characters/林雪.md']);
+        const lx = parsePageMarkdown(createCharacterTemplate({ title: '林雪', tier: 'core', coreSetting: '青云宗外门剑修' }));
         lx.frontmatter.aliases = ['雪儿', '林师姐'];
         lx.sections.find((s) => s.heading === '秘密').content = '- 暗中持有血月教密令，尚未告知主角';
         setSectionLocked(lx, '核心设定', true);

@@ -444,34 +444,20 @@ export function parseWikiBullet(rawLine) {
 }
 
 /** 核心 _meta 四件套标准 AST 单一事实源（同时供 0 楼建库 initializeNewVault 与合并器缺失自愈共用）。 */
-export function buildCoreMetaPageAst(relPath, {
-    fallbackTitle = '',
-    characterName = '',
-    userName = '',
-    worldNotes = '',
-    withInitialScene = false
-} = {}) {
+export function buildCoreMetaPageAst(relPath, { fallbackTitle = '' } = {}) {
     if (relPath === 'wiki/_meta/canon.md') {
-        const hasActors = Boolean(characterName && userName);
-        const coreBody = worldNotes
-            ? `- ${String(worldNotes).trim()}`
-            : (hasActors
-                ? `- 本局核心角色：[[${characterName}]] 与 [[${userName}]]。`
-                : '- 随剧情与人物档案自动维护。');
         return {
             frontmatter: {
-                title: fallbackTitle || (hasActors ? '世界观与既定铁律' : '世界观核心铁律'),
+                title: fallbackTitle || '世界观核心铁律',
                 category: '_meta',
-                summary: hasActors
-                    ? `${characterName} 与 ${userName} 的核心设定与不可违背事实`
-                    : '本局故事的不可违背世界观与视角纪律',
+                summary: '本局故事的不可违背世界观与视角纪律',
                 aliases: ['canon', '世界观'],
                 tags: ['_meta', 'canon'],
                 updated_through: 0
             },
             intro: '',
             sections: [
-                { heading: '核心世界观', locked: false, content: coreBody },
+                { heading: '核心世界观', locked: false, content: '- 随剧情与人物档案自动维护。' },
                 {
                     heading: '不可违背铁律',
                     locked: false,
@@ -481,7 +467,6 @@ export function buildCoreMetaPageAst(relPath, {
         };
     }
     if (relPath === 'wiki/_meta/state.md') {
-        const hasActors = Boolean(withInitialScene && characterName && userName);
         return {
             frontmatter: {
                 title: fallbackTitle || '当前场景状态快照',
@@ -496,17 +481,17 @@ export function buildCoreMetaPageAst(relPath, {
                 {
                     heading: '当前时间与地点',
                     locked: false,
-                    content: withInitialScene ? '- 剧情时间：序幕开始\n- 当前地点：待定' : ''
+                    content: ''
                 },
                 {
                     heading: '当前在场角色',
                     locked: false,
-                    content: hasActors ? `- [[${characterName}]]\n- [[${userName}]]` : ''
+                    content: ''
                 },
                 {
                     heading: '进行中事件',
                     locked: false,
-                    content: withInitialScene ? '- 故事刚刚开启。' : ''
+                    content: ''
                 }
             ]
         };

@@ -196,8 +196,7 @@ export function createRunnerTab(app) {
         if (showColdWizard) {
             const chatMeta = app.getChatMetadata();
             const legacyCards = detectLegacyXiaoBaiXData({ chatMetadata: chatMeta, messages });
-            const charInfo = app.getCharacterInfo();
-            const candidates = prescanCandidateEntities(messages, charInfo);
+            const candidates = prescanCandidateEntities(messages);
 
             const wizard = document.createElement('section');
             wizard.className = 'wc-section';
@@ -215,7 +214,7 @@ export function createRunnerTab(app) {
                         </label>
                     </div>
                     <div class="wc-field">
-                        <span class="wc-label">预扫候选实体（${candidates.length}）</span>
+                        <span class="wc-label">正文重复称呼（${candidates.length}）</span>
                         <div class="wc-chip-bar">
                             ${candidates.slice(0, 10).map((c) => `<span class="wc-tag">${esc(c.name)} (${c.hits})</span>`).join('') || '<span class="wc-muted">暂无</span>'}
                         </div>
@@ -254,9 +253,6 @@ export function createRunnerTab(app) {
                         jobQueue: app.jobQueue,
                         messages,
                         chatMetadata: chatMeta,
-                        characterName: charInfo.characterName,
-                        characterDescription: charInfo.characterDescription,
-                        userName: charInfo.userName,
                         importLegacyCards: importLegacy,
                         startFloor,
                         endFloor,

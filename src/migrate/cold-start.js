@@ -63,9 +63,8 @@ export function detectLegacyXiaoBaiXData({ chatMetadata = {}, messages = [] } = 
     return cards;
 }
 
-// 零 LLM 快速预扫存量聊天中的高频说话人与候选专有名词实体
-export function prescanCandidateEntities(messages = [], { characterName = '', userName = '' } = {}) {
-    const speakerCount = new Map();
+// 只统计正文中的重复称呼，不把宿主发言标签当作人物。
+export function prescanCandidateEntities(messages = []) {
     const mentionCount = new Map();
 
     // 提取引号内称呼或常见中文人名/地名高频片段（轻量启发式，仅作向导预览确认用）
@@ -73,9 +72,6 @@ export function prescanCandidateEntities(messages = [], { characterName = '', us
 
     for (const msg of messages || []) {
         if (!isCompilableMessage(msg)) continue; // /hide 楼是正常对话，要参与预扫；只跳过空消息与酒馆注释
-        const name = String(msg.name || '').trim();
-        if (name) speakerCount.set(name, (speakerCount.get(name) || 0) + 1);
-
         const body = String(msg.mes || msg.content || '');
         let m;
         while ((m = bracketRe.exec(body)) !== null) {
@@ -86,27 +82,11 @@ export function prescanCandidateEntities(messages = [], { characterName = '', us
         }
     }
 
-    const candidates = [];
-    const seen = new Set();
-
-    const add = (name, category, hits) => {
-        const clean = String(name || '').trim();
-        if (!clean || seen.has(clean)) return;
-        seen.add(clean);
-        candidates.push({ name: clean, category, hits });
-    };
-
-    if (characterName) add(characterName, 'character', speakerCount.get(characterName) || 1);
-    if (userName) add(userName, 'character', speakerCount.get(userName) || 1);
-
-    for (const [name, cnt] of Array.from(speakerCount.entries()).sort((a, b) => b[1] - a[1])) {
-        add(name, 'character', cnt);
-    }
-    for (const [term, cnt] of Array.from(mentionCount.entries()).sort((a, b) => b[1] - a[1]).slice(0, 20)) {
-        if (cnt >= 2) add(term, 'lore', cnt);
-    }
-
-    return candidates;
+    return [...mentionCount.entries()]
+        .filter(([, count]) => count >= 2)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 20)
+        .map(([name, hits]) => ({ name, category: 'lore', hits }));
 }
 
 export function formatLegacyCardsAsRawMarkdown(cards = []) {
@@ -163,9 +143,6 @@ export async function startColdStartWizard({
     jobQueue,
     messages = [],
     chatMetadata = {},
-    characterName = '角色',
-    characterDescription = '',
-    userName = '主角',
     importLegacyCards = true,
     startFloor = 1,
     endFloor = null,
@@ -177,11 +154,7 @@ export async function startColdStartWizard({
     const legacyCards = importLegacyCards ? detectLegacyXiaoBaiXData({ chatMetadata, messages }) : [];
 
     // 1. 初始化冷启动基础库
-    let commit = await vcs.initializeNewVault({
-        characterName,
-        characterDescription,
-        userName
-    });
+    let commit = await vcs.initializeNewVault();
 
     // 2. 若选择导入旧总结卡片作为对照线索，写入只读 raw/legacy_xiaobaix/cards.md
     if (legacyCards.length > 0) {

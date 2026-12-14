@@ -4,6 +4,7 @@
 // 权限分三档（settings.agent.permission）：readonly / ask / auto，所有写入走独立 commit 可回滚。
 
 import { parsePageMarkdown, serializePageMarkdown, isPageLocked } from '../engine/markdown-ast.js';
+import { stripReasoningTags, unwrapCodeFence } from '../engine/llm-output.js';
 import { parseRawSliceFloors, extractRawFloorRange as extractRawFloorRangeBase } from '../engine/raw-slice.js';
 import { estimateTokens } from '../read-path/view-renderer.js';
 import { DEFAULT_STRIP_TAGS } from '../config/defaults.js';
@@ -220,14 +221,12 @@ export function extractRawFloorRange({
     });
 }
 
-const AGENT_THINK_TAG_RE = /<(?:think|thinking|thought|think_nya)\b[^>]*>[\s\S]*?<\/(?:think|thinking|thought|think_nya)>/gi;
-
 /** 从模型回复里解析工具调用：纯 JSON 或 ```json 代码块，或混杂文本中的第一个含 tool 的对象。 */
 export function parseAgentToolCall(text) {
-const raw = String(text || '').replace(AGENT_THINK_TAG_RE, '').trim();
+const raw = stripReasoningTags(text, { includeExtended: true });
 const candidates = [];
-const fence = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
-if (fence) candidates.push(fence[1].trim());
+const unwrapped = unwrapCodeFence(raw);
+if (unwrapped && unwrapped !== raw) candidates.push(unwrapped);
 candidates.push(raw);
 const braceStart = raw.indexOf('{');
 if (braceStart >= 0) candidates.push(raw.slice(braceStart));
@@ -794,7 +793,7 @@ export async function runAgentTurn({
         }
 
         if (turn.toolCalls.length === 0) {
-            const reply = String(turn.content || '').replace(AGENT_THINK_TAG_RE, '').trim() || '（助手没有返回内容）';
+            const reply = stripReasoningTags(turn.content, { includeExtended: true }) || '（助手没有返回内容）';
             session.messages.push({ role: 'assistant', content: reply, ts: Date.now() });
             return { reply, activities, hitMaxRounds: false, aborted: false, compactedCount, protocol: activeProtocol };
         }
@@ -964,7 +963,7 @@ export async function compactAgentSession({
             ];
             const rawSum = await callModel(compactPrompt, { signal, tools: null });
             const rawSumText = (rawSum && typeof rawSum === 'object') ? String(rawSum.content || '') : String(rawSum || '');
-            const cleanSum = rawSumText.replace(AGENT_THINK_TAG_RE, '').trim();
+            const cleanSum = stripReasoningTags(rawSumText, { includeExtended: true });
             if (cleanSum.length >= 20) {
                 summaryText = `【上下文压缩摘要】\n${cleanSum}`;
                 mode = 'llm';

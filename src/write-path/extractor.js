@@ -3,6 +3,7 @@
 import { DEFAULT_PROMPTS, DEFAULT_STRIP_TAGS, LOCKED_EXTRACTION_SCHEMA, resolveExtractDetailPreset } from '../config/defaults.js';
 import { hash8 } from '../storage/mini-vcs.js';
 import { createFloorSpace, isCompilableMessage } from '../engine/floors.js';
+import { extractJsonObjectSlice } from '../engine/llm-output.js';
 import { loadOrBootstrapLedger, selectLoopsForAudit } from '../engine/loop-ledger.js';
 import { parsePageMarkdown, parseSectionBullets } from '../engine/markdown-ast.js';
 import { composeMessagesWithStPreset } from './st-preset-bridge.js';
@@ -336,31 +337,11 @@ export function buildExtractionMessages({ rawBatch, batchId, entityIndex, settin
 }
 
 function extractJsonObjectText(rawText) {
-    let s = String(rawText || '').trim();
-    // 优先提取最后一个 <wikicore_json>...</wikicore_json> 收口标签，兼容前置预设触发思维链
-    const tagMatches = Array.from(s.matchAll(/<wikicore_json>([\s\S]*?)<\/wikicore_json>/gi));
-    if (tagMatches.length > 0) {
-        s = tagMatches[tagMatches.length - 1][1].trim();
-    } else if (/<wikicore_json>/i.test(s)) {
-        const openIdx = s.toLowerCase().lastIndexOf('<wikicore_json>');
-        s = s.slice(openIdx + '<wikicore_json>'.length).trim();
-    }
-    // 剥离模型可能夹带的 <think>...</think> 推理段
-    s = s.replace(/<(?:think|thinking|thought)>[\s\S]*?<\/(?:think|thinking|thought)>/gi, '').trim();
-    const fence = s.match(/```(?:json)?\s*([\s\S]*?)```/i);
-    if (fence) {
-        s = fence[1].trim();
-    } else if (/^```(?:json)?/i.test(s)) {
-        // 截断时可能只有开头 ```json 没有结尾 ```
-        s = s.replace(/^```(?:json)?\s*/i, '').trim();
-    }
-    const firstBrace = s.indexOf('{');
-    if (firstBrace >= 0) {
-        const lastBrace = s.lastIndexOf('}');
-        // 如果完整闭合取到最后一个 }，否则保留从 { 到末尾交给截断修复器
-        s = lastBrace > firstBrace ? s.slice(firstBrace) : s.slice(firstBrace);
-    }
-    return s;
+    return extractJsonObjectSlice(rawText, {
+        tagName: 'wikicore_json',
+        includeExtendedThink: false,
+        allowTruncated: true
+    });
 }
 
 // 截断 JSON 自动闭合修复器：救回因模型输出触及 max_tokens 而在末尾截断的合法前缀

@@ -1,5 +1,15 @@
 // OpenAI 兼容 API 客户端：直连、/models 拉取、连通测试、酒馆代理/Profile 复用、超时重试与可选 Embedding
 
+import {
+    detectDecisionsVendor,
+    getDefaultDecisionModel,
+    normalizeDecisionsUrl
+} from '../config/profile-protocol.js';
+import { parseJsonObjectFromLlm } from '../engine/llm-output.js';
+
+export { detectDecisionsVendor, normalizeDecisionsUrl };
+export const normalizeGeminiDecisionsUrl = normalizeDecisionsUrl;
+
 export function normalizeBaseUrl(rawUrl) {
     let url = String(rawUrl || '').trim();
     if (!url) return '';
@@ -154,14 +164,7 @@ export async function testConnection({ baseUrl, apiKey = '', model, useStProxy =
 
     const latencyMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
     const content = json?.choices?.[0]?.message?.content ?? '';
-    let jsonValid = false;
-    try {
-        const cleaned = content.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
-        const parsed = JSON.parse(cleaned);
-        jsonValid = Boolean(parsed && typeof parsed === 'object');
-    } catch {
-        jsonValid = false;
-    }
+    const jsonValid = Boolean(parseJsonObjectFromLlm(content, { tagName: '' }));
 
     return {
         ok: true,
@@ -488,45 +491,6 @@ export async function createEmbeddingsBatch({
     }
 }
 
-/** 识别专化决策接口所属协议厂商（google 使用 input + x-goog-api-key；openrouter / systemone 使用 state + Bearer）。 */
-export function detectDecisionsVendor(rawUrl = '', model = '') {
-    const u = String(rawUrl || '').trim().toLowerCase();
-    const m = String(model || '').trim().toLowerCase();
-    if (u.includes('openrouter.ai') || u.includes('/api/alpha/decisions')) return 'openrouter';
-    if (u.includes('typesafe.ai') || u.includes('/systemone')) return 'systemone';
-    if (u.includes('googleapis.com') || u.includes('/v1beta/decisions')) return 'google';
-    if (m.includes('pplx-decider') || m.includes('lingdt-decision') || m.includes(':free') || m.includes('jev') || m.includes('liquid/d1')) {
-        return u.includes('/systemone') ? 'systemone' : 'openrouter';
-    }
-    return 'google';
-}
-
-/** 规范化专化 Decisions API 端点地址（兼容 Google /v1beta/decisions、OpenRouter /api/alpha/decisions 与 TypeSafe/OpenJev /v1/systemone）。 */
-export function normalizeGeminiDecisionsUrl(rawUrl = '', { vendor = '' } = {}) {
-    let url = String(rawUrl || '').trim();
-    const v = vendor || detectDecisionsVendor(url);
-    if (!url) {
-        if (v === 'openrouter') return 'https://openrouter.ai/api/alpha/decisions';
-        if (v === 'systemone') return 'https://api.typesafe.ai/v1/systemone';
-        return 'https://generativelanguage.googleapis.com/v1beta/decisions';
-    }
-    url = url.replace(/\/+$/, '');
-    if (/\/decisions$/i.test(url) || /\/systemone$/i.test(url)) return url;
-    if (/openrouter\.ai/i.test(url)) {
-        const origin = url.replace(/\/api(?:\/(?:v1|alpha))?$/i, '');
-        return `${origin}/api/alpha/decisions`;
-    }
-    if (/typesafe\.ai/i.test(url)) {
-        return /\/v1$/i.test(url) ? `${url}/systemone` : `${url}/v1/systemone`;
-    }
-    if (/\/v1beta$/i.test(url) || /\/v1alpha$/i.test(url) || /\/v1$/i.test(url)) {
-        return `${url}/decisions`;
-    }
-    return `${url}/v1beta/decisions`;
-}
-
-export const normalizeDecisionsUrl = normalizeGeminiDecisionsUrl;
-
 /** 拉取专化决策模型列表（OpenRouter 自动走 ?output_modalities=decisions 并将 :free 免费模型置顶）。 */
 export async function fetchDecisionModels({
     baseUrl = '',
@@ -634,7 +598,7 @@ export async function callGeminiDecisions({
         }
     }
 
-    const defaultModel = vendor === 'openrouter' ? 'perplexity/pplx-decider-v1.3:free' : 'gemini-decision-1';
+    const defaultModel = getDefaultDecisionModel(vendor);
     const effModel = String(model || defaultModel).trim() || defaultModel;
     const effTimeout = Math.max(800, Number(timeoutMs || 4500));
     const cacheKey = `${endpoint}::${effModel}`;

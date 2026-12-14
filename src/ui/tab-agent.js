@@ -13,6 +13,7 @@ import {
     compactAgentSession,
     extractRawFloorRange
 } from '../agent/wiki-agent.js';
+import { esc } from './dom-utils.js';
 import { showToast } from './workspace-dialog.js';
 
 const PERMISSION_LABELS = {
@@ -26,12 +27,6 @@ const QUICK_PROMPTS = [
     '核对某个角色页与对应楼层原文的差异，找出写错或漏记的地方',
     '列出当前 Wiki 里重复、碎片化或明显路人的词条，给出整理建议'
 ];
-
-function esc(s) {
-    return String(s ?? '').replace(/[&<>"']/g, (c) => ({
-        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
-    }[c]));
-}
 
 function summarizeToolArgs(callJson) {
     if (!callJson) return '';

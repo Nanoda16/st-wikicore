@@ -1,16 +1,9 @@
 // 页签：注入透视（渐进披露版：首屏仅放「场景档位 + 视角与决策开关 + 实时透视镜」，所有精细数字预算与检索权重收进带摘要的折叠面板）
 
-import { resolveDecisionProtocol } from '../read-path/decision-router.js';
+import { resolveDecisionProtocol } from '../config/profile-protocol.js';
 import { DEFAULT_TIER_BUDGETS } from '../read-path/view-renderer.js';
+import { esc } from './dom-utils.js';
 import { showToast } from './workspace-dialog.js';
-
-function esc(s) {
-    return String(s ?? '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
-}
 
 function fmtPresetChip(v) {
     if (v >= 1000 && v % 1000 === 0) return `${v / 1000}k`;

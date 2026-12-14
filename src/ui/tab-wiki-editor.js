@@ -22,6 +22,7 @@ import {
 } from '../engine/loop-ledger.js';
 import { commitVaultTransaction } from '../write-path/vault-transaction.js';
 import { mergeEntityPages, renameEntityPage, revealSecretInPage } from '../write-path/merger.js';
+import { esc } from './dom-utils.js';
 import { showToast } from './workspace-dialog.js';
 
 const LOCK_SVG = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="3.5" y="7" width="9" height="6.5" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg>`;
@@ -57,14 +58,6 @@ const CATEGORY_ORDER = {
 function parseDisplayBullet(rawLine) {
     const info = parseWikiBullet(rawLine);
     return { cleanText: info.displayText, floorNum: info.floorNum, rawLine };
-}
-
-function esc(s) {
-    return String(s ?? '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
 }
 
 function renderPreviewHtml(markdown) {

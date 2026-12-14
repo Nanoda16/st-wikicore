@@ -3,15 +3,17 @@
 import { buildLegacyConflictChecklist, detectLegacyXiaoBaiXData } from '../migrate/cold-start.js';
 import { exportObsidianZipWithMeta, importObsidianZip, previewObsidianZipImport } from '../storage/obsidian-zip.js';
 import { runCombinedLint } from '../write-path/rp-lint.js';
+import {
+    canShareFile,
+    createKeptBlobUrl,
+    esc,
+    formatBytes,
+    isLikelyMobileWebView,
+    triggerAnchorDownload,
+    triggerDataUrlDownload,
+    triggerDownload
+} from './dom-utils.js';
 import { showToast } from './workspace-dialog.js';
-
-function esc(s) {
-    return String(s ?? '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
-}
 
 function renderLineDiff(before, after) {
     const oldLines = String(before || '').split('\n');
@@ -31,86 +33,6 @@ function renderLineDiff(before, after) {
         }
     }
     return rows.join('') || '<div class="wc-diff-line wc-muted">（仅空白或顺序微调）</div>';
-}
-
-function formatBytes(n) {
-    const b = Math.max(0, Number(n) || 0);
-    if (b < 1024) return `${b} B`;
-    if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
-    return `${(b / (1024 * 1024)).toFixed(2)} MB`;
-}
-
-// 多槽位保活 Blob URL 池：绝不因连续点击不同导出按钮而提前 revoke 上一次的下载流，避免移动端异步落盘变 0B
-const MAX_KEPT_BLOB_URLS = 10;
-const BLOB_URL_TTL_MS = 15 * 60 * 1000;
-const activeBlobPool = [];
-
-function createKeptBlobUrl(blob) {
-    const url = URL.createObjectURL(blob);
-    const entry = { url, timer: null };
-    entry.timer = setTimeout(() => {
-        const idx = activeBlobPool.indexOf(entry);
-        if (idx >= 0) activeBlobPool.splice(idx, 1);
-        try { URL.revokeObjectURL(entry.url); } catch { /* ignore */ }
-    }, BLOB_URL_TTL_MS);
-    activeBlobPool.push(entry);
-    while (activeBlobPool.length > MAX_KEPT_BLOB_URLS) {
-        const oldest = activeBlobPool.shift();
-        if (oldest?.timer) clearTimeout(oldest.timer);
-        if (oldest?.url) {
-            try { URL.revokeObjectURL(oldest.url); } catch { /* ignore */ }
-        }
-    }
-    return url;
-}
-
-function isLikelyMobileWebView() {
-    if (typeof navigator === 'undefined') return false;
-    const ua = String(navigator.userAgent || '');
-    const hasTauri = typeof window !== 'undefined' && Boolean(window.__TAURI__ || window.__TAURI_INTERNALS__);
-    return hasTauri || /Android|iPhone|iPad|iPod|Mobile|; wv\)|WebView/i.test(ua);
-}
-
-function triggerAnchorDownload(href, filename) {
-    const a = document.createElement('a');
-    a.href = href;
-    a.download = filename;
-    a.style.display = 'none';
-    document.body.appendChild(a);
-    a.click();
-    setTimeout(() => a.remove(), 2500);
-}
-
-function triggerDownload(blob, filename) {
-    const url = createKeptBlobUrl(blob);
-    triggerAnchorDownload(url, filename);
-    return url;
-}
-
-function blobToDataUrl(blob) {
-    return new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result || ''));
-        reader.onerror = () => reject(reader.error || new Error('读取文件数据失败'));
-        reader.readAsDataURL(blob);
-    });
-}
-
-async function triggerDataUrlDownload(blob, filename) {
-    const dataUrl = await blobToDataUrl(blob);
-    triggerAnchorDownload(dataUrl, filename);
-}
-
-function canShareFile(blob, filename) {
-    try {
-        if (typeof navigator === 'undefined' || typeof navigator.share !== 'function' || typeof File === 'undefined') {
-            return false;
-        }
-        const file = new File([blob], filename, { type: blob.type || 'application/zip' });
-        return typeof navigator.canShare === 'function' ? navigator.canShare({ files: [file] }) : true;
-    } catch {
-        return false;
-    }
 }
 
 export function buildLintAgentPrompt(issues = [], { maxItems = 15 } = {}) {
@@ -502,14 +424,17 @@ export function createReviewHistoryTab(app) {
             <div class="wc-section-head">
                 <h3 class="wc-section-title">版本时光机与备份互通</h3>
                 <div class="wc-row">
-                    <button type="button" class="wc-btn wc-btn-sm" id="wc-export-zip">导出 Obsidian (.zip)</button>
-                    <button type="button" class="wc-btn wc-btn-sm" id="wc-export-wiki-only">仅导出 Wiki (.zip)</button>
+                    <button type="button" class="wc-btn wc-btn-sm" id="wc-export-zip" title="包含全部词条与原始楼层存档，适合日常备份、换设备迁移或换新聊天搬家续写">导出完整备份 (.zip)</button>
+                    <button type="button" class="wc-btn wc-btn-sm" id="wc-export-wiki-only" title="仅打包百科词条与元文件、跳过 raw 原文，体积小且打包快，适合放进 Obsidian 编辑或轻量分享">仅导出 Wiki (.zip)</button>
                     <button type="button" class="wc-btn wc-btn-sm" id="wc-import-zip">导入百科 / 备份 (.zip)</button>
                     <button type="button" class="wc-btn wc-btn-sm" id="wc-export-cfg">导出脱敏配置</button>
                     <button type="button" class="wc-btn wc-btn-sm" id="wc-import-cfg">导入配置</button>
                     <input type="file" id="wc-zip-file" accept=".zip" hidden />
                     <input type="file" id="wc-cfg-file" accept=".json" hidden />
                 </div>
+            </div>
+            <div class="wc-muted" style="font-size:12px;margin:-4px 0 8px;line-height:1.5;">
+                完整备份包含词条与原始楼层记录，适合防丢备份、跨设备迁移和换新聊天搬家续写；仅导出 Wiki 跳过原始楼层，体积更轻，适合进 Obsidian 浏览编辑，改完导回时会自动保留当前库内原文。
             </div>
             <div id="wc-export-ready-box" hidden></div>
             <div class="wc-list">

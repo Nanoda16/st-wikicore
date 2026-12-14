@@ -7,7 +7,10 @@ import { povReason } from '../engine/injection-policy.js';
 // - 内置 Swipe 内存缓存，重刷零延迟且记忆不抖动；任何异常/超时静默降级放行本地结果。
 
 import { DEFAULT_STRIP_TAGS } from '../config/defaults.js';
+import { resolveDecisionProtocol } from '../config/profile-protocol.js';
+import { parseJsonObjectFromLlm } from '../engine/llm-output.js';
 import { sha256HexSync } from '../storage/mini-vcs.js';
+export { resolveDecisionProtocol };
 import { callGeminiDecisionsBatched, chatCompletion } from '../write-path/api-client.js';
 import { computeMessageUid, sanitizeRpMessageForCompile } from '../write-path/extractor.js';
 
@@ -166,61 +169,34 @@ export function dehydrateRecentContext(recentMessages = [], { stripTags = DEFAUL
 
 /** 解析决策模型返回的极短 JSON，并用本地白名单过滤掉一切幻觉 ID 或非法楼层（同时支持实体编号与目录正名）。 */
 export function parseDecisionOutput(rawText, { codeToPageId = new Map(), titleToPageId = new Map(), allowedRawFloors = new Set() } = {}) {
-    let s = String(rawText || '').trim();
-    s = s.replace(/<(?:think|thinking|thought)>[\s\S]*?<\/(?:think|thinking|thought)>/gi, '').trim();
-    const fence = s.match(/```(?:json)?\s*([\s\S]*?)```/i);
-    if (fence) s = fence[1].trim();
-    const first = s.indexOf('{');
-    const last = s.lastIndexOf('}');
-    if (first < 0 || last <= first) {
+    const obj = parseJsonObjectFromLlm(rawText, { tagName: '', fixTrailingArrayQuote: true });
+    if (!obj) {
         return { ok: false, pickPageIds: [], expandTerms: [], rawFloors: [] };
     }
-    let slice = s.slice(first, last + 1);
-    // 容错修复部分轻量模型在数组末尾偶发多输出一个引号的情况（例如 "raw":[]"}）
-    slice = slice.replace(/\]"\s*\}/g, ']}');
-    try {
-        const obj = JSON.parse(slice);
-        const pickPageIds = [];
-        for (const item of Array.isArray(obj.pick) ? obj.pick : []) {
-            const rawItem = String(item || '').trim();
-            if (!rawItem) continue;
-            const mapped = codeToPageId.get(rawItem.toUpperCase())
-                || titleToPageId.get(rawItem.toLowerCase());
-            if (mapped && !pickPageIds.includes(mapped)) pickPageIds.push(mapped);
-            if (pickPageIds.length >= 4) break;
-        }
-        const expandTerms = [];
-        for (const term of Array.isArray(obj.expand) ? obj.expand : []) {
-            const clean = String(term || '').replace(/\s+/g, ' ').trim().slice(0, 32);
-            if (clean.length >= 2 && !expandTerms.includes(clean)) expandTerms.push(clean);
-            if (expandTerms.length >= 2) break;
-        }
-        const rawFloors = [];
-        for (const f of Array.isArray(obj.raw) ? obj.raw : []) {
-            const num = Math.floor(Number(String(f).replace(/^F/i, '')) || 0);
-            if (num > 0 && allowedRawFloors.has(num) && !rawFloors.includes(num)) {
-                rawFloors.push(num);
-            }
-            if (rawFloors.length >= 2) break;
-        }
-        return { ok: true, pickPageIds, expandTerms, rawFloors };
-    } catch {
-        return { ok: false, pickPageIds: [], expandTerms: [], rawFloors: [] };
+    const pickPageIds = [];
+    for (const item of Array.isArray(obj.pick) ? obj.pick : []) {
+        const rawItem = String(item || '').trim();
+        if (!rawItem) continue;
+        const mapped = codeToPageId.get(rawItem.toUpperCase())
+            || titleToPageId.get(rawItem.toLowerCase());
+        if (mapped && !pickPageIds.includes(mapped)) pickPageIds.push(mapped);
+        if (pickPageIds.length >= 4) break;
     }
-}
-
-export function resolveDecisionProtocol(profile = null) {
-    if (!profile) return 'openai_chat';
-    if (profile.protocol === 'gemini_decisions' || profile.protocol === 'decisions' || profile.kind === 'decision') {
-        return 'gemini_decisions';
+    const expandTerms = [];
+    for (const term of Array.isArray(obj.expand) ? obj.expand : []) {
+        const clean = String(term || '').replace(/\s+/g, ' ').trim().slice(0, 32);
+        if (clean.length >= 2 && !expandTerms.includes(clean)) expandTerms.push(clean);
+        if (expandTerms.length >= 2) break;
     }
-    const model = String(profile.model || '');
-    const baseUrl = String(profile.baseUrl || '');
-    if (/gemini-decision|pplx-decider|lingdt-decision|typesafe\/jev|liquid\/d1/i.test(model)
-        || /\/decisions$|\/systemone$/i.test(baseUrl)) {
-        return 'gemini_decisions';
+    const rawFloors = [];
+    for (const f of Array.isArray(obj.raw) ? obj.raw : []) {
+        const num = Math.floor(Number(String(f).replace(/^F/i, '')) || 0);
+        if (num > 0 && allowedRawFloors.has(num) && !rawFloors.includes(num)) {
+            rawFloors.push(num);
+        }
+        if (rawFloors.length >= 2) break;
     }
-    return 'openai_chat';
+    return { ok: true, pickPageIds, expandTerms, rawFloors };
 }
 
 /** 构造 Gemini Decisions API (/v1beta/decisions) 的共享上下文与并行 noul 评分题，0 输出 token，零 JSON 幻觉。 */
@@ -567,49 +543,38 @@ export function parseDeepRerankChatOutput(rawText, {
     maxFactsPerPage = 6,
     maxEpisodes = 1
 } = {}) {
-    let s = String(rawText || '').trim();
-    s = s.replace(/<(?:think|thinking|thought)>[\s\S]*?<\/(?:think|thinking|thought)>/gi, '').trim();
-    const fence = s.match(/```(?:json)?\s*([\s\S]*?)```/i);
-    if (fence) s = fence[1].trim();
-    const first = s.indexOf('{');
-    const last = s.lastIndexOf('}');
-    if (first < 0 || last <= first) {
+    const obj = parseJsonObjectFromLlm(rawText, { tagName: '', fixTrailingArrayQuote: true });
+    if (!obj) {
         return { ok: false, factScoresByPage: new Map(), topEpisodes: [], factHitCount: 0 };
     }
-    const slice = s.slice(first, last + 1).replace(/\]"\s*\}/g, ']}');
-    try {
-        const obj = JSON.parse(slice);
-        const factScoresByPage = new Map();
-        const seenFacts = new Set();
-        let rank = 0;
-        let factHitCount = 0;
-        for (const rawCode of Array.isArray(obj.facts) ? obj.facts : []) {
-            const code = String(rawCode || '').trim().replace(/^\[|\]$/g, '').toUpperCase();
-            const hit = codeToFact.get(code);
-            if (!hit || seenFacts.has(code)) continue;
-            seenFacts.add(code);
-            if (!factScoresByPage.has(hit.pageId)) factScoresByPage.set(hit.pageId, new Map());
-            const pageMap = factScoresByPage.get(hit.pageId);
-            if (pageMap.size >= maxFactsPerPage) continue;
-            const prob = Math.max(0.60, 0.95 - rank * 0.05);
-            pageMap.set(hit.factKey, prob);
-            rank += 1;
-            factHitCount += 1;
-        }
-        const topEpisodes = [];
-        const seenEps = new Set();
-        for (const rawCode of Array.isArray(obj.episodes) ? obj.episodes : []) {
-            const code = String(rawCode || '').trim().replace(/^\[|\]$/g, '').toUpperCase();
-            const hit = codeToEpisode.get(code);
-            if (!hit || seenEps.has(hit.pageId)) continue;
-            seenEps.add(hit.pageId);
-            topEpisodes.push({ pageId: hit.pageId, prob: 0.85 });
-            if (topEpisodes.length >= maxEpisodes) break;
-        }
-        return { ok: true, factScoresByPage, topEpisodes, factHitCount };
-    } catch {
-        return { ok: false, factScoresByPage: new Map(), topEpisodes: [], factHitCount: 0 };
+    const factScoresByPage = new Map();
+    const seenFacts = new Set();
+    let rank = 0;
+    let factHitCount = 0;
+    for (const rawCode of Array.isArray(obj.facts) ? obj.facts : []) {
+        const code = String(rawCode || '').trim().replace(/^\[|\]$/g, '').toUpperCase();
+        const hit = codeToFact.get(code);
+        if (!hit || seenFacts.has(code)) continue;
+        seenFacts.add(code);
+        if (!factScoresByPage.has(hit.pageId)) factScoresByPage.set(hit.pageId, new Map());
+        const pageMap = factScoresByPage.get(hit.pageId);
+        if (pageMap.size >= maxFactsPerPage) continue;
+        const prob = Math.max(0.60, 0.95 - rank * 0.05);
+        pageMap.set(hit.factKey, prob);
+        rank += 1;
+        factHitCount += 1;
     }
+    const topEpisodes = [];
+    const seenEps = new Set();
+    for (const rawCode of Array.isArray(obj.episodes) ? obj.episodes : []) {
+        const code = String(rawCode || '').trim().replace(/^\[|\]$/g, '').toUpperCase();
+        const hit = codeToEpisode.get(code);
+        if (!hit || seenEps.has(hit.pageId)) continue;
+        seenEps.add(hit.pageId);
+        topEpisodes.push({ pageId: hit.pageId, prob: 0.85 });
+        if (topEpisodes.length >= maxEpisodes) break;
+    }
+    return { ok: true, factScoresByPage, topEpisodes, factHitCount };
 }
 
 export class DecisionRouter {

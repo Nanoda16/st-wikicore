@@ -1,26 +1,21 @@
 // 页签：接口连接（渐进披露版：首屏只放主力副模型必填 4 项，外接向量、前台决策路由与多接口高级项收进带状态摘要的折叠面板）
 
 import { classifyApiProfile } from '../config/defaults.js';
-import { resolveDecisionProtocol } from '../read-path/decision-router.js';
-import { generateId } from '../storage/mini-vcs.js';
 import {
     detectDecisionsVendor,
+    normalizeDecisionsUrl as normalizeGeminiDecisionsUrl,
+    resolveDecisionProtocol
+} from '../config/profile-protocol.js';
+import { generateId } from '../storage/mini-vcs.js';
+import {
     fetchDecisionModels,
     fetchModels,
-    normalizeGeminiDecisionsUrl,
     testConnection,
     testEmbeddingConnection,
     testGeminiDecisionsConnection
 } from '../write-path/api-client.js';
+import { esc, triggerDownload } from './dom-utils.js';
 import { showToast } from './workspace-dialog.js';
-
-function esc(s) {
-    return String(s ?? '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
-}
 
 export function createApiTab(app) {
     let selectedChatId = '';
@@ -890,15 +885,7 @@ export function createApiTab(app) {
         advSec.querySelector('#wc-export-cfg')?.addEventListener('click', () => {
             const jsonText = app.settingsStore.exportSanitizedConfig();
             const blob = new Blob([jsonText], { type: 'application/json' });
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = `st-wikicore-config-${new Date().toISOString().slice(0, 10)}.json`;
-            a.style.display = 'none';
-            document.body.appendChild(a);
-            a.click();
-            setTimeout(() => a.remove(), 2500);
-            setTimeout(() => { try { URL.revokeObjectURL(url); } catch { /* ignore */ } }, 10 * 60 * 1000);
+            triggerDownload(blob, `st-wikicore-config-${new Date().toISOString().slice(0, 10)}.json`);
             showToast('已导出脱敏配置文件');
         });
         advSec.querySelector('#wc-import-cfg')?.addEventListener('change', async (e) => {

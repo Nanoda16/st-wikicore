@@ -9,15 +9,8 @@ import {
     resolveExtractDetailPreset
 } from '../config/defaults.js';
 import { extractStPresetMessages, listAvailableStPresets, resolveInsertPosition } from '../write-path/st-preset-bridge.js';
+import { esc } from './dom-utils.js';
 import { showToast } from './workspace-dialog.js';
-
-function esc(s) {
-    return String(s ?? '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
-}
 
 const TEMPLATE_META = [
     { id: 'extract', label: '① 批次抽取', vars: '{{custom_rules}} {{entity_index}} {{batch_id}} {{raw_batch}}' },

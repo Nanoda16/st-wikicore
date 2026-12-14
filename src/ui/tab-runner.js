@@ -10,17 +10,10 @@ import {
     prescanCandidateEntities,
     startColdStartWizard
 } from '../migrate/cold-start.js';
+import { esc } from './dom-utils.js';
 import { showToast } from './workspace-dialog.js';
 import { createFloorSpace } from '../engine/floors.js';
 import { resolveAutoHideKeepFloors } from '../config/defaults.js';
-
-function esc(s) {
-    return String(s ?? '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
-}
 
 function smartScrollBottom(el, force = false) {
     if (!el) return;

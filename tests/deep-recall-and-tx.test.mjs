@@ -18,6 +18,15 @@ import { callGeminiDecisions, callGeminiDecisionsBatched } from '../src/write-pa
 import { threeWayMergeFile } from '../src/write-path/job-queue.js';
 import { mergeChangeset, mergeEntityPages, purgeFloorRangeFromFiles, renameEntityPage } from '../src/write-path/merger.js';
 import { commitVaultTransaction } from '../src/write-path/vault-transaction.js';
+import { extractJsonObjectSlice, parseJsonObjectFromLlm, stripReasoningTags, unwrapCodeFence } from '../src/engine/llm-output.js';
+import {
+    detectDecisionsVendor,
+    getDefaultDecisionEndpoint,
+    getDefaultDecisionModel,
+    normalizeDecisionsUrl,
+    resolveDecisionProtocol
+} from '../src/config/profile-protocol.js';
+import { esc, formatBytes } from '../src/ui/dom-utils.js';
 
 function makeSettingsStore(overrides = {}) {
     const base = createDefaultSettings();
@@ -535,3 +544,28 @@ test('轻量统一事务提交器：切聊阻断落盘、空键清理、并发 H
     assert.ok(txRebased.finalFiles['wiki/characters/沈璃.md'].includes('[F0081] 新增编译事实'), '三方合并必须保留本次编译新增事实');
     assert.equal('wiki/characters/旧草稿.md' in txRebased.finalFiles, false, 'null 删除键应被统一清理');
 });
+
+test('公共组件单一事实源：llm-output 清洗抽取、profile-protocol 识别规范化、dom-utils 转义与体积格式化', () => {
+    assert.equal(stripReasoningTags('<think>内部推理</think>正式回复'), '正式回复');
+    assert.equal(stripReasoningTags('<think_nya>扩展推理</think_nya>正文', { includeExtended: true }), '正文');
+    assert.equal(unwrapCodeFence('```markdown\n# 标题\n```', { allowMarkdown: true }), '# 标题');
+
+    const rawLlm = '<thought>分析</thought><wikicore_json>```json\n{"pick":["E01"],"raw":[]"}\n```</wikicore_json>';
+    const parsed = parseJsonObjectFromLlm(rawLlm, { tagName: 'wikicore_json', fixTrailingArrayQuote: true });
+    assert.deepEqual(parsed, { pick: ['E01'], raw: [] });
+
+    const truncSlice = extractJsonObjectSlice('```json\n{"events":[{"floor":1', { allowTruncated: true });
+    assert.equal(truncSlice, '{"events":[{"floor":1');
+
+    assert.equal(resolveDecisionProtocol({ model: 'perplexity/pplx-decider-v1.3:free' }), 'gemini_decisions');
+    assert.equal(resolveDecisionProtocol({ model: 'deepseek-chat', baseUrl: 'https://api.deepseek.com/v1' }), 'openai_chat');
+    assert.equal(detectDecisionsVendor('https://openrouter.ai/api/v1', ''), 'openrouter');
+    assert.equal(normalizeDecisionsUrl('https://openrouter.ai/api/v1'), 'https://openrouter.ai/api/alpha/decisions');
+    assert.equal(getDefaultDecisionEndpoint('google'), 'https://generativelanguage.googleapis.com/v1beta/decisions');
+    assert.equal(getDefaultDecisionModel('openrouter'), 'perplexity/pplx-decider-v1.3:free');
+
+    assert.equal(esc(`<a href="x" title='y'>&</a>`), '&lt;a href=&quot;x&quot; title=&#39;y&#39;&gt;&amp;&lt;/a&gt;');
+    assert.equal(formatBytes(512), '512 B');
+    assert.equal(formatBytes(2048), '2.0 KB');
+});
+

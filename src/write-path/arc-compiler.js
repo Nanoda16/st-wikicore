@@ -9,6 +9,7 @@
 // - 归档是一笔独立 commit（见 CompileJobQueue.runArcCompilationPass），错了单独回滚，不伤正文。
 
 import { DEFAULT_PROMPTS } from '../config/defaults.js';
+import { parseJsonObjectFromLlm, stripReasoningTags, unwrapCodeFence } from '../engine/llm-output.js';
 import {
     EVENT_LINKS_PATH,
     computeEventFingerprint,
@@ -160,12 +161,8 @@ stage: 'arc'
 
 // 清洗归档模型回文：去 <think|thinking|thought> 推理段与 ``` 围栏，取正文。
 export function cleanArcText(rawText) {
-let s = String(rawText || '').trim();
-s = s.replace(/<(?:think|thinking|thought)>[\s\S]*?<\/(?:think|thinking|thought)>/gi, '').trim();
-const fence = s.match(/```(?:markdown|md)?\s*([\s\S]*?)```/i);
-if (fence) s = fence[1].trim();
-else if (/^```/i.test(s)) s = s.replace(/^```[^\n]*\n?/i, '').replace(/\s*```$/i, '').trim();
-return s;
+    const stripped = stripReasoningTags(rawText);
+    return unwrapCodeFence(stripped, { allowMarkdown: true });
 }
 
 // 生成一页整卷归档 Markdown：摘要是模型正文原样落库（不二次压缩），
@@ -251,29 +248,17 @@ export function buildArcLoopAuditMessages({ arcSummary = '', arcRange = [1, 100]
 }
 
 export function parseArcLoopAuditResult(rawText) {
-    let s = String(rawText || '').trim();
-    const tagMatches = Array.from(s.matchAll(/<wikicore_json>([\s\S]*?)<\/wikicore_json>/gi));
-    if (tagMatches.length > 0) s = tagMatches[tagMatches.length - 1][1].trim();
-    s = s.replace(/<(?:think|thinking|thought)>[\s\S]*?<\/(?:think|thinking|thought)>/gi, '').trim();
-    const fence = s.match(/```(?:json)?\s*([\s\S]*?)```/i);
-    if (fence) s = fence[1].trim();
-    const first = s.indexOf('{');
-    const last = s.lastIndexOf('}');
-    if (first < 0 || last <= first) return [];
-    try {
-        const parsed = JSON.parse(s.slice(first, last + 1));
-        const arr = Array.isArray(parsed?.loop_audit) ? parsed.loop_audit : [];
-        return arr
-            .filter((x) => x && typeof x === 'object' && x.id && x.status)
-            .map((x) => ({
-                id: String(x.id).trim(),
-                status: String(x.status).trim().toLowerCase(),
-                note: String(x.note || '').trim(),
-                floor: Number(x.floor) || 0
-            }));
-    } catch {
-        return [];
-    }
+    const parsed = parseJsonObjectFromLlm(rawText, { tagName: 'wikicore_json' });
+    if (!parsed) return [];
+    const arr = Array.isArray(parsed?.loop_audit) ? parsed.loop_audit : [];
+    return arr
+        .filter((x) => x && typeof x === 'object' && x.id && x.status)
+        .map((x) => ({
+            id: String(x.id).trim(),
+            status: String(x.status).trim().toLowerCase(),
+            note: String(x.note || '').trim(),
+            floor: Number(x.floor) || 0
+        }));
 }
 
 // ==================== 编年史时间线智能梳理（轻量索引标注 + 划分过往回忆 + 整合同步平行视角） ====================

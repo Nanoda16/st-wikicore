@@ -1,14 +1,7 @@
 // 页签：使用教程（从浅到深、纯大白话交互式新手指南，含实时状态自检与一键直达对应配置页）
 
-import { resolveDecisionProtocol } from '../read-path/decision-router.js';
-
-function esc(s) {
-    return String(s ?? '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
-}
+import { resolveDecisionProtocol } from '../config/profile-protocol.js';
+import { esc } from './dom-utils.js';
 
 export function createGuideTab(app) {
     let openStage2 = false;

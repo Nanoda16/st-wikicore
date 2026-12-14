@@ -5,7 +5,7 @@ import { normalizeFloorOffset } from '../engine/floors.js';
 import { CORE_META_PATHS, buildCoreMetaPageAst, serializePageMarkdown } from '../engine/markdown-ast.js';
 import {
     LOOPS_LEDGER_PATH,
-    loadOrBootstrapLedger,
+    inspectLedger,
     reconcileLedgerWithMarkdownDiff,
     syncLedgerToMarkdownFiles
 } from '../engine/loop-ledger.js';
@@ -265,17 +265,19 @@ export async function previewObsidianZipImport(zipBytes, vcs, {
         });
 
     // 若外部在 Obsidian 中编辑了人物页或 foreshadowing.md 而未改动 ZIP 内的 loops.json，
-    // 先从包内 loops.json 生成基准投影再对比协调，确保外部 Markdown 编辑不会被旧账本覆盖，而未修改包保持零额外 diff。
+    // 先校验账本完好性再生成基准投影并对比协调；若包内 loops.json 损坏则原样保留绝不覆写。
     if (finalFiles[LOOPS_LEDGER_PATH]) {
-        const baselineFiles = { ...finalFiles };
-        const baselineLedger = loadOrBootstrapLedger({ [LOOPS_LEDGER_PATH]: finalFiles[LOOPS_LEDGER_PATH] });
-        syncLedgerToMarkdownFiles(baselineLedger, baselineFiles);
-        const rec = reconcileLedgerWithMarkdownDiff(baselineFiles, finalFiles, {
-            removedPromiseMode: 'delete',
-            currentFloor: restoredCompiledThrough
-        });
-        if (rec.reconciled) {
-            Object.assign(finalFiles, rec.filesMap);
+        const zipLedgerState = inspectLedger(finalFiles[LOOPS_LEDGER_PATH]);
+        if (zipLedgerState.status === 'valid') {
+            const baselineFiles = { ...finalFiles };
+            syncLedgerToMarkdownFiles(zipLedgerState.ledger, baselineFiles);
+            const rec = reconcileLedgerWithMarkdownDiff(baselineFiles, finalFiles, {
+                removedPromiseMode: 'delete',
+                currentFloor: restoredCompiledThrough
+            });
+            if (rec.reconciled) {
+                Object.assign(finalFiles, rec.filesMap);
+            }
         }
     }
 

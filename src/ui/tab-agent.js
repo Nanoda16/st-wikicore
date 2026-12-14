@@ -3,7 +3,7 @@
 
 import { classifyApiProfile } from '../config/defaults.js';
 import { findOverlappingRawPaths } from '../engine/raw-slice.js';
-import { reconcileLedgerWithMarkdownDiff } from '../engine/loop-ledger.js';
+import { commitVaultTransaction } from '../write-path/vault-transaction.js';
 import { chatCompletionTurn, supportsNativeTools } from '../write-path/api-client.js';
 import {
     WikiAgentTools,
@@ -96,21 +96,32 @@ export function createAgentTab(app) {
                 return;
             }
             const head = await app.vcs.getHeadCommit();
-            const { filesMap: cleanFiles } = reconcileLedgerWithMarkdownDiff(files, merged, {
-                removedPromiseMode: 'delete',
-                currentFloor: Number(head?.compiledThrough || 0)
+            await commitVaultTransaction({
+                vcs: app.vcs,
+                baseHead: head,
+                baseFiles: files,
+                nextFiles: merged,
+                reconcileLedger: {
+                    enabled: true,
+                    removedPromiseMode: 'delete',
+                    currentFloor: Number(head?.compiledThrough || 0),
+                    onCorrupt: 'preserve'
+                },
+                commitMeta: {
+                    vaultId: head?.vaultId || `vault_${Date.now().toString(36)}`,
+                    parentId: head?.commitId || null,
+                    floorRange: head?.floorRange || [0, 0],
+                    compiledThrough: head?.compiledThrough || 0,
+                    source: 'agent-edit',
+                    summary
+                },
+                afterCommit: {
+                    onPersisted: async (commit) => {
+                        await app.persistMetadataPointer(app.vcs.buildMetadataPointer(commit));
+                    },
+                    onEvent: () => app.syncStatus()
+                }
             });
-            const commit = await app.vcs.createCommit({
-                vaultId: head?.vaultId || `vault_${Date.now().toString(36)}`,
-                parentId: head?.commitId || null,
-                filesMap: cleanFiles,
-                floorRange: head?.floorRange || [0, 0],
-                compiledThrough: head?.compiledThrough || 0,
-                source: 'agent-edit',
-                summary
-            });
-            await app.persistMetadataPointer(app.vcs.buildMetadataPointer(commit));
-            app.syncStatus();
         },
         readRawRange: async (startFloor, endFloor, { includeRawTags = false } = {}) => {
             const head = await app.vcs.getHeadCommit();

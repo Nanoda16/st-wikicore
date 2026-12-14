@@ -20,6 +20,7 @@ import { evaluateDecisionGate } from './decision-router.js';
 import {
     assembleInjectionBlocks,
     estimateTokens,
+    inspectCharacterFactsForRerank,
     isRetrospectiveQuery,
     parseActiveCastFromState,
     preparePageForInjection,
@@ -638,6 +639,159 @@ export class ReadPipeline {
             : {};
 
         const recallBudgetTotal = Math.max(0, Math.floor(Number(inj.recallBudget ?? 6000) || 0));
+        const baseMaxFactsSetting = Number(inj.maxFactsPerCharacter ?? 8);
+        const extraQueryTerms = Array.isArray(decisionInfo.expandTerms) ? decisionInfo.expandTerms : [];
+
+        // 第 1 层大预算自适应：当总回忆预算充裕（>6500）时，为直接点名人物动态释放额外事实条数与单页上限，
+        // 避免总预算空置上万却仍被固定 8 条提前截断；低预算与默认 6000 预算保持零膨胀。
+        const perPageBudgetEst = Math.floor(recallBudgetTotal / Math.max(1, ordered.length));
+        const planCharHeadroom = (cand) => {
+            const isDirectFocus = directHitIds.has(cand.pageId);
+            const baseCharBudget = cand.charTokenBudget || 1600;
+            let tokenBudgetOverride = (!characterStateOnly && cand.category === 'character' && isDirectFocus && retrospectiveQuery)
+                ? Math.max(baseCharBudget, Math.min(Math.round(recallBudgetTotal * 0.7), Math.max(baseCharBudget, 4200)))
+                : 0;
+            let dynamicFactHeadroom = 0;
+            if (!characterStateOnly && cand.category === 'character' && isDirectFocus && recallBudgetTotal > 6500) {
+                const targetCharBudget = Math.min(Math.round(recallBudgetTotal * 0.6), Math.round(perPageBudgetEst * 1.15));
+                const extraBudget = Math.max(0, targetCharBudget - baseCharBudget);
+                if (extraBudget >= 500) {
+                    dynamicFactHeadroom = Math.min(28, Math.floor(extraBudget / 140));
+                    tokenBudgetOverride = Math.max(tokenBudgetOverride, targetCharBudget);
+                }
+            }
+            const tierCfg = cand.category === 'character'
+                ? resolveCharacterTierConfig(cand.charTier, inj.characterTiers, baseMaxFactsSetting)
+                : null;
+            const effectiveMaxFacts = (tierCfg ? tierCfg.maxFacts : baseMaxFactsSetting) + dynamicFactHeadroom;
+            return { isDirectFocus, tokenBudgetOverride, dynamicFactHeadroom, effectiveMaxFacts };
+        };
+
+        // 第 3 层按需深度语义精排：
+        // 当决策模型已开启且焦点人物存在超配额历史事实时，对同义/概括词漏筛做单跳并行语义精排（含历史幕补位），
+        // auto 模式下若本地字面已有强短语命中则直接跳过，零额外网络延迟；异常或超时静默降级本地结果。
+        let deepFactScoresByPage = new Map();
+        if (!characterStateOnly
+            && userQuery.length >= 4
+            && this.decisionRouter?.isReady?.()
+            && typeof this.decisionRouter.rerankFocusCandidates === 'function'
+        ) {
+            const directFocusChars = ordered.filter((c) => c.category === 'character' && directHitIds.has(c.pageId));
+            const focusChars = (directFocusChars.length > 0
+                ? directFocusChars
+                : ordered.filter((c) => c.category === 'character').slice(0, 1)
+            ).slice(0, 2);
+
+            const factGroups = [];
+            let anyNeedsSemanticAssist = false;
+            for (const cand of focusChars) {
+                const rawMd = selectedFiles[cand.relPath] || '';
+                const archiveRel = cand.relPath?.endsWith('.md') ? cand.relPath.replace(/\.md$/, '-archive.md') : '';
+                const archiveMd = archiveRel ? (selectedFiles[archiveRel] || '') : '';
+                const { effectiveMaxFacts } = planCharHeadroom(cand);
+                const isDecisionsProto = decisionCfg.protocol === 'gemini_decisions';
+                const maxCandForChar = isDecisionsProto
+                    ? (focusChars.length > 1 ? 48 : 80)
+                    : (focusChars.length > 1 ? 30 : 48);
+                const probe = inspectCharacterFactsForRerank(rawMd, {
+                    archiveMarkdown: archiveMd,
+                    userQuery,
+                    extraQueryTerms,
+                    focusNames,
+                    maxFacts: effectiveMaxFacts,
+                    skipHistorySections: characterStateOnly,
+                    maxCandidates: maxCandForChar
+                });
+                if (probe.needsRerank && probe.candidates.length > 0) {
+                    if (decisionCfg.mode === 'always' || !probe.hasStrongLexicalHit) {
+                        anyNeedsSemanticAssist = true;
+                        factGroups.push({
+                            pageId: cand.pageId,
+                            title: probe.title || cand.title,
+                            facts: probe.candidates
+                        });
+                    }
+                }
+            }
+
+            // 仅在非 strict POV 且尚无高分幕补位时，顺带带上最多 20 条历史幕摘要同跳精排
+            const episodeCandidates = [];
+            if (injectEpisodeSummaries && !spotlightEpisodeId && !povReason('summary', inj.secretMode || 'gm')) {
+                const focusLower = focusNames.map((n) => String(n || '').toLowerCase()).filter(Boolean);
+                const epPages = (main ? main.listPages() : [])
+                    .filter((p) => p && p.category === 'episode' && p.summary)
+                    .map((p) => {
+                        const sumStr = String(p.summary || '');
+                        const low = `${p.title || ''} ${sumStr}`.toLowerCase();
+                        const linked = focusLower.some((fn) => low.includes(fn)) ? 1 : 0;
+                        const up = Number(p.frontmatter?.updated_through || p.updated_through || 0);
+                        return { pageId: p.id || p.page_id, title: p.title || p.page_id, summary: sumStr, linked, up };
+                    })
+                    .sort((a, b) => (b.linked - a.linked) || (b.up - a.up))
+                    .slice(0, 20);
+                episodeCandidates.push(...epPages);
+            }
+
+            const shouldRunDeepRerank = anyNeedsSemanticAssist
+                || (decisionCfg.mode === 'always' && episodeCandidates.length > 0 && (retrospectiveQuery || directFocusChars.length > 0));
+            if (shouldRunDeepRerank && (factGroups.length > 0 || episodeCandidates.length > 0)) {
+                this._emitStage(onStage, 'decision', { reasons: ['页内事实深度精排'] });
+                const stablePrevMsg = allMessages.length >= 2
+                    ? allMessages[allMessages.length - 2]
+                    : (allMessages[0] || null);
+                const deepRes = await this.decisionRouter.rerankFocusCandidates({
+                    commitId: head?.commitId || '',
+                    factGroups,
+                    episodeCandidates,
+                    userQuery,
+                    recentMessages: recentMessages.length ? recentMessages : allMessages.slice(-2),
+                    lastStableMessage: stablePrevMsg,
+                    secretMode: inj.secretMode || 'gm',
+                    timeoutOverrideMs: Math.max(1200, Number(decisionCfg.timeoutMs || 2800))
+                });
+                decisionInfo = {
+                    ...decisionInfo,
+                    triggered: decisionInfo.triggered || Boolean(deepRes.triggered),
+                    deepRerankTriggered: Boolean(deepRes.triggered),
+                    deepRerankFromCache: Boolean(deepRes.fromCache),
+                    deepRerankDegraded: Boolean(deepRes.degraded),
+                    deepRerankElapsedMs: Number(deepRes.elapsedMs || 0),
+                    deepRerankFactHits: Number(deepRes.factHitCount || 0),
+                    deepRerankEpisodeId: deepRes.topEpisodes?.[0]?.pageId || ''
+                };
+                if (!deepRes.degraded && deepRes.factScoresByPage instanceof Map) {
+                    deepFactScoresByPage = deepRes.factScoresByPage;
+                }
+                const pickedEp = !deepRes.degraded ? deepRes.topEpisodes?.[0] : null;
+                if (pickedEp?.pageId && !ordered.some((c) => c.pageId === pickedEp.pageId)) {
+                    const epMeta = main.getPage(pickedEp.pageId);
+                    if (epMeta?.found && !skipPage(epMeta.category) && epMeta.rel_path) {
+                        if (!selectedFiles[epMeta.rel_path] && head?.tree) {
+                            const extraRead = typeof this.vcs.readTreePaths === 'function'
+                                ? await this.vcs.readTreePaths(head.tree, [epMeta.rel_path])
+                                : {};
+                            Object.assign(selectedFiles, extraRead);
+                        }
+                        if (selectedFiles[epMeta.rel_path]) {
+                            ordered.push({
+                                pageId: epMeta.page_id,
+                                relPath: epMeta.rel_path,
+                                title: epMeta.title,
+                                category: epMeta.category,
+                                charTier: '',
+                                charTierLabel: '',
+                                charTokenBudget: 0,
+                                charTierRank: 1,
+                                priorityTier: 2,
+                                reasons: [`决策精排幕补位(${Math.round(pickedEp.prob * 100)}%)`],
+                                score: pickedEp.prob
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
         const source = inspectLedger(loopsJson);
         const hasLoopsLedger = source.status === 'valid';
         if (source.status === 'corrupt') onFilter('待办账本损坏，改用人物约定和伏笔页，不覆盖原账本');
@@ -647,18 +801,18 @@ export class ReadPipeline {
                 ? cand.relPath.replace(/\.md$/, '-archive.md')
                 : '';
             const archiveMd = archiveRel ? (selectedFiles[archiveRel] || '') : '';
-            const isDirectFocus = directHitIds.has(cand.pageId);
-            const baseCharBudget = cand.charTokenBudget || 1600;
-            const tokenBudgetOverride = (!characterStateOnly && cand.category === 'character' && isDirectFocus && retrospectiveQuery)
-                ? Math.max(baseCharBudget, Math.min(Math.round(recallBudgetTotal * 0.7), Math.max(baseCharBudget, 4200)))
-                : 0;
+            const { tokenBudgetOverride, dynamicFactHeadroom } = planCharHeadroom(cand);
+            const semanticFactScores = deepFactScoresByPage.get(cand.pageId) || null;
             const page = preparePageForInjection(rawMd, {
                 secretMode: inj.secretMode || 'gm',
-                maxFactsPerCharacter: Number(inj.maxFactsPerCharacter ?? 8),
+                maxFactsPerCharacter: baseMaxFactsSetting,
                 characterTiers: inj.characterTiers,
                 isPresentInScene: presentSet.has(cand.pageId),
                 userQuery,
                 factQuery: combinedQuery,
+                extraQueryTerms,
+                semanticFactScores,
+                dynamicFactHeadroom,
                 focusNames,
                 archiveMarkdown: archiveMd,
                 onFilter,

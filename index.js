@@ -21,7 +21,7 @@ import { mountTopPill, registerNativeQuickReply } from './src/ui/top-pill.js';
 import { WorkspaceDialog, showToast } from './src/ui/workspace-dialog.js';
 import { CompileJobQueue } from './src/write-path/job-queue.js';
 import { purgeFloorRangeFromFiles } from './src/write-path/merger.js';
-import { reconcileLedgerWithMarkdownDiff } from './src/engine/loop-ledger.js';
+import { commitVaultTransaction } from './src/write-path/vault-transaction.js';
 import { createFloorSpace, totalFloors } from './src/engine/floors.js';
 
 function getSillyTavernContext() {
@@ -142,26 +142,39 @@ export async function bootstrapWikiCoreApp({
             const head = await vcs.getHeadCommit();
             const baseFiles = prevFiles || (head ? await vcs.readTreeFiles(head.tree) : {});
             const effCompiled = compiledThrough !== null ? Number(compiledThrough) : Number(head?.compiledThrough || 0);
-            const { filesMap: finalFiles } = reconcileLedgerWithMarkdownDiff(baseFiles, filesMap, {
-                removedPromiseMode,
-                currentFloor: effCompiled
+            const tx = await commitVaultTransaction({
+                vcs,
+                baseHead: head,
+                baseFiles,
+                nextFiles: filesMap,
+                reconcileLedger: {
+                    enabled: true,
+                    removedPromiseMode,
+                    currentFloor: effCompiled,
+                    onCorrupt: 'preserve'
+                },
+                commitMeta: {
+                    vaultId: head?.vaultId || `vault_${Date.now().toString(36)}`,
+                    parentId: head?.commitId || null,
+                    floorRange: floorRange || head?.floorRange || [0, 0],
+                    compiledThrough: effCompiled,
+                    source,
+                    summary,
+                    stagingVault
+                },
+                afterCommit: {
+                    onPersisted: async (commit) => {
+                        await persistMetadataPointer(vcs.buildMetadataPointer(commit));
+                    },
+                    syncEmbeddings: syncEmbeddings
+                        ? (vaultId, committedFiles) => jobQueue._syncEmbeddingsBackground(vaultId, committedFiles, source)
+                        : null,
+                    onEvent: async () => {
+                        await app.syncStatus();
+                    }
+                }
             });
-            const commit = await vcs.createCommit({
-                vaultId: head?.vaultId || `vault_${Date.now().toString(36)}`,
-                parentId: head?.commitId || null,
-                filesMap: finalFiles,
-                floorRange: floorRange || head?.floorRange || [0, 0],
-                compiledThrough: effCompiled,
-                source,
-                summary,
-                stagingVault
-            });
-            await persistMetadataPointer(vcs.buildMetadataPointer(commit));
-            if (syncEmbeddings) {
-                jobQueue._syncEmbeddingsBackground(commit.vaultId, finalFiles, source);
-            }
-            await app.syncStatus();
-            return commit;
+            return tx.commit;
         },
         workspace: null,
         topPill: null,

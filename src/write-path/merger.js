@@ -28,14 +28,16 @@ import {
     upsertEventLink
 } from '../engine/event-links.js';
 import {
+    CORRUPT_LEDGER_WARNING,
     LOOPS_LEDGER_PATH,
     applyLoopAuditDecisions,
     applyLoopDecay,
     closeLoopItems,
+    inspectLedger,
     isSameLoopTopic,
     loadOrBootstrapLedger,
-    purgeLedgerFloorRange,
-    renameOwnerInLedger,
+    purgeLedgerRangeInFiles,
+    renameLedgerOwnerInFiles,
     serializeLedger,
     syncLedgerToMarkdownFiles,
     upsertLoopItem
@@ -447,8 +449,13 @@ export async function mergeChangeset({
     const protectedLogs = [];
     const changeLog = []; // 供待审 Diff 与风险分析使用
     const parsedCache = new Map(); // relPath -> parsedPage
-    const ledger = loadOrBootstrapLedger(nextFiles);
-    let ledgerTouched = Boolean(nextFiles[LOOPS_LEDGER_PATH]);
+    const ledgerSource = inspectLedger(nextFiles[LOOPS_LEDGER_PATH]);
+    const ledgerCorrupt = ledgerSource.status === 'corrupt';
+    const ledger = ledgerCorrupt ? loadOrBootstrapLedger(nextFiles) : (ledgerSource.status === 'valid' ? ledgerSource.ledger : loadOrBootstrapLedger(nextFiles));
+    let ledgerTouched = ledgerSource.status === 'valid';
+    if (ledgerCorrupt) {
+        protectedLogs.push(CORRUPT_LEDGER_WARNING);
+    }
 
     const loadOrCreateEntity = (rawName, category = 'character', meta = {}) => {
         const name = resolveName(rawName, category);
@@ -1209,7 +1216,10 @@ export async function mergeChangeset({
             ledgerTouched = true;
             changeLog.push({ type: 'loop_decay', count: decayed.length, floor: floorRange[1] });
         }
-        if (ledgerTouched || ledger.items.length > 0) {
+        if (ledgerCorrupt) {
+            // 原账本已损坏：原样保留原损坏 loops.json 不覆盖，待用户从备份恢复
+            changeLog.push({ type: 'ledger_corrupt_protected', floor: floorRange[1], summary: CORRUPT_LEDGER_WARNING });
+        } else if (ledgerTouched || ledger.items.length > 0) {
             ledger.updatedThrough = Math.max(ledger.updatedThrough || 0, Number(floorRange[1] || 0));
             nextFiles[LOOPS_LEDGER_PATH] = serializeLedger(ledger);
             syncLedgerToMarkdownFiles(ledger, nextFiles, { protectedLogs });
@@ -1331,14 +1341,11 @@ export function purgeFloorRangeFromFiles(files, startFloor, endFloor, { preserve
         }
         if (touched) out[relPath] = serializePageMarkdown(page);
     }
-    // 删楼漂移对齐时同步清理统一待办账本 loops.json；区间重编保护既有账本不蒸发
+    // 删楼漂移对齐时同步清理统一待办账本 loops.json（走统一领域入口，损坏账本自动保护不覆盖）；区间重编保护既有账本不蒸发
     if (!preserveOverwriteSections && out[LOOPS_LEDGER_PATH]) {
-        const ledger = loadOrBootstrapLedger(out);
-        const ledgerChanged = purgeLedgerFloorRange(ledger, startFloor, endFloor);
-        if (ledgerChanged > 0) {
-            out[LOOPS_LEDGER_PATH] = serializeLedger(ledger);
-            syncLedgerToMarkdownFiles(ledger, out);
-            removed += ledgerChanged;
+        const ledgerPurge = purgeLedgerRangeInFiles(out, startFloor, endFloor, { onCorrupt: 'preserve' });
+        if (ledgerPurge.changed) {
+            removed += Number(ledgerPurge.result?.removed || 0);
         }
     }
     // 同步清理轻量事件身份索引中对应区间的事件记录（索引损坏时保护原文件不覆写）
@@ -1446,13 +1453,9 @@ export function mergeEntityPages(filesMap = {}, { sourceRelPath = '', targetRelP
         }
     }
 
-    // 5. 同步迁移待办账本与轻量事件索引中的路径与归属名
+    // 5. 同步迁移待办账本与轻量事件索引中的路径与归属名（走统一领域入口，损坏账本自动保护不覆盖）
     if (nextFiles[LOOPS_LEDGER_PATH] && srcTitle && dstTitle && srcTitle !== dstTitle) {
-        const ledger = loadOrBootstrapLedger(nextFiles);
-        if (renameOwnerInLedger(ledger, srcTitle, dstTitle) > 0) {
-            nextFiles[LOOPS_LEDGER_PATH] = serializeLedger(ledger);
-            syncLedgerToMarkdownFiles(ledger, nextFiles);
-        }
+        renameLedgerOwnerInFiles(nextFiles, srcTitle, dstTitle, { onCorrupt: 'preserve' });
     }
     if (nextFiles[EVENT_LINKS_PATH]) {
         const linkCheck = inspectEventLinks(nextFiles[EVENT_LINKS_PATH]);
@@ -1539,11 +1542,7 @@ export function renameEntityPage(filesMap = {}, { sourceRelPath = '', newTitle =
     }
 
     if (nextFiles[LOOPS_LEDGER_PATH] && oldTitle) {
-        const ledger = loadOrBootstrapLedger(nextFiles);
-        if (renameOwnerInLedger(ledger, oldTitle, cleanNew) > 0) {
-            nextFiles[LOOPS_LEDGER_PATH] = serializeLedger(ledger);
-            syncLedgerToMarkdownFiles(ledger, nextFiles);
-        }
+        renameLedgerOwnerInFiles(nextFiles, oldTitle, cleanNew, { onCorrupt: 'preserve' });
     }
     if (nextFiles[EVENT_LINKS_PATH]) {
         const linkCheck = inspectEventLinks(nextFiles[EVENT_LINKS_PATH]);

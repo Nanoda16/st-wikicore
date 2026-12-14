@@ -8,7 +8,7 @@ import { povReason } from '../engine/injection-policy.js';
 
 import { DEFAULT_STRIP_TAGS } from '../config/defaults.js';
 import { sha256HexSync } from '../storage/mini-vcs.js';
-import { callGeminiDecisions, chatCompletion } from '../write-path/api-client.js';
+import { callGeminiDecisionsBatched, chatCompletion } from '../write-path/api-client.js';
 import { computeMessageUid, sanitizeRpMessageForCompile } from '../write-path/extractor.js';
 
 const RECALL_CUE_RE = /还记得|记不记得|当初|当年|以前|之前|上次|那次|答应过|承诺过|说过|留下的|怎么来的|真相|信物|暗号|原话|那件事|那个东西|那个人/;
@@ -344,6 +344,274 @@ export function parseGeminiDecisionsAnswers(answers = {}, {
     return { pickPageIds, pickScores, rawFloors };
 }
 
+function normalizeRerankInputs({
+    factGroups = [],
+    episodeCandidates = [],
+    secretMode = 'gm',
+    maxFactsTotal = 60,
+    maxEpisodes = 20
+} = {}) {
+    const factItems = [];
+    const perGroupCap = factGroups.length > 1
+        ? Math.max(12, Math.floor(maxFactsTotal / factGroups.length))
+        : maxFactsTotal;
+    for (const grp of factGroups || []) {
+        if (!grp?.pageId || !Array.isArray(grp.facts) || grp.facts.length === 0) continue;
+        const slice = grp.facts.slice(0, perGroupCap);
+        for (const f of slice) {
+            if (factItems.length >= maxFactsTotal) break;
+            const text = String(f?.text || '').replace(/\s+/g, ' ').trim().slice(0, 140);
+            if (!text || !f?.key) continue;
+            factItems.push({
+                pageId: grp.pageId,
+                title: String(grp.title || grp.pageId).trim(),
+                factKey: String(f.key),
+                text
+            });
+        }
+        if (factItems.length >= maxFactsTotal) break;
+    }
+
+    // 严格 POV 模式下禁止向决策模型暴露未分视角的自由幕摘要
+    const allowEpisodeSummary = !povReason('summary', secretMode);
+    const epItems = [];
+    if (allowEpisodeSummary) {
+        for (const ep of (episodeCandidates || []).slice(0, maxEpisodes)) {
+            if (!ep?.pageId) continue;
+            const summary = String(ep.summary || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+            if (!summary) continue;
+            epItems.push({
+                pageId: ep.pageId,
+                title: String(ep.title || ep.pageId).trim(),
+                summary
+            });
+        }
+    }
+    return { factItems, epItems };
+}
+
+/** 构造第 3 层「焦点人物超配额事实 + 历史幕摘要」并行 Decisions API 精排请求（0 输出 token）。 */
+export function buildDeepRerankDecisionsPayload({
+    factGroups = [],
+    episodeCandidates = [],
+    userQuery = '',
+    recentText = '',
+    secretMode = 'gm',
+    maxFactsTotal = 96,
+    maxEpisodes = 20
+} = {}) {
+    const { factItems, epItems } = normalizeRerankInputs({
+        factGroups,
+        episodeCandidates,
+        secretMode,
+        maxFactsTotal,
+        maxEpisodes
+    });
+    const factKeyMap = new Map();
+    const episodeKeyMap = new Map();
+    const factLines = [];
+    const epLines = [];
+    const questions = {};
+
+    factItems.forEach((item, idx) => {
+        const code = `F${String(idx + 1).padStart(2, '0')}`;
+        const qKey = `fact_${String(idx + 1).padStart(2, '0')}`;
+        factKeyMap.set(qKey, { code, pageId: item.pageId, factKey: item.factKey });
+        factLines.push(`[${code}] (${item.title}) ${item.text}`);
+        questions[qKey] = {
+            type: 'noul',
+            instructions: `[${code}] 这条关于「${item.title}」的过往经历，是否与本轮发言或提问的话题、细节、同义物品或事件直接相关？`
+        };
+    });
+
+    epItems.forEach((ep, idx) => {
+        const code = `EP${String(idx + 1).padStart(2, '0')}`;
+        const qKey = `ep_${String(idx + 1).padStart(2, '0')}`;
+        episodeKeyMap.set(qKey, { code, pageId: ep.pageId });
+        epLines.push(`[${code}] ${ep.title}：${ep.summary}`);
+        questions[qKey] = {
+            type: 'noul',
+            instructions: `[${code}] 这一幕剧情摘要是否包含本轮发言或提问涉及的具体事件或细节？`
+        };
+    });
+
+    const input = [
+        secretMode === 'pov' ? '视角限制：严格角色视角模式，仅基于给定公开事实判断，不得推测角色未知机密。' : '',
+        recentText ? `【近楼对白】\n${recentText}` : '',
+        `【本轮发言】\n${String(userQuery || '').slice(0, 400)}`,
+        factLines.length ? `【候选人物过往事实】\n${factLines.join('\n')}` : '',
+        epLines.length ? `【候选历史幕摘要】\n${epLines.join('\n')}` : ''
+    ].filter(Boolean).join('\n\n');
+
+    return { input, questions, factKeyMap, episodeKeyMap };
+}
+
+/** 解析深度精排 Decisions API 返回的概率分布，按人物页整理高分事实与最相关历史幕。 */
+export function parseDeepRerankDecisionsAnswers(answers = {}, {
+    factKeyMap = new Map(),
+    episodeKeyMap = new Map(),
+    factThreshold = 0.50,
+    episodeThreshold = 0.58,
+    maxFactsPerPage = 6,
+    maxEpisodes = 1
+} = {}) {
+    const extractProb = (ans) => {
+        if (typeof ans === 'number') return ans;
+        if (!ans || typeof ans !== 'object') return NaN;
+        return Number(ans.noul ?? ans.probability ?? ans.yes);
+    };
+
+    const groupedFacts = new Map();
+    for (const [qKey, meta] of factKeyMap.entries()) {
+        const ans = answers?.[qKey];
+        const prob = extractProb(ans);
+        if (!Number.isFinite(prob) || prob < factThreshold) continue;
+        if (!groupedFacts.has(meta.pageId)) groupedFacts.set(meta.pageId, []);
+        groupedFacts.get(meta.pageId).push({
+            factKey: meta.factKey,
+            prob,
+            confidence: Number(ans?.confidence || 0)
+        });
+    }
+
+    const factScoresByPage = new Map();
+    let factHitCount = 0;
+    for (const [pageId, list] of groupedFacts.entries()) {
+        list.sort((a, b) => (b.prob - a.prob) || (b.confidence - a.confidence));
+        const topMap = new Map();
+        for (const item of list.slice(0, maxFactsPerPage)) {
+            topMap.set(item.factKey, item.prob);
+            factHitCount += 1;
+        }
+        if (topMap.size > 0) factScoresByPage.set(pageId, topMap);
+    }
+
+    const epScored = [];
+    for (const [qKey, meta] of episodeKeyMap.entries()) {
+        const ans = answers?.[qKey];
+        const prob = extractProb(ans);
+        if (Number.isFinite(prob) && prob >= episodeThreshold) {
+            epScored.push({ pageId: meta.pageId, prob, confidence: Number(ans?.confidence || 0) });
+        }
+    }
+    epScored.sort((a, b) => (b.prob - a.prob) || (b.confidence - a.confidence));
+    const topEpisodes = epScored.slice(0, maxEpisodes);
+
+    return { factScoresByPage, topEpisodes, factHitCount };
+}
+
+/** 构造 OpenAI 兼容对话模型的页内事实与历史幕编号精排消息。 */
+export function buildDeepRerankChatMessages({
+    factGroups = [],
+    episodeCandidates = [],
+    userQuery = '',
+    recentText = '',
+    secretMode = 'gm',
+    maxFactsTotal = 60,
+    maxEpisodes = 20
+} = {}) {
+    const { factItems, epItems } = normalizeRerankInputs({
+        factGroups,
+        episodeCandidates,
+        secretMode,
+        maxFactsTotal,
+        maxEpisodes
+    });
+    const codeToFact = new Map();
+    const codeToEpisode = new Map();
+    const factLines = [];
+    const epLines = [];
+
+    factItems.forEach((item, idx) => {
+        const code = `F${String(idx + 1).padStart(2, '0')}`;
+        codeToFact.set(code, { pageId: item.pageId, factKey: item.factKey });
+        factLines.push(`[${code}] (${item.title}) ${item.text}`);
+    });
+    epItems.forEach((ep, idx) => {
+        const code = `EP${String(idx + 1).padStart(2, '0')}`;
+        codeToEpisode.set(code, { pageId: ep.pageId });
+        epLines.push(`[${code}] ${ep.title}：${ep.summary}`);
+    });
+
+    const systemPrompt = [
+        '你是长篇角色扮演记忆库的细粒度记忆精排器。',
+        '请根据【本轮发言】与【近楼对白】，从候选编号中挑出语义最相关（包括同义表述、概括词对应的具体物品或旧事件）的条目：',
+        '1. facts：按相关度从高到低选出 0~6 个事实编号（如 ["F08","F19"]）；若无相关条则留空 []。',
+        '2. episodes：仅在有明确对应事件时选出 0~1 个历史幕编号（如 ["EP03"]）；否则留空 []。',
+        secretMode === 'pov' ? '3. 当前为严格角色视角模式，只依据已提供条目判断，不得推测角色未知机密。' : '',
+        '严格仅输出单行合法 JSON，禁止输出理由或思考过程。示例：{"facts":["F08"],"episodes":[]}'
+    ].filter(Boolean).join('\n');
+
+    const userContent = [
+        recentText ? `【近楼对白】\n${recentText}` : '',
+        `【本轮发言】\n${String(userQuery || '').slice(0, 400)}`,
+        factLines.length ? `【候选人物过往事实】\n${factLines.join('\n')}` : '',
+        epLines.length ? `【候选历史幕摘要】\n${epLines.join('\n')}` : ''
+    ].filter(Boolean).join('\n\n');
+
+    return {
+        messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userContent }
+        ],
+        codeToFact,
+        codeToEpisode,
+        totalCandidates: factItems.length + epItems.length
+    };
+}
+
+/** 解析对话模型返回的深度精排编号 JSON（严格白名单校验）。 */
+export function parseDeepRerankChatOutput(rawText, {
+    codeToFact = new Map(),
+    codeToEpisode = new Map(),
+    maxFactsPerPage = 6,
+    maxEpisodes = 1
+} = {}) {
+    let s = String(rawText || '').trim();
+    s = s.replace(/<(?:think|thinking|thought)>[\s\S]*?<\/(?:think|thinking|thought)>/gi, '').trim();
+    const fence = s.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    if (fence) s = fence[1].trim();
+    const first = s.indexOf('{');
+    const last = s.lastIndexOf('}');
+    if (first < 0 || last <= first) {
+        return { ok: false, factScoresByPage: new Map(), topEpisodes: [], factHitCount: 0 };
+    }
+    const slice = s.slice(first, last + 1).replace(/\]"\s*\}/g, ']}');
+    try {
+        const obj = JSON.parse(slice);
+        const factScoresByPage = new Map();
+        const seenFacts = new Set();
+        let rank = 0;
+        let factHitCount = 0;
+        for (const rawCode of Array.isArray(obj.facts) ? obj.facts : []) {
+            const code = String(rawCode || '').trim().replace(/^\[|\]$/g, '').toUpperCase();
+            const hit = codeToFact.get(code);
+            if (!hit || seenFacts.has(code)) continue;
+            seenFacts.add(code);
+            if (!factScoresByPage.has(hit.pageId)) factScoresByPage.set(hit.pageId, new Map());
+            const pageMap = factScoresByPage.get(hit.pageId);
+            if (pageMap.size >= maxFactsPerPage) continue;
+            const prob = Math.max(0.60, 0.95 - rank * 0.05);
+            pageMap.set(hit.factKey, prob);
+            rank += 1;
+            factHitCount += 1;
+        }
+        const topEpisodes = [];
+        const seenEps = new Set();
+        for (const rawCode of Array.isArray(obj.episodes) ? obj.episodes : []) {
+            const code = String(rawCode || '').trim().replace(/^\[|\]$/g, '').toUpperCase();
+            const hit = codeToEpisode.get(code);
+            if (!hit || seenEps.has(hit.pageId)) continue;
+            seenEps.add(hit.pageId);
+            topEpisodes.push({ pageId: hit.pageId, prob: 0.85 });
+            if (topEpisodes.length >= maxEpisodes) break;
+        }
+        return { ok: true, factScoresByPage, topEpisodes, factHitCount };
+    } catch {
+        return { ok: false, factScoresByPage: new Map(), topEpisodes: [], factHitCount: 0 };
+    }
+}
+
 export class DecisionRouter {
     constructor({ settingsStore, fetchImpl = globalThis.fetch, stContextProvider = null } = {}) {
         this.settingsStore = settingsStore;
@@ -352,6 +620,7 @@ export class DecisionRouter {
         this._prefixCacheKey = '';
         this._prefixCache = null;
         this._swipeCache = new Map(); // swipeKey -> decisionResult
+        this._deepRerankCache = new Map(); // swipeKey -> deepRerankResult
     }
 
     getConfig() {
@@ -400,6 +669,15 @@ export class DecisionRouter {
         while (this._swipeCache.size > MAX_CACHE_ENTRIES) {
             const oldestKey = this._swipeCache.keys().next().value;
             this._swipeCache.delete(oldestKey);
+        }
+    }
+
+    _rememberDeepRerankCache(key, value) {
+        if (this._deepRerankCache.has(key)) this._deepRerankCache.delete(key);
+        this._deepRerankCache.set(key, value);
+        while (this._deepRerankCache.size > MAX_CACHE_ENTRIES) {
+            const oldestKey = this._deepRerankCache.keys().next().value;
+            this._deepRerankCache.delete(oldestKey);
         }
     }
 
@@ -472,12 +750,14 @@ export class DecisionRouter {
                         rawFloors: []
                     };
                 }
-                const decResp = await callGeminiDecisions({
+                const decResp = await callGeminiDecisionsBatched({
                     baseUrl: cfg.profile.baseUrl,
                     apiKey,
                     model: cfg.profile.model || 'gemini-decision-1',
                     input,
                     questions,
+                    maxQuestionsPerBatch: 64,
+                    maxSplitDepth: 2,
                     useStProxy: cfg.useStProxy,
                     timeoutMs: cfg.timeoutMs,
                     signal,
@@ -592,6 +872,173 @@ export class DecisionRouter {
                 pickPageIds: [],
                 expandTerms: [],
                 rawFloors: []
+            };
+        }
+    }
+
+    /**
+     * 第 3 层按需深度语义精排：对焦点人物超配额历史事实与候选历史幕做单跳并行精排（含 Swipe 缓存与静默降级）。
+     * Decisions 协议走 0 输出 token 并行 noul 评分；对话协议输出极短编号数组。
+     */
+    async rerankFocusCandidates({
+        commitId = '',
+        factGroups = [],
+        episodeCandidates = [],
+        userQuery = '',
+        recentMessages = [],
+        lastStableMessage = null,
+        secretMode = 'gm',
+        timeoutOverrideMs = 0,
+        signal = null
+    } = {}) {
+        const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        const cfg = this.getConfig();
+        const emptyResult = {
+            triggered: false,
+            fromCache: false,
+            degraded: false,
+            protocol: cfg.protocol,
+            elapsedMs: 0,
+            model: cfg.profile?.model || '',
+            factScoresByPage: new Map(),
+            topEpisodes: [],
+            factHitCount: 0,
+            error: ''
+        };
+        if (cfg.mode === 'off' || !cfg.profile) return emptyResult;
+        const hasFacts = Array.isArray(factGroups) && factGroups.some((g) => Array.isArray(g?.facts) && g.facts.length > 0);
+        const hasEpisodes = Array.isArray(episodeCandidates) && episodeCandidates.length > 0;
+        if (!hasFacts && !hasEpisodes) return emptyResult;
+
+        const stableUid = lastStableMessage ? computeMessageUid(lastStableMessage) : 'none';
+        const scopeSig = [
+            ...(factGroups || []).map((g) => `${g.pageId}:${g.facts?.length || 0}`),
+            ...(episodeCandidates || []).map((e) => e.pageId)
+        ].join(',');
+        const swipeKey = sha256HexSync(`deep|${commitId}|${stableUid}|${userQuery}|${secretMode}|${scopeSig}|${cfg.protocol}|${cfg.profile.model}`).slice(0, 20);
+        if (this._deepRerankCache.has(swipeKey)) {
+            const cached = this._deepRerankCache.get(swipeKey);
+            return {
+                ...cached,
+                fromCache: true,
+                elapsedMs: Math.max(0, (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0)
+            };
+        }
+
+        const effTimeout = timeoutOverrideMs > 0
+            ? Math.max(800, Math.min(cfg.timeoutMs, timeoutOverrideMs))
+            : cfg.timeoutMs;
+
+        try {
+            const apiKey = await this.settingsStore.getApiKey(cfg.profile.id);
+            const recentText = dehydrateRecentContext(recentMessages, { stripTags: cfg.stripTags, maxChars: 320 });
+
+            if (cfg.protocol === 'gemini_decisions') {
+                const { input, questions, factKeyMap, episodeKeyMap } = buildDeepRerankDecisionsPayload({
+                    factGroups,
+                    episodeCandidates,
+                    userQuery,
+                    recentText,
+                    secretMode
+                });
+                if (Object.keys(questions).length === 0) return emptyResult;
+                const decResp = await callGeminiDecisionsBatched({
+                    baseUrl: cfg.profile.baseUrl,
+                    apiKey,
+                    model: cfg.profile.model || 'gemini-decision-1',
+                    input,
+                    questions,
+                    maxQuestionsPerBatch: 48,
+                    maxSplitDepth: 2,
+                    useStProxy: cfg.useStProxy,
+                    timeoutMs: effTimeout,
+                    signal,
+                    fetchImpl: this.fetchImpl
+                });
+                const parsed = parseDeepRerankDecisionsAnswers(decResp.answers, {
+                    factKeyMap,
+                    episodeKeyMap
+                });
+                const result = {
+                    triggered: true,
+                    fromCache: false,
+                    degraded: false,
+                    protocol: 'gemini_decisions',
+                    elapsedMs: (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0,
+                    model: cfg.profile.model || 'gemini-decision-1',
+                    factScoresByPage: parsed.factScoresByPage,
+                    topEpisodes: parsed.topEpisodes,
+                    factHitCount: parsed.factHitCount,
+                    error: ''
+                };
+                this._rememberDeepRerankCache(swipeKey, result);
+                return result;
+            }
+
+            const built = buildDeepRerankChatMessages({
+                factGroups,
+                episodeCandidates,
+                userQuery,
+                recentText,
+                secretMode
+            });
+            if (built.totalCandidates === 0) return emptyResult;
+
+            const rerankProfile = {
+                ...cfg.profile,
+                temperature: 0,
+                maxTokens: 200,
+                timeoutMs: effTimeout,
+                retries: 0
+            };
+            const rawText = await chatCompletion({
+                profile: rerankProfile,
+                apiKey,
+                messages: built.messages,
+                responseFormatJson: true,
+                connectionMode: cfg.connectionMode,
+                stContext: this.stContextProvider ? this.stContextProvider() : null,
+                useStProxy: cfg.useStProxy,
+                fetchImpl: this.fetchImpl,
+                signal,
+                minTimeoutMs: 800,
+                minMaxTokens: 100
+            });
+            const parsed = parseDeepRerankChatOutput(rawText, {
+                codeToFact: built.codeToFact,
+                codeToEpisode: built.codeToEpisode
+            });
+            const elapsedMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
+            if (!parsed.ok) {
+                return {
+                    ...emptyResult,
+                    triggered: true,
+                    degraded: true,
+                    elapsedMs,
+                    error: '决策深度精排返回非合法 JSON，已降级本地筛选'
+                };
+            }
+            const result = {
+                triggered: true,
+                fromCache: false,
+                degraded: false,
+                protocol: 'openai_chat',
+                elapsedMs,
+                model: cfg.profile.model || '',
+                factScoresByPage: parsed.factScoresByPage,
+                topEpisodes: parsed.topEpisodes,
+                factHitCount: parsed.factHitCount,
+                error: ''
+            };
+            this._rememberDeepRerankCache(swipeKey, result);
+            return result;
+        } catch (err) {
+            return {
+                ...emptyResult,
+                triggered: true,
+                degraded: true,
+                elapsedMs: (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0,
+                error: String(err?.message || err)
             };
         }
     }

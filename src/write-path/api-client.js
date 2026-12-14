@@ -591,6 +591,21 @@ export async function fetchDecisionModels({
     return finalList;
 }
 
+// 按端点记忆已协商成功的 Decisions 上下文字段名（input / state），避免每次遇到 400/422 都重复探测
+const decisionsContextFieldCache = new Map();
+
+function isDecisionsSchemaFieldError(err) {
+    if (!err || (err.status !== 400 && err.status !== 422)) return false;
+    const msg = String(err.message || '').toLowerCase();
+    return /\b(input|state)\b|unknown field|invalid.*field|required|missing|validation|schema|unrecognized/.test(msg);
+}
+
+function isDecisionsBatchLimitError(err) {
+    if (!err || (err.status !== 400 && err.status !== 413 && err.status !== 422)) return false;
+    const msg = String(err.message || '').toLowerCase();
+    return /too many|max.*question|limit|payload too large|context.*length|token.*limit|exceed/.test(msg);
+}
+
 /** 调用专化 Decisions API（兼容 Google /v1beta/decisions、OpenRouter /api/alpha/decisions 与 TypeSafe/OpenJev /v1/systemone），0 输出 token。 */
 export async function callGeminiDecisions({
     baseUrl = '',
@@ -621,20 +636,47 @@ export async function callGeminiDecisions({
 
     const defaultModel = vendor === 'openrouter' ? 'perplexity/pplx-decider-v1.3:free' : 'gemini-decision-1';
     const effModel = String(model || defaultModel).trim() || defaultModel;
-    const body = (vendor === 'openrouter' || vendor === 'systemone')
-        ? { model: effModel, state: String(input || ''), questions }
-        : { model: effModel, input: String(input || ''), questions };
+    const effTimeout = Math.max(800, Number(timeoutMs || 4500));
+    const cacheKey = `${endpoint}::${effModel}`;
+    const defaultField = (vendor === 'openrouter' || vendor === 'systemone') ? 'state' : 'input';
+    const preferredField = decisionsContextFieldCache.get(cacheKey) || defaultField;
 
-    const { json } = await dispatchHttp({
-        url: endpoint,
-        method: 'POST',
-        headers,
-        body,
-        useStProxy,
-        timeoutMs: Math.max(800, Number(timeoutMs || 4500)),
-        signal,
-        fetchImpl
-    });
+    const sendWithField = async (fieldName, remainTimeoutMs) => {
+        const body = {
+            model: effModel,
+            [fieldName]: String(input || ''),
+            questions
+        };
+        return await dispatchHttp({
+            url: endpoint,
+            method: 'POST',
+            headers,
+            body,
+            useStProxy,
+            timeoutMs: Math.max(800, remainTimeoutMs),
+            signal,
+            fetchImpl
+        });
+    };
+
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    let json = null;
+    try {
+        const resp = await sendWithField(preferredField, effTimeout);
+        json = resp.json;
+        decisionsContextFieldCache.set(cacheKey, preferredField);
+    } catch (err) {
+        const altField = preferredField === 'state' ? 'input' : 'state';
+        const elapsed = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
+        const remain = effTimeout - elapsed;
+        if (!signal?.aborted && remain >= 800 && isDecisionsSchemaFieldError(err)) {
+            const resp = await sendWithField(altField, remain);
+            json = resp.json;
+            decisionsContextFieldCache.set(cacheKey, altField);
+        } else {
+            throw err;
+        }
+    }
 
     if (!json || typeof json.answers !== 'object') {
         throw new Error('Decisions API 返回格式异常，缺少 answers 字段');
@@ -644,6 +686,80 @@ export async function callGeminiDecisions({
         usage: json.usage || null,
         vendor
     };
+}
+
+/** 带深度受限自动拆批的 Decisions API 调用：题量过大或网关报上限时最多拆两层并发求解，不无限递归。 */
+export async function callGeminiDecisionsBatched({
+    baseUrl = '',
+    apiKey = '',
+    model = 'gemini-decision-1',
+    input = '',
+    questions = {},
+    maxQuestionsPerBatch = 48,
+    maxSplitDepth = 2,
+    useStProxy = false,
+    timeoutMs = 4500,
+    signal = null,
+    fetchImpl = globalThis.fetch
+}) {
+    const entries = Object.entries(questions || {});
+    if (entries.length === 0) {
+        return { answers: {}, usage: null, vendor: detectDecisionsVendor(baseUrl, model), batches: 0 };
+    }
+    const deadline = (typeof performance !== 'undefined' ? performance.now() : Date.now()) + Math.max(800, Number(timeoutMs || 4500));
+    const batchCap = Math.max(8, Math.floor(Number(maxQuestionsPerBatch) || 48));
+
+    const runChunk = async (chunkEntries, depth) => {
+        const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        const remainMs = Math.max(800, Math.round(deadline - now));
+        const chunkQuestions = Object.fromEntries(chunkEntries);
+        try {
+            return await callGeminiDecisions({
+                baseUrl,
+                apiKey,
+                model,
+                input,
+                questions: chunkQuestions,
+                useStProxy,
+                timeoutMs: remainMs,
+                signal,
+                fetchImpl
+            });
+        } catch (err) {
+            if (!signal?.aborted && depth < maxSplitDepth && chunkEntries.length >= 6 && isDecisionsBatchLimitError(err)) {
+                const mid = Math.ceil(chunkEntries.length / 2);
+                const [left, right] = await Promise.all([
+                    runChunk(chunkEntries.slice(0, mid), depth + 1),
+                    runChunk(chunkEntries.slice(mid), depth + 1)
+                ]);
+                return {
+                    answers: { ...(left.answers || {}), ...(right.answers || {}) },
+                    usage: right.usage || left.usage || null,
+                    vendor: left.vendor || right.vendor
+                };
+            }
+            throw err;
+        }
+    };
+
+    const chunks = [];
+    for (let i = 0; i < entries.length; i += batchCap) {
+        chunks.push(entries.slice(i, i + batchCap));
+    }
+    if (chunks.length === 1) {
+        const res = await runChunk(chunks[0], 0);
+        return { ...res, batches: 1 };
+    }
+    const results = await Promise.all(chunks.map((c) => runChunk(c, 0)));
+    const mergedAnswers = {};
+    let vendor = '';
+    let usage = null;
+    for (const r of results) {
+        Object.assign(mergedAnswers, r.answers || {});
+        if (!vendor && r.vendor) vendor = r.vendor;
+        if (r.usage) usage = r.usage;
+    }
+    return { answers: mergedAnswers, usage, vendor, batches: chunks.length };
 }
 
 export const callDecisionsApi = callGeminiDecisions;

@@ -17,14 +17,10 @@ import {
 import { normalizePageId } from '../engine/vault-manager.js';
 import { sanitizeRpMessageForCompile } from '../write-path/extractor.js';
 import {
-    LOOPS_LEDGER_PATH,
-    closeLoopItems,
-    isSameLoopTopic,
-    loadOrBootstrapLedger,
-    reconcileLedgerWithMarkdownDiff,
-    serializeLedger,
-    syncLedgerToMarkdownFiles
+    closeLoopInFiles,
+    togglePinLoopInFiles
 } from '../engine/loop-ledger.js';
+import { commitVaultTransaction } from '../write-path/vault-transaction.js';
 import { mergeEntityPages, renameEntityPage, revealSecretInPage } from '../write-path/merger.js';
 import { showToast } from './workspace-dialog.js';
 
@@ -368,58 +364,61 @@ export function createWikiEditorTab(app) {
             const movedLine = bullets[idx] || '';
             const idMatch = movedLine.match(/^\[(fs-[^\]]+|lp-[^\]]+)\]/i);
             const nextFiles = { ...files };
-            const ledger = loadOrBootstrapLedger(nextFiles);
             const headCommit = await app.vcs.getHeadCommit().catch(() => null);
             const curFloor = Number(headCommit?.compiledThrough || fm.updated_through || 0);
-            if (nextStatus === 'pin') {
-                const target = (idMatch && ledger.items.find((x) => x.id.toLowerCase() === idMatch[1].toLowerCase()))
-                    || ledger.items.find((x) => isSameLoopTopic(x.text, movedLine));
-                if (target) {
-                    target.pinned = !target.pinned;
-                    if (target.pinned && target.status === 'dormant') target.status = 'open';
-                    nextFiles[LOOPS_LEDGER_PATH] = serializeLedger(ledger);
-                    syncLedgerToMarkdownFiles(ledger, nextFiles);
-                    await saveManualEdit(nextFiles, `${target.pinned ? '置顶' : '取消置顶'}待办：${fm.title}`);
+            try {
+                if (nextStatus === 'pin') {
+                    const pinRes = togglePinLoopInFiles(nextFiles, {
+                        id: idMatch ? idMatch[1] : '',
+                        queryText: movedLine,
+                        allowBootstrap: true,
+                        onCorrupt: 'throw'
+                    });
+                    if (pinRes.changed && pinRes.result?.target) {
+                        const target = pinRes.result.target;
+                        await saveManualEdit(nextFiles, `${target.pinned ? '置顶' : '取消置顶'}待办：${fm.title}`);
+                        itemDialog.close();
+                        showToast(target.pinned ? '已置顶，不再自动休眠' : '已取消置顶', 'ok');
+                        onDone();
+                        return;
+                    }
+                    bullets[idx] = /\[置顶\]/.test(movedLine) ? movedLine.replace(/\[置顶\]\s*/g, '') : `[置顶] ${movedLine}`;
+                    sec.content = formatSectionBullets(bullets);
+                    nextFiles[selectedRelPath] = serializePageMarkdown(parsed);
+                    await saveManualEdit(nextFiles, `切换待办置顶：${fm.title}`);
                     itemDialog.close();
-                    showToast(target.pinned ? '已置顶，不再自动休眠' : '已取消置顶', 'ok');
+                    showToast('已更新置顶标记', 'ok');
                     onDone();
                     return;
                 }
-                bullets[idx] = /\[置顶\]/.test(movedLine) ? movedLine.replace(/\[置顶\]\s*/g, '') : `[置顶] ${movedLine}`;
-                sec.content = formatSectionBullets(bullets);
-                nextFiles[selectedRelPath] = serializePageMarkdown(parsed);
-                await saveManualEdit(nextFiles, `切换待办置顶：${fm.title}`);
-                itemDialog.close();
-                showToast('已更新置顶标记', 'ok');
-                onDone();
-                return;
-            }
-            const closed = closeLoopItems(ledger, {
-                id: idMatch ? idMatch[1] : '',
-                queryText: movedLine,
-                owner: isPromiseSection ? fm.title : '',
-                status: nextStatus,
-                floor: curFloor
-            });
-            if (closed.length > 0) {
-                nextFiles[LOOPS_LEDGER_PATH] = serializeLedger(ledger);
-                syncLedgerToMarkdownFiles(ledger, nextFiles);
-            } else {
-                const [moved] = bullets.splice(idx, 1);
-                sec.content = formatSectionBullets(bullets);
-                if (isOpenLoopSection) {
-                    const resolvedSec = ensureSection(parsed, '已回收伏笔');
-                    const resolvedItems = parseSectionBullets(resolvedSec.content);
-                    const badge = nextStatus === 'expired' ? '[已手动标为作废]' : '[已手动回收]';
-                    resolvedItems.push(`${badge} ${moved}`);
-                    resolvedSec.content = formatSectionBullets(resolvedItems);
+                const closeRes = closeLoopInFiles(nextFiles, {
+                    id: idMatch ? idMatch[1] : '',
+                    queryText: movedLine,
+                    owner: isPromiseSection ? fm.title : '',
+                    status: nextStatus,
+                    floor: curFloor,
+                    allowBootstrap: true,
+                    onCorrupt: 'throw'
+                });
+                if (!closeRes.changed) {
+                    const [moved] = bullets.splice(idx, 1);
+                    sec.content = formatSectionBullets(bullets);
+                    if (isOpenLoopSection) {
+                        const resolvedSec = ensureSection(parsed, '已回收伏笔');
+                        const resolvedItems = parseSectionBullets(resolvedSec.content);
+                        const badge = nextStatus === 'expired' ? '[已手动标为作废]' : '[已手动回收]';
+                        resolvedItems.push(`${badge} ${moved}`);
+                        resolvedSec.content = formatSectionBullets(resolvedItems);
+                    }
+                    nextFiles[selectedRelPath] = serializePageMarkdown(parsed);
                 }
-                nextFiles[selectedRelPath] = serializePageMarkdown(parsed);
+                await saveManualEdit(nextFiles, `${nextStatus === 'expired' ? '标为作废' : '手动核销'}：${fm.title}`);
+                itemDialog.close();
+                showToast(toastMsg, 'ok');
+                onDone();
+            } catch (err) {
+                showToast(String(err?.message || err), 'warn');
             }
-            await saveManualEdit(nextFiles, `${nextStatus === 'expired' ? '标为作废' : '手动核销'}：${fm.title}`);
-            itemDialog.close();
-            showToast(toastMsg, 'ok');
-            onDone();
         };
 
         itemDialog.querySelector('#wc-item-resolve-promise-btn')?.addEventListener('click', () => {
@@ -474,21 +473,32 @@ export function createWikiEditorTab(app) {
         }
         const head = await app.vcs.getHeadCommit();
         const baseFiles = prevFiles || (head ? await app.vcs.readTreeFiles(head.tree) : {});
-        const { filesMap: reconciled } = reconcileLedgerWithMarkdownDiff(baseFiles, nextFiles, {
-            removedPromiseMode: 'delete',
-            currentFloor: Number(head?.compiledThrough || 0)
+        await commitVaultTransaction({
+            vcs: app.vcs,
+            baseHead: head,
+            baseFiles,
+            nextFiles,
+            reconcileLedger: {
+                enabled: true,
+                removedPromiseMode: 'delete',
+                currentFloor: Number(head?.compiledThrough || 0),
+                onCorrupt: 'preserve'
+            },
+            commitMeta: {
+                vaultId: head?.vaultId || `vault_${Date.now().toString(36)}`,
+                parentId: head?.commitId || null,
+                floorRange: head?.floorRange || [0, 0],
+                compiledThrough: head?.compiledThrough || 0,
+                source: 'manual-edit',
+                summary
+            },
+            afterCommit: {
+                onPersisted: async (commit) => {
+                    await app.persistMetadataPointer(app.vcs.buildMetadataPointer(commit));
+                },
+                onEvent: () => app.syncStatus()
+            }
         });
-        const commit = await app.vcs.createCommit({
-            vaultId: head?.vaultId || `vault_${Date.now().toString(36)}`,
-            parentId: head?.commitId || null,
-            filesMap: reconciled,
-            floorRange: head?.floorRange || [0, 0],
-            compiledThrough: head?.compiledThrough || 0,
-            source: 'manual-edit',
-            summary
-        });
-        await app.persistMetadataPointer(app.vcs.buildMetadataPointer(commit));
-        app.syncStatus();
     }
 
     let renderSeq = 0;

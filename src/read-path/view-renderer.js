@@ -159,11 +159,13 @@ function extractWeightedTerms(text, { maxTerms = 240, excludeTerms = null } = {}
     return Array.from(seen.values()).sort((a, b) => (b.len - a.len) || (b.clauseWeight - a.clauseWeight));
 }
 
-// 事实级相关性挑选：支持「主页面已知事实 + 归档页历史事实」联合挑选 + 跨页去重 + 语料内 IDF 打分 + 盘点扩容 + 相邻楼层配对补齐。
+// 事实级相关性挑选：支持「主页面已知事实 + 归档页历史事实」联合挑选 + 跨页去重 + 语料内 IDF 打分 + 盘点扩容 + 相邻楼层配对补齐 + 决策语义精排加权。
 export function selectFactsForInjection(bullets, {
     maxFacts = 8,
     userQuery = '',
     factQuery = '',
+    extraQueryTerms = [],
+    semanticFactScores = null,
     focusNames = [],
     selfNames = [],
     archiveBullets = [],
@@ -187,7 +189,10 @@ export function selectFactsForInjection(bullets, {
 
     // 将用户本轮直接输入与辅上下文分离，防止上一楼长文冲散当前提问关键词
     // 排除自身正名/别名，避免当前角色页高频自指稀释真正的话题关键词
-    const primaryQuery = String(userQuery || factQuery || '').trim();
+    const extraClean = Array.isArray(extraQueryTerms)
+        ? extraQueryTerms.map((x) => String(x || '').trim()).filter((x) => x.length >= 2)
+        : [];
+    const primaryQuery = [String(userQuery || factQuery || '').trim(), ...extraClean].filter(Boolean).join(' ').trim();
     const contextOnlyQuery = userQuery && factQuery && factQuery !== userQuery
         ? String(factQuery).slice(0, 400)
         : '';
@@ -198,6 +203,15 @@ export function selectFactsForInjection(bullets, {
         )
         : [];
     const retrospective = Boolean(allowRetrospectiveExpand && primaryTerms.length > 0 && isRetrospectiveQuery(primaryQuery));
+
+    const getSemanticProb = (bullet) => {
+        if (!semanticFactScores) return 0;
+        const k = normalizeFactDedupKey(bullet);
+        if (!k) return 0;
+        const val = semanticFactScores instanceof Map ? semanticFactScores.get(k) : semanticFactScores[k];
+        const num = Number(val || 0);
+        return Number.isFinite(num) && num > 0 ? num : 0;
+    };
 
     // 在当前角色的全部事实池上实时计算 IDF，并过滤掉在事实池中 df=0 的伪滑窗组合
     const allPool = [...arcList, ...mainList];
@@ -272,15 +286,18 @@ export function selectFactsForInjection(bullets, {
 
         // 真正的双人同框作为适度辅助加分，不再碾压用户本轮明确提出的话题关键词
         // 注意：中文摘要常以代词“她/他”或简称指代本页主角，因此不因未出现完整正名而倒扣分
+        const semanticProb = getSemanticProb(s);
+        const semanticBoost = semanticProb > 0 ? semanticProb * 18 : 0;
         const coOccurrence = (selfHit && otherHits >= 1) || otherHits >= 2;
-        const recencyWeight = primaryTopicScore > 0 ? (retrospective ? 0.15 : 0.45) : 1.0;
+        const recencyWeight = (primaryTopicScore > 0 || semanticBoost > 0) ? (retrospective ? 0.15 : 0.45) : 1.0;
         let score = isArchive ? 0 : recency * recencyWeight;
         score += primaryTopicScore;
+        score += semanticBoost;
         score += contextTopicScore;
         if (otherHits > 0) score += Math.min(2.4, otherHits * 1.1);
         if (coOccurrence) score += 1.2;
         if (selfSet.size === 0 && otherHits === 1) score += 0.4;
-        if (primaryTopicScore > 0 && selfHit) score += 0.35;
+        if ((primaryTopicScore > 0 || semanticBoost > 0) && selfHit) score += 0.35;
 
         return {
             b: s,
@@ -291,7 +308,8 @@ export function selectFactsForInjection(bullets, {
             otherHits,
             gramHits: primaryHitCount,
             primaryTopicScore,
-            primaryPhraseHits
+            primaryPhraseHits,
+            semanticProb
         };
     };
 
@@ -300,18 +318,18 @@ export function selectFactsForInjection(bullets, {
 
     // 盘点/历史回溯查询自适应扩容：高相关条目多于常规上限时动态释放更多名额，绝不反向截断用户设定的大上限
     const strongHitThreshold = 2.6;
-    const strongHitsCount = mainScored.filter((x) => x.primaryTopicScore >= strongHitThreshold).length
-        + arcScored.filter((x) => x.primaryTopicScore >= strongHitThreshold).length;
+    const strongHitsCount = mainScored.filter((x) => x.primaryTopicScore >= strongHitThreshold || x.semanticProb >= 0.5).length
+        + arcScored.filter((x) => x.primaryTopicScore >= strongHitThreshold || x.semanticProb >= 0.5).length;
     const retroCap = Math.max(24, maxFacts * 2);
     const effectiveMaxFacts = retrospective && strongHitsCount > maxFacts
         ? Math.min(retroCap, Math.max(maxFacts * 2, strongHitsCount + 2))
         : maxFacts;
 
-    // 1. 从归档页捞取高相关古早事实（必须明确命中本轮关键词，避免平时塞进无关旧账）
+    // 1. 从归档页捞取高相关古早事实（必须明确命中本轮关键词或决策语义精排，避免平时塞进无关旧账）
     const maxArchiveRecall = Math.max(1, Math.min(retrospective ? 6 : 3, Math.floor(effectiveMaxFacts * 0.4)));
-    const arcPicked = arcScored.length > 0 && primaryTerms.length > 0
+    const arcPicked = arcScored.length > 0 && (primaryTerms.length > 0 || Boolean(semanticFactScores))
         ? arcScored
-            .filter((x) => x.primaryTopicScore >= 2.2 || x.gramHits >= 2 || (x.otherHits >= 1 && x.gramHits >= 1))
+            .filter((x) => x.semanticProb >= 0.5 || x.primaryTopicScore >= 2.2 || x.gramHits >= 2 || (x.otherHits >= 1 && x.gramHits >= 1))
             .sort((a, b) => (b.score - a.score) || (b.idx - a.idx))
             .slice(0, maxArchiveRecall)
         : [];
@@ -365,6 +383,151 @@ export function selectFactsForInjection(bullets, {
         if (!seen.has(x)) { seen.add(x); out.push(x); }
     }
     return out;
+}
+
+/**
+ * 纯本地快速探测单个人物页的事实池是否超配额且缺少强词面命中，
+ * 供第 3 层决策模型按需决定是否触发深度语义精排，并生成受控规模的待精排事实列表。
+ */
+export function inspectCharacterFactsForRerank(markdown, {
+    archiveMarkdown = '',
+    userQuery = '',
+    extraQueryTerms = [],
+    focusNames = [],
+    maxFacts = 8,
+    skipHistorySections = false,
+    maxCandidates = 80
+} = {}) {
+    if (!markdown || skipHistorySections) {
+        return { totalFacts: 0, needsRerank: false, hasStrongLexicalHit: false, candidates: [], title: '' };
+    }
+    const parsed = parsePageMarkdown(markdown);
+    const fm = parsed.frontmatter || {};
+    if (fm.category !== 'character') {
+        return { totalFacts: 0, needsRerank: false, hasStrongLexicalHit: false, candidates: [], title: fm.title || '' };
+    }
+    const factSec = parsed.sections.find((s) => s.heading === '已知事实');
+    const mainBullets = factSec ? parseSectionBullets(factSec.content || '') : [];
+    let arcBullets = [];
+    if (archiveMarkdown) {
+        try {
+            const arcPage = parsePageMarkdown(archiveMarkdown);
+            const arcSec = arcPage.sections.find((s) => s.heading === '归档事实') || arcPage.sections[0];
+            if (arcSec) arcBullets = parseSectionBullets(arcSec.content || '');
+        } catch { /* ignore */ }
+    }
+    const allBullets = [...arcBullets, ...mainBullets]
+        .filter((b) => b && !/^\[(?:已被F\d+取代|已消解(?:·F\d+)?)\]/.test(String(b).trim()));
+    const totalFacts = allBullets.length;
+    if (totalFacts <= Math.max(1, Number(maxFacts) || 8)) {
+        return { totalFacts, needsRerank: false, hasStrongLexicalHit: true, candidates: [], title: fm.title || '' };
+    }
+
+    const selfSet = new Set([fm.title, ...(fm.aliases || [])].map((x) => String(x || '').trim()).filter(Boolean));
+    const otherNames = Array.from(new Set(
+        (focusNames || []).map((x) => String(x || '').trim()).filter((x) => x && !selfSet.has(x))
+    ));
+    const extraClean = Array.isArray(extraQueryTerms)
+        ? extraQueryTerms.map((x) => String(x || '').trim()).filter((x) => x.length >= 2)
+        : [];
+    const primaryQuery = [String(userQuery || '').trim(), ...extraClean].filter(Boolean).join(' ').trim();
+    const primaryTerms = extractWeightedTerms(primaryQuery, { maxTerms: 120, excludeTerms: selfSet });
+    const dfMap = new Map();
+    const activeTerms = [];
+    for (const t of primaryTerms) {
+        let df = 0;
+        for (let i = 0; i < allBullets.length; i++) {
+            if (allBullets[i].includes(t.term)) df++;
+        }
+        if (df > 0) {
+            dfMap.set(t.term, df);
+            activeTerms.push(t);
+        }
+    }
+    const totalDocs = Math.max(1, allBullets.length);
+    const computeIdf = (term) => {
+        const df = dfMap.get(term) || 0;
+        if (!df) return 0;
+        if (totalDocs >= 10 && df / totalDocs > 0.55) return 0.12;
+        return Math.log((totalDocs + 12) / (df + 6)) + 0.85;
+    };
+
+    let bestLexicalScore = 0;
+    let bestPhraseHits = 0;
+    const scored = allBullets.map((b, idx) => {
+        const clean = stripCiteSuffix(b);
+        let lexScore = 0;
+        let phraseHits = 0;
+        const matched = [];
+        for (const t of activeTerms) {
+            if (!clean.includes(t.term)) continue;
+            if (matched.some((longer) => longer.includes(t.term))) continue;
+            const lenMul = t.len >= 4 ? 2.8 : (t.len === 3 ? 1.8 : 1.0);
+            lexScore += computeIdf(t.term) * lenMul * (t.clauseWeight || 1);
+            if (t.isPhrase) phraseHits += 1;
+            matched.push(t.term);
+        }
+        let peerHits = 0;
+        for (const n of otherNames) {
+            if (clean.includes(n)) peerHits += 1;
+        }
+        if (lexScore > bestLexicalScore) bestLexicalScore = lexScore;
+        if (phraseHits > bestPhraseHits) bestPhraseHits = phraseHits;
+        return {
+            idx,
+            key: normalizeFactDedupKey(b),
+            text: clean,
+            lexScore,
+            peerHits
+        };
+    }).filter((x) => x.key && x.text);
+
+    // 若本地字面已经命中强多字短语或高 IDF 主题分（如用户直接说了原文核心词），说明无需额外调远端精排
+    const hasStrongLexicalHit = bestPhraseHits >= 1 && bestLexicalScore >= 3.2;
+
+    // 事实池不超过上限时全量无损送入；超上限时优先保留焦点同伴共现与弱词面命中，再补近期与均匀历史覆盖
+    let chosen = scored;
+    const cap = Math.max(12, Math.floor(Number(maxCandidates) || 80));
+    if (scored.length > cap) {
+        const pickedIdx = new Set();
+        const peerCap = Math.floor(cap * 0.55);
+        for (const item of scored
+            .filter((x) => x.peerHits > 0)
+            .sort((a, b) => (b.peerHits - a.peerHits) || (b.lexScore - a.lexScore) || (b.idx - a.idx))
+            .slice(0, peerCap)) {
+            pickedIdx.add(item.idx);
+        }
+        for (const item of scored
+            .filter((x) => x.lexScore > 0 && !pickedIdx.has(x.idx))
+            .sort((a, b) => (b.lexScore - a.lexScore) || (b.idx - a.idx))
+            .slice(0, 18)) {
+            pickedIdx.add(item.idx);
+        }
+        const recentKeep = Math.min(16, Math.floor(cap / 4));
+        for (let i = Math.max(0, scored.length - recentKeep); i < scored.length; i++) {
+            if (pickedIdx.size >= cap) break;
+            pickedIdx.add(scored[i].idx);
+        }
+        const remaining = scored.filter((x) => !pickedIdx.has(x.idx));
+        const needMore = Math.max(0, cap - pickedIdx.size);
+        if (needMore > 0 && remaining.length > 0) {
+            const step = remaining.length / needMore;
+            for (let i = 0; i < needMore; i++) {
+                const pick = remaining[Math.min(remaining.length - 1, Math.floor(i * step))];
+                if (pick) pickedIdx.add(pick.idx);
+            }
+        }
+        chosen = scored.filter((x) => pickedIdx.has(x.idx)).slice(0, cap);
+    }
+
+    return {
+        totalFacts,
+        needsRerank: true,
+        hasStrongLexicalHit,
+        bestLexicalScore,
+        title: String(fm.title || '').trim(),
+        candidates: chosen.map((x) => ({ key: x.key, text: x.text }))
+    };
 }
 
 function classifyPrunableOrder(heading = '') {
@@ -451,6 +614,7 @@ export function selectSectionBulletsForInjection(bullets, {
     maxItems = 8,
     userQuery = '',
     factQuery = '',
+    extraQueryTerms = [],
     focusNames = [],
     selfNames = []
 } = {}) {
@@ -463,7 +627,10 @@ export function selectSectionBulletsForInjection(bullets, {
     const otherNames = Array.from(normSet(focusNames)).filter((n) => !selfSet.has(n));
     const otherNameSet = new Set(otherNames);
 
-    const primaryQuery = String(userQuery || factQuery || '').trim();
+    const extraClean = Array.isArray(extraQueryTerms)
+        ? extraQueryTerms.map((x) => String(x || '').trim()).filter((x) => x.length >= 2)
+        : [];
+    const primaryQuery = [String(userQuery || factQuery || '').trim(), ...extraClean].filter(Boolean).join(' ').trim();
     const contextOnlyQuery = userQuery && factQuery && factQuery !== userQuery
         ? String(factQuery).slice(0, 400)
         : '';
@@ -584,6 +751,9 @@ export function preparePageForInjection(markdown, {
     isPresentInScene = true,
     userQuery = '',
     factQuery = '',
+    extraQueryTerms = [],
+    semanticFactScores = null,
+    dynamicFactHeadroom = 0,
     focusNames = [],
     archiveMarkdown = '',
     excludeFactKeys = null,
@@ -597,7 +767,9 @@ export function preparePageForInjection(markdown, {
     const fm = parsed.frontmatter;
     const isChar = fm.category === 'character';
     const tierCfg = isChar ? resolveCharacterTierConfig(fm.tier, characterTiers, maxFactsPerCharacter) : null;
-    const effectiveMaxFacts = tierCfg ? tierCfg.maxFacts : maxFactsPerCharacter;
+    const baseMaxFacts = tierCfg ? tierCfg.maxFacts : maxFactsPerCharacter;
+    const headroom = Math.max(0, Math.floor(Number(dynamicFactHeadroom) || 0));
+    const effectiveMaxFacts = baseMaxFacts + headroom;
     let effectiveTokenBudget = tierCfg
         ? Math.max(tierCfg.tokenBudget, Number(tokenBudgetOverride) || 0)
         : (Number(tokenBudgetOverride) || 0);
@@ -663,7 +835,7 @@ export function preparePageForInjection(markdown, {
             const bullets = parseSectionBullets(body);
             const factItem = b => ({ content: '- ' + stripCiteSuffix(b), dedupKey: normalizeFactDedupKey(b), priority });
             const sliced = selectFactsForInjection(bullets, {
-                maxFacts: effectiveMaxFacts, userQuery, factQuery, focusNames,
+                maxFacts: effectiveMaxFacts, userQuery, factQuery, extraQueryTerms, semanticFactScores, focusNames,
                 selfNames: [fm.title, ...(fm.aliases || [])], archiveBullets, excludeFactKeys,
                 onReserve: load => { reserve = () => load().map(factItem); }
             });
@@ -688,6 +860,7 @@ export function preparePageForInjection(markdown, {
                     maxItems: softLimit,
                     userQuery,
                     factQuery,
+                    extraQueryTerms,
                     focusNames,
                     selfNames: [fm.title, ...(fm.aliases || [])]
                 });

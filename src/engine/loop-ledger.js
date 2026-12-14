@@ -143,7 +143,8 @@ function normalizeItem(raw, fallbackId = 'lp-001') {
 }
 
 // 损坏时仅提供只读降级结果，避免将旧档当作新档自动初始化。
-const CORRUPT_WARNING = '待办账本损坏，已阻止覆盖。请从备份恢复 loops.json。';
+export const CORRUPT_LEDGER_WARNING = '待办账本损坏，已阻止覆盖。请从备份恢复 loops.json。';
+const CORRUPT_WARNING = CORRUPT_LEDGER_WARNING;
 
 export function inspectLedger(raw) {
     if (raw === undefined) return { status: 'missing' };
@@ -270,6 +271,138 @@ export function serializeLedger(ledger) {
             .sort((a, b) => (a.createdFloor - b.createdFloor) || a.id.localeCompare(b.id))
     };
     return JSON.stringify(clean, null, 2);
+}
+
+/**
+ * 统一待办账本领域操作门面：
+ * - 所有写入先做 inspectLedger 三态校验，损坏账本绝不允许被静默重建覆盖；
+ * - onCorrupt='throw' 直接抛错拒绝写入，onCorrupt='preserve' 原样保留损坏文件并记录保护日志；
+ * - 写入成功后统一序列化并按需同源投影回 Markdown（foreshadowing.md 与各角色页未兑现约定）。
+ */
+export function mutateLedgerInFiles(filesMap, mutator, {
+    allowBootstrap = false,
+    onCorrupt = 'throw',
+    syncMarkdown = true,
+    updatedThrough = 0,
+    protectedLogs = []
+} = {}) {
+    if (!filesMap || typeof filesMap !== 'object') {
+        return { status: 'missing', changed: false, result: null, ledger: null, filesMap };
+    }
+    const source = inspectLedger(filesMap[LOOPS_LEDGER_PATH]);
+    if (source.status === 'corrupt') {
+        if (onCorrupt === 'throw') {
+            throw new Error(CORRUPT_WARNING);
+        }
+        if (Array.isArray(protectedLogs) && !protectedLogs.includes(CORRUPT_WARNING)) {
+            protectedLogs.push(CORRUPT_WARNING);
+        }
+        return { status: 'corrupt', changed: false, result: null, ledger: null, filesMap, warning: CORRUPT_WARNING };
+    }
+    if (source.status === 'missing' && !allowBootstrap) {
+        return { status: 'missing', changed: false, result: null, ledger: null, filesMap };
+    }
+
+    const ledger = source.status === 'valid'
+        ? source.ledger
+        : loadOrBootstrapLedger(filesMap);
+    const ret = typeof mutator === 'function' ? mutator(ledger, source.status) : null;
+    const changed = Boolean(ret && typeof ret === 'object' ? ret.changed : ret);
+    const shouldWrite = changed || (source.status === 'missing' && allowBootstrap && ledger.items.length > 0);
+    if (!shouldWrite) {
+        return { status: source.status, changed: false, result: ret, ledger, filesMap };
+    }
+    if (updatedThrough > 0) {
+        ledger.updatedThrough = Math.max(Number(ledger.updatedThrough || 0), Math.floor(Number(updatedThrough) || 0));
+    }
+    filesMap[LOOPS_LEDGER_PATH] = serializeLedger(ledger);
+    if (syncMarkdown) {
+        syncLedgerToMarkdownFiles(ledger, filesMap, { protectedLogs });
+    }
+    return { status: 'valid', changed: true, result: ret, ledger, filesMap };
+}
+
+/** 领域入口：切换单条待办/伏笔置顶态并同步 Markdown 投影。 */
+export function togglePinLoopInFiles(filesMap, {
+    id = '',
+    queryText = '',
+    allowBootstrap = true,
+    onCorrupt = 'throw',
+    protectedLogs = []
+} = {}) {
+    return mutateLedgerInFiles(filesMap, (ledger) => {
+        const cleanId = String(id || '').trim().toLowerCase();
+        const target = (cleanId && ledger.items.find((x) => x.id.toLowerCase() === cleanId))
+            || (queryText ? ledger.items.find((x) => isSameLoopTopic(x.text, queryText)) : null);
+        if (!target) return { changed: false, target: null };
+        target.pinned = !target.pinned;
+        if (target.pinned && target.status === 'dormant') target.status = 'open';
+        return { changed: true, target };
+    }, { allowBootstrap, onCorrupt, syncMarkdown: true, protectedLogs });
+}
+
+/** 领域入口：按 ID 或主题关闭（resolved / expired）账本条目并同步 Markdown 投影。 */
+export function closeLoopInFiles(filesMap, {
+    id = '',
+    queryText = '',
+    owner = '',
+    status = 'resolved',
+    note = '',
+    floor = 0,
+    cite = '',
+    allowBootstrap = true,
+    onCorrupt = 'throw',
+    protectedLogs = []
+} = {}) {
+    return mutateLedgerInFiles(filesMap, (ledger) => {
+        const closed = closeLoopItems(ledger, { id, queryText, owner, status, note, floor, cite });
+        return { changed: closed.length > 0, closed };
+    }, { allowBootstrap, onCorrupt, syncMarkdown: true, updatedThrough: floor, protectedLogs });
+}
+
+/** 领域入口：应用批量待办审计结论（如整卷宏观清理）并同步 Markdown 投影。 */
+export function applyAuditToLedgerFiles(filesMap, decisions = [], {
+    floorRange = [1, 20],
+    rawRelPath = '',
+    allowBootstrap = false,
+    onCorrupt = 'preserve',
+    protectedLogs = []
+} = {}) {
+    return mutateLedgerInFiles(filesMap, (ledger) => {
+        const applied = applyLoopAuditDecisions(ledger, decisions, { floorRange, rawRelPath });
+        return { changed: applied.length > 0, applied };
+    }, {
+        allowBootstrap,
+        onCorrupt,
+        syncMarkdown: true,
+        updatedThrough: Number(floorRange?.[1] || 0),
+        protectedLogs
+    });
+}
+
+/** 领域入口：按楼层区间清理账本（删楼漂移对齐时调用）并同步 Markdown 投影。 */
+export function purgeLedgerRangeInFiles(filesMap, startFloor, endFloor, {
+    onCorrupt = 'preserve',
+    protectedLogs = []
+} = {}) {
+    return mutateLedgerInFiles(filesMap, (ledger) => {
+        const removed = purgeLedgerFloorRange(ledger, startFloor, endFloor);
+        return { changed: removed > 0, removed };
+    }, { allowBootstrap: false, onCorrupt, syncMarkdown: true, protectedLogs });
+}
+
+/** 领域入口：角色重命名或合页时同步迁移账本归属并刷新 Markdown 投影。 */
+export function renameLedgerOwnerInFiles(filesMap, oldName, newName, {
+    onCorrupt = 'preserve',
+    protectedLogs = []
+} = {}) {
+    if (!oldName || !newName || oldName === newName) {
+        return { status: 'skipped', changed: false, result: { changed: false, renamed: 0 }, ledger: null, filesMap };
+    }
+    return mutateLedgerInFiles(filesMap, (ledger) => {
+        const renamed = renameOwnerInLedger(ledger, oldName, newName);
+        return { changed: renamed > 0, renamed };
+    }, { allowBootstrap: false, onCorrupt, syncMarkdown: true, protectedLogs });
 }
 
 /** 新增或去重合并一条待办/伏笔：命中已有活跃/休眠同主题项时合并归属并刷新进度，避免幽灵重复登记。 */
@@ -804,17 +937,34 @@ export function reconcileLedgerWithMarkdownDiff(prevFiles = {}, nextFiles = {}, 
     removedPromiseMode = 'delete',
     currentFloor = 0,
     forceMarkdownPriority = false,
-    preserveExistingFlags = false
+    preserveExistingFlags = false,
+    onCorrupt = 'preserve'
 } = {}) {
     const cleanNext = {};
     for (const [k, v] of Object.entries(nextFiles || {})) {
         if (v !== null && v !== undefined) cleanNext[k] = v;
     }
 
-    const prevHasLedger = Boolean(prevFiles?.[LOOPS_LEDGER_PATH]);
-    const nextHasLedger = Boolean(cleanNext[LOOPS_LEDGER_PATH]);
+    const prevHasLedger = Object.prototype.hasOwnProperty.call(prevFiles || {}, LOOPS_LEDGER_PATH) && prevFiles[LOOPS_LEDGER_PATH] !== undefined;
+    const nextHasLedger = Object.prototype.hasOwnProperty.call(cleanNext, LOOPS_LEDGER_PATH) && cleanNext[LOOPS_LEDGER_PATH] !== undefined;
     if (!prevHasLedger && !nextHasLedger) {
         return { filesMap: cleanNext, reconciled: false };
+    }
+
+    // 损坏账本硬护栏：若原有账本已损坏且新文件未将其修复为合法 JSON，绝不反向重建覆盖原损坏账本
+    const prevInspect = inspectLedger(prevFiles?.[LOOPS_LEDGER_PATH]);
+    const nextInspect = inspectLedger(cleanNext[LOOPS_LEDGER_PATH]);
+    if (prevInspect.status === 'corrupt' && nextInspect.status !== 'valid') {
+        if (onCorrupt === 'throw') throw new Error(CORRUPT_WARNING);
+        cleanNext[LOOPS_LEDGER_PATH] = prevFiles[LOOPS_LEDGER_PATH];
+        return { filesMap: cleanNext, reconciled: false, corruptProtected: true, warning: CORRUPT_WARNING };
+    }
+    if (nextInspect.status === 'corrupt') {
+        if (onCorrupt === 'throw') throw new Error(CORRUPT_WARNING);
+        if (prevInspect.status === 'valid') {
+            cleanNext[LOOPS_LEDGER_PATH] = prevFiles[LOOPS_LEDGER_PATH];
+        }
+        return { filesMap: cleanNext, reconciled: false, corruptProtected: true, warning: CORRUPT_WARNING };
     }
 
     const ledgerExplicitlyEdited = Boolean(

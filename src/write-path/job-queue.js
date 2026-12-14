@@ -22,9 +22,9 @@ import {
 } from '../engine/event-links.js';
 import {
     LOOPS_LEDGER_PATH,
-    reconcileLedgerWithMarkdownDiff,
     threeWayMergeLedgerJson
 } from '../engine/loop-ledger.js';
+import { commitVaultTransaction } from './vault-transaction.js';
 import { evaluateReviewGate, runCombinedLint } from './rp-lint.js';
 import { parsePageMarkdown, serializePageMarkdown } from '../engine/markdown-ast.js';
 import {
@@ -626,51 +626,79 @@ export class CompileJobQueue {
             };
         }
 
-        // 落盘前并发冲突护栏：若编译期间用户在同聊天手动编辑了词条（HEAD 已移动），自动走三方行级合并保留人工修改
-        let finalFilesToCommit = merged.nextFiles;
-        let effectiveParentId = head.commitId;
-        let effectiveStaging = staging;
-        const liveHead = await this.vcs.getHeadCommit();
-        if (liveHead && liveHead.vaultId === head.vaultId && liveHead.commitId !== head.commitId) {
-            const liveFiles = await this.vcs.readTreeFiles(liveHead.tree);
-            const reconciled = { ...liveFiles };
-            const allKeys = new Set([...Object.keys(liveFiles), ...Object.keys(merged.nextFiles)]);
-            for (const k of allKeys) {
-                if (merged.nextFiles[k] === currentFiles[k]) continue;
-                reconciled[k] = threeWayMergeFile(currentFiles[k], liveFiles[k], merged.nextFiles[k], k);
-            }
-            finalFilesToCommit = reconciled;
-            effectiveParentId = liveHead.commitId;
-            staging.dispose();
-            effectiveStaging = null;
-            this._pushLog(`[${batchId}] 检测到编译期间有手动编辑，已自动三方合并保留你的修改`);
-        }
-
-        // 无高风险 & 0 ERROR & 仍在同一聊天：自动晋升 StagingVault -> MainVault，生成新 Commit 与二进制快照
+        // 统一事务落盘：自动处理并发 HEAD 漂移三方合并、切聊防串库、原子提交与受控后置副作用
         const boundaryAnchor = computeFloorBoundaryAnchor(messages, compiledThrough, floorOffset);
-        const commit = await this.vcs.createCommit({
-            vaultId: head.vaultId,
-            parentId: effectiveParentId,
-            chatId: targetChatId,
-            filesMap: finalFilesToCommit,
-            floorRange: [startFloor, endFloor],
-            compiledThrough,
-            floorOffset,
-            source,
-            summary: `${batchId}：${(changeset.episode_summary || '增量编译入库').slice(0, 70)}`,
-            changeset,
-            boundaryAnchor,
-            stagingVault: effectiveStaging,
-            activate: true
-        });
-
-        if (this._isSameChatAndVault(targetVaultId, targetChatId)) {
-            if (typeof this._onCommitPersisted === 'function') {
-                await this._onCommitPersisted(commit);
+        const txRes = await commitVaultTransaction({
+            vcs: this.vcs,
+            baseHead: head,
+            baseFiles: currentFiles,
+            nextFiles: merged.nextFiles,
+            isContextValid: () => this._isSameChatAndVault(targetVaultId, targetChatId),
+            threeWayMergeFile,
+            onRebased: () => {
+                this._pushLog(`[${batchId}] 检测到编译期间有手动编辑，已自动三方合并保留你的修改`);
+            },
+            commitMeta: {
+                vaultId: head.vaultId,
+                parentId: head.commitId,
+                chatId: targetChatId,
+                floorRange: [startFloor, endFloor],
+                compiledThrough,
+                floorOffset,
+                source,
+                summary: `${batchId}：${(changeset.episode_summary || '增量编译入库').slice(0, 70)}`,
+                changeset,
+                boundaryAnchor,
+                stagingVault: staging,
+                activate: true
+            },
+            afterCommit: {
+                onPersisted: async (c) => {
+                    if (typeof this._onCommitPersisted === 'function') {
+                        await this._onCommitPersisted(c);
+                    }
+                },
+                onAutoHide: async (c) => {
+                    await this._autoHideAfterCompile(c, batchId, { targetVaultId, targetChatId });
+                },
+                syncEmbeddings: (vaultId, committedFiles) => {
+                    this._syncEmbeddingsBackground(vaultId, committedFiles, batchId);
+                }
             }
-            await this._autoHideAfterCompile(commit, batchId, { targetVaultId, targetChatId });
-            this._syncEmbeddingsBackground(commit.vaultId, finalFilesToCommit, batchId);
+        });
+        if (txRes.switchedContext || !txRes.commit) {
+            const reasons = ['编译落盘前检测到已切换聊天，为防串库已安全封存至原聊天待审队列'];
+            const reviewItem = {
+                id: generateId('rev'),
+                vaultId: head.vaultId,
+                chatId: targetChatId,
+                parentCommitId: head.commitId,
+                batchId,
+                floorRange: [startFloor, endFloor],
+                compiledThrough,
+                source,
+                createdAt: Date.now(),
+                reasons,
+                lintReport: combinedLint,
+                fileDiffs: merged.fileDiffs,
+                protectedLogs: merged.protectedLogs,
+                changeset
+            };
+            this.reviews.unshift(reviewItem);
+            await this._persist();
+            this._pushLog(`[${batchId}] 落盘前检测到聊天已切换，已安全封存至原库待审（未改动当前聊天）`);
+            this._emit('review-added');
+            return {
+                queuedForReview: true,
+                switchedContext: true,
+                reviewItem,
+                lintReport: combinedLint,
+                protectedLogs: merged.protectedLogs,
+                elapsedMs,
+                summary: '已切聊安全转待审'
+            };
         }
+        const commit = txRes.commit;
         this._pushLog(`[${batchId}] 编译完成并自动入库（${elapsedMs}ms，变更 ${merged.fileDiffs.length} 个文件）`);
         return {
             queuedForReview: false,
@@ -743,27 +771,38 @@ export class CompileJobQueue {
         const headOffset = Number(head?.floorOffset || 0);
         // 若用户在待审页手动改过角色页或取消勾选了 loops.json，强制以最终 Markdown 协调账本
         const hasManualMarkdownEdit = Boolean(approvedDiffsMap && typeof approvedDiffsMap === 'object');
-        const { filesMap: reconciledFiles } = reconcileLedgerWithMarkdownDiff(baseFiles, finalFiles, {
-            removedPromiseMode: 'delete',
-            currentFloor: nextCompiled,
-            forceMarkdownPriority: hasManualMarkdownEdit
-        });
         const curMsgs = typeof this._messageProvider === 'function' ? this._messageProvider() : [];
         const boundaryAnchor = computeFloorBoundaryAnchor(curMsgs, nextCompiled, headOffset) || head?.boundaryAnchor || null;
-        const commit = await this.vcs.createCommit({
-            vaultId: rev.vaultId || head?.vaultId,
-            parentId: head?.commitId || rev.parentCommitId,
-            chatId: rev.chatId || this._getCurrentChatId(),
-            filesMap: reconciledFiles,
-            floorRange: rev.floorRange,
-            compiledThrough: nextCompiled,
-            floorOffset: headOffset,
-            source: rev.source || 'auto',
-            summary: `[已审] ${rev.batchId}：${(rev.changeset?.episode_summary || '人工审核入库').slice(0, 64)}`,
-            changeset: rev.changeset,
-            boundaryAnchor,
-            activate: true
+        const txRes = await commitVaultTransaction({
+            vcs: this.vcs,
+            baseHead: head,
+            baseFiles,
+            nextFiles: finalFiles,
+            reconcileLedger: {
+                enabled: true,
+                removedPromiseMode: 'delete',
+                currentFloor: nextCompiled,
+                forceMarkdownPriority: hasManualMarkdownEdit,
+                onCorrupt: 'preserve'
+            },
+            commitMeta: {
+                vaultId: rev.vaultId || head?.vaultId,
+                parentId: head?.commitId || rev.parentCommitId,
+                chatId: rev.chatId || this._getCurrentChatId(),
+                floorRange: rev.floorRange,
+                compiledThrough: nextCompiled,
+                floorOffset: headOffset,
+                source: rev.source || 'auto',
+                summary: `[已审] ${rev.batchId}：${(rev.changeset?.episode_summary || '人工审核入库').slice(0, 64)}`,
+                changeset: rev.changeset,
+                boundaryAnchor,
+                activate: true
+            }
         });
+        const commit = txRes.commit;
+        if (txRes.ledgerCorruptProtected && txRes.ledgerWarning) {
+            this._pushLog(`[${rev.batchId}] ${txRes.ledgerWarning}`);
+        }
 
         this.reviews.splice(idx, 1);
         const job = this.jobs.find((j) => j.batchId === rev.batchId && j.status === 'review');
@@ -776,7 +815,7 @@ export class CompileJobQueue {
             targetVaultId: commit.vaultId,
             targetChatId: commit.chatId || this._getCurrentChatId()
         });
-        this._syncEmbeddingsBackground(commit.vaultId, reconciledFiles, rev.batchId);
+        this._syncEmbeddingsBackground(commit.vaultId, txRes.finalFiles, rev.batchId);
         this._pushLog(`已审批合入 ${rev.batchId}`);
         this._emit('review-resolved');
         return commit;

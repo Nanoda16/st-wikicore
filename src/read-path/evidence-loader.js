@@ -1,3 +1,4 @@
+import { povReason } from '../engine/injection-policy.js';
 // 独立本地原文证据加载器：
 // 将「查完整原楼」与「发消息注入短引文」彻底解耦，提供按需单文件读取、消息 UID 哈希复核、
 // 严格 POV 出端门禁、去水文句子裁剪（总计 200-300 token）以及防旧文风模仿隔离信封。
@@ -129,10 +130,11 @@ export function extractEvidenceSnippet(rawBody = '', {
 
     // 严格 POV 出端门禁：禁止放行上帝视角旁白与他人内心独白
     if (secretMode === 'pov') {
-        if (!hasPovVisibility) {
+        const blockedReason = povReason('evidence', secretMode, hasPovVisibility);
+        if (blockedReason) {
             return {
                 blocked: true,
-                reason: '严格 POV 模式下缺乏当前场景可见性证据，已拦截原文穿透并回退 Wiki 事实',
+                reason: blockedReason,
                 snippet: '',
                 tokens: 0
             };

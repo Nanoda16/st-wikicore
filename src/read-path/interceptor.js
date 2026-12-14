@@ -1,3 +1,4 @@
+import { excludedCategories, povReason } from '../engine/injection-policy.js';
 // 前台只读检索管线与阶梯式原文窗口裁剪拦截器（零修改原始 chat，最大化 Prompt Cache 命中）
 
 import { AliasMatcher } from './alias-matcher.js';
@@ -6,7 +7,7 @@ import {
     LOOPS_LEDGER_PATH,
     formatLoopInjectionLine,
     formatRecentClosedInjectionLine,
-    loadOrBootstrapLedger,
+    inspectLedger,
     selectLoopsForInjection
 } from '../engine/loop-ledger.js';
 import { parsePageMarkdown, parseSectionBullets } from '../engine/markdown-ast.js';
@@ -141,7 +142,7 @@ export class ReadPipeline {
 
     async _loadMetaFiles(head) {
         if (!head?.tree) {
-            return { canonMd: '', stateMd: '', fsMd: '', loopsJson: '' };
+            return { canonMd: '', stateMd: '', fsMd: '', loopsJson: undefined };
         }
         const metaKey = `${head.commitId || ''}::${head.tree['wiki/_meta/canon.md'] || ''}:${head.tree['wiki/_meta/state.md'] || ''}:${head.tree['wiki/_meta/foreshadowing.md'] || ''}:${head.tree[LOOPS_LEDGER_PATH] || ''}`;
         if (this._metaCacheKey === metaKey && this._metaCache) {
@@ -159,7 +160,7 @@ export class ReadPipeline {
             canonMd: metaFiles['wiki/_meta/canon.md'] || '',
             stateMd: metaFiles['wiki/_meta/state.md'] || '',
             fsMd: metaFiles['wiki/_meta/foreshadowing.md'] || '',
-            loopsJson: metaFiles[LOOPS_LEDGER_PATH] || ''
+            loopsJson: metaFiles[LOOPS_LEDGER_PATH] ?? (head.tree[LOOPS_LEDGER_PATH] ? '' : undefined)
         };
         this._metaCacheKey = metaKey;
         this._metaCache = result;
@@ -221,12 +222,18 @@ export class ReadPipeline {
 
         const injectEpisodeSummaries = inj.injectEpisodeSummaries !== false;
         const characterStateOnly = !injectEpisodeSummaries;
-        const wasmExcludeCategories = injectEpisodeSummaries ? ['_meta'] : ['_meta', 'episode', 'arc', 'archive'];
+        const wasmExcludeCategories = excludedCategories(characterStateOnly);
+        const filters = new Set();
+        const onFilter = reason => filters.add(reason);
+        const skipPage = category => {
+            if (!wasmExcludeCategories.includes(category)) return false;
+            if (category !== '_meta') onFilter('共存模式跳过幕、卷和人物归档');
+            return true;
+        };
         const TIER_RANK = { core: 0, major: 1, minor: 2 };
         const addCandidate = (pageId, tier, reason, score = 0) => {
             const pageMeta = main.getPage(pageId);
-            if (!pageMeta?.found || pageMeta.category === '_meta') return;
-            if (!injectEpisodeSummaries && (pageMeta.category === 'episode' || pageMeta.category === 'arc')) return;
+            if (!pageMeta?.found || skipPage(pageMeta.category)) return;
             const charTierCfg = pageMeta.category === 'character'
                 ? resolveCharacterTierConfig(pageMeta.frontmatter?.tier, inj.characterTiers, Number(inj.maxFactsPerCharacter ?? 8))
                 : null;
@@ -283,7 +290,7 @@ export class ReadPipeline {
             for (const h of hits || []) {
                 const hitMeta = main.getPage(h.page_id);
                 if (hitMeta?.found && hitMeta.category === 'archive' && String(hitMeta.rel_path || '').endsWith('-archive.md')) {
-                    if (characterStateOnly) continue;
+                    if (skipPage(hitMeta.category)) continue;
                     const parentRel = hitMeta.rel_path.replace(/-archive\.md$/, '.md');
                     const parentPage = main.listPages().find((p) => (p.relPath || p.rel_path) === parentRel);
                     if (parentPage) {
@@ -357,7 +364,7 @@ export class ReadPipeline {
                 .slice(0, 12)
                 .map((c) => {
                     const pm = main.getPage(c.pageId);
-                    const sum = pm?.summary ? `：${String(pm.summary).slice(0, 48)}` : '';
+                    const sum = pm?.summary && !povReason('summary', inj.secretMode) ? `：${String(pm.summary).slice(0, 48)}` : '';
                     const up = pm?.frontmatter?.updated_through ? `[F${pm.frontmatter.updated_through}]` : '';
                     return `- ${c.title}(${c.category})${up}${sum}`;
                 });
@@ -455,7 +462,7 @@ export class ReadPipeline {
             for (const eh of embRes.hits || []) {
                 const hitMeta = main.getPage(eh.pageId);
                 if (!hitMeta?.found || hitMeta.category === '_meta') continue;
-                if (characterStateOnly && (hitMeta.category === 'episode' || hitMeta.category === 'arc' || hitMeta.category === 'archive')) continue;
+                if (skipPage(hitMeta.category)) continue;
                 // 高置信实体页外接语义命中（>=0.55，最多前 2 条）晋升 Tier 1；其余语义命中进 Tier 3 补位，绝不抢占当前在场角色
                 const isNarrativeSummary = hitMeta.category === 'episode' || hitMeta.category === 'arc' || hitMeta.category === 'archive';
                 const isHighSemantic = !isNarrativeSummary && eh.similarity >= 0.55 && highVecPromoted < 2;
@@ -518,7 +525,9 @@ export class ReadPipeline {
         // 后续角色自动把 maxFacts 名额留给自己的独有事件，避免重复消耗 Token。
         const injectedFactKeys = new Set();
         const recallBudgetTotal = Math.max(200, Number(inj.recallBudget ?? 6000));
-        const hasLoopsLedger = Boolean(loopsJson && String(loopsJson).trim());
+        const source = inspectLedger(loopsJson);
+        const hasLoopsLedger = source.status === 'valid';
+        if (source.status === 'corrupt') onFilter('待办账本损坏，改用人物约定和伏笔页，不覆盖原账本');
         const renderOneCandidate = (cand, { maxTokenBudget = 0, dedupSet = injectedFactKeys } = {}) => {
             const rawMd = selectedFiles[cand.relPath] || '';
             const archiveRel = !characterStateOnly && cand.category === 'character' && cand.relPath.endsWith('.md')
@@ -541,6 +550,7 @@ export class ReadPipeline {
                 focusNames,
                 archiveMarkdown: archiveMd,
                 excludeFactKeys: dedupSet,
+                onFilter,
                 skipHistorySections: characterStateOnly,
                 skipRedundantPromises: characterStateOnly && hasLoopsLedger,
                 tokenBudgetOverride,
@@ -623,9 +633,9 @@ export class ReadPipeline {
         }
 
         // 路 4：未了之事通道（优先走统一状态账本 loops.json，含年龄标尺与近期已完结反向提醒；无账本时回退 foreshadowing.md）
-        if (loopsJson) {
+        if (hasLoopsLedger) {
             try {
-                const ledger = loadOrBootstrapLedger({ [LOOPS_LEDGER_PATH]: loopsJson });
+                const ledger = source.ledger;
                 const currentFloor = Math.max(effCompiled, liveBounds.maxLiveWikiFloor);
                 const { openItems, recentClosedItems } = selectLoopsForInjection(ledger, {
                     focusNames,
@@ -764,12 +774,16 @@ export class ReadPipeline {
             canonMarkdown: canonMd,
             stateMarkdown: stateMd,
             recalledEntries,
-            injectionSettings: inj
+            injectionSettings: inj,
+            onFilter
         });
 
         const elapsedMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
 
+        for (const block of evidenceInfo.blocked || []) onFilter(block.reason);
         const inspection = {
+            ledgerStatus: source.status,
+            filterReasons: [...filters],
             timestamp: Date.now(),
             elapsedMs,
             queryPreview: combinedQuery.slice(0, 160),

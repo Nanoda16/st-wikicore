@@ -1,3 +1,4 @@
+import { povReason } from '../engine/injection-policy.js';
 // 可选「条件式决策模型」路由层：
 // - 默认关闭；支持工作台内「关闭 / 智能按需 / 始终开启」三档；
 // - 静态前缀实体路由表按 Commit 缓存以吃满 Prompt Caching；
@@ -128,7 +129,7 @@ export function buildStaticRoutePrefix(pagesList = [], { maxEntities = 150, secr
         if (title) titleToPageId.set(title.toLowerCase(), pageId);
         if (pageId) titleToPageId.set(String(pageId).toLowerCase(), pageId);
         const aliases = Array.isArray(p.aliases) && p.aliases.length ? ` | 别名:${p.aliases.slice(0, 4).join(',')}` : '';
-        const sum = p.summary ? ` | ${String(p.summary).replace(/\s+/g, ' ').trim().slice(0, 36)}` : '';
+        const sum = p.summary && !povReason('summary', secretMode) ? ` | ${String(p.summary).replace(/\s+/g, ' ').trim().slice(0, 36)}` : '';
         lines.push(`[${code}] ${title} (${p.category})${aliases}${sum}`);
     });
 
@@ -273,7 +274,7 @@ export function buildGeminiDecisionsPayload({
         const title = p.title || pageId;
         keyToPageId.set(qKey, pageId);
         const aliases = Array.isArray(p.aliases) && p.aliases.length ? ` | 别名:${p.aliases.slice(0, 4).join(',')}` : '';
-        const sum = p.summary ? ` | ${String(p.summary).replace(/\s+/g, ' ').trim().slice(0, 56)}` : '';
+        const sum = p.summary && !povReason('summary', secretMode) ? ` | ${String(p.summary).replace(/\s+/g, ' ').trim().slice(0, 56)}` : '';
         entityLines.push(`[${qKey}] ${title} (${p.category})${aliases}${sum}`);
         questions[qKey] = {
             type: 'noul',

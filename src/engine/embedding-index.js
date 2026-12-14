@@ -1,3 +1,4 @@
+import { povReason, sectionKind } from './injection-policy.js';
 // 外接远端 Embedding 本地向量索引器（内容寻址缓存 + 极速 Float32 余弦相似度语义补位）
 // 工作流：
 //   1. 写侧/预热：为每页非 _meta 词条提炼语义摘要文本，按内容短哈希增量调用 /embeddings，
@@ -55,8 +56,6 @@ export function isIndexableWikiPath(relPath) {
     return true;
 }
 
-const POV_EXCLUDED_SECTIONS = new Set(['秘密', '认知边界']);
-
 /** 提取适合向量化的干净词条语义文本：严格 POV 模式下物理剥离秘密与私人认知边界，防止秘密外发与旁路召回。 */
 export function buildPageEmbeddingText(relPath, markdown, { secretMode = 'gm' } = {}) {
     const isPov = secretMode === 'pov';
@@ -67,15 +66,16 @@ export function buildPageEmbeddingText(relPath, markdown, { secretMode = 'gm' } 
         if (fm.title) parts.push(`标题：${fm.title}`);
         if (Array.isArray(fm.aliases) && fm.aliases.length) parts.push(`别名：${fm.aliases.join('、')}`);
         if (fm.category) parts.push(`分类：${fm.category}`);
-        if (fm.summary) parts.push(`摘要：${fm.summary}`);
+        if (fm.summary && !povReason('summary', secretMode)) parts.push(`摘要：${fm.summary}`);
         for (const sec of parsed.sections || []) {
             if (!sec.content || !sec.content.trim()) continue;
-            if (isPov && POV_EXCLUDED_SECTIONS.has(sec.heading)) continue;
+            if (povReason(sectionKind(sec.heading), secretMode)) continue;
             const cleanBody = sec.content.replace(/\s+cite:\S+/g, '').trim();
             if (cleanBody) parts.push(`${sec.heading}：${cleanBody}`);
         }
         return parts.join('\n').slice(0, MAX_PAGE_TEXT_CHARS).trim();
     } catch {
+        if (isPov) return '';
         return String(markdown || '')
             .replace(/^---[\s\S]*?---\s*/, '')
             .replace(/\s+cite:\S+/g, '')

@@ -1,6 +1,6 @@
 // 离线回放评测脚本（纯合成脱敏长程回放样本，不涉及任何真实用户聊天记录）：
 // 固定注入预算，对比「纯本地检索」「本地 + 原文引文证据」「本地 + 条件式决策路由」的命中率、POV 拦截率与耗时分位数。
-// 用法：node tests/replay-eval.mjs
+// 用法：node tests/replay-eval.mjs，追加 --benchmark 预热 3 轮后统计 20 轮
 
 import { VaultManager } from '../src/engine/vault-manager.js';
 import { MemoryStorageAdapter } from '../src/storage/adapter.js';
@@ -99,28 +99,32 @@ async function main() {
     const latencies = [];
     let passed = 0;
 
-    for (const tc of cases) {
+    const benchmark = process.argv.includes('--benchmark');
+    const warmup = benchmark ? 3 * cases.length : 0;
+    const samples = (benchmark ? 20 : 1) * cases.length;
+    for (let i = 0; i < warmup + samples; i++) {
+        const tc = cases[i % cases.length];
         await settingsStore.setPath('injection.secretMode', tc.secretMode);
         const res = await pipeline.retrieveAndAssemble({
             queryText: tc.query,
             recentMessages: [{ is_user: true, mes: tc.query }],
             allMessages
         });
-        latencies.push(res.inspection.elapsedMs);
+        if (i >= warmup) latencies.push(res.inspection.elapsedMs);
         const fullText = `${res.pinnedText}\n${res.recallText}`;
         const incOk = tc.expectInclude.every((kw) => fullText.includes(kw));
         const excOk = tc.expectExclude.every((kw) => !fullText.includes(kw));
         const ok = incOk && excOk;
         if (ok) passed++;
-        console.log(`[Eval] ${ok ? 'PASS' : 'FAIL'} | ${tc.name} | ${res.inspection.elapsedMs.toFixed(2)}ms | quotes=${res.inspection.evidenceInfo?.quotes?.length || 0} blocked=${res.inspection.evidenceInfo?.blocked?.length || 0}`);
+        if (!benchmark || !ok) console.log(`[Eval] ${ok ? 'PASS' : 'FAIL'} | ${tc.name} | ${res.inspection.elapsedMs.toFixed(2)}ms | quotes=${res.inspection.evidenceInfo?.quotes?.length || 0} blocked=${res.inspection.evidenceInfo?.blocked?.length || 0}`);
         if (!ok) {
             console.error('  expectInclude:', tc.expectInclude, 'expectExclude:', tc.expectExclude);
         }
     }
 
-    console.log(`[Eval Summary] passed=${passed}/${cases.length} | p50=${percentile(latencies, 0.5).toFixed(2)}ms | p95=${percentile(latencies, 0.95).toFixed(2)}ms`);
+    console.log(`[Eval Summary] passed=${passed}/${warmup + samples} measured=${latencies.length} | p50=${percentile(latencies, 0.5).toFixed(2)}ms | p95=${percentile(latencies, 0.95).toFixed(2)}ms`);
     vm.dispose();
-    if (passed !== cases.length) process.exit(1);
+    if (passed !== warmup + samples) process.exit(1);
 }
 
 main().catch((err) => {

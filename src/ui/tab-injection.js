@@ -352,6 +352,11 @@ export function createInjectionTab(app) {
                         </tbody>
                     </table>
                 </div>
+                ${viewInspect.filterReasons?.length ? `
+                    <div class="wc-field">
+                        <span class="wc-label">本轮过滤与降级原因</span>
+                        <ul>${viewInspect.filterReasons.map(r => `<li>${esc(r)}</li>`).join('')}</ul>
+                    </div>` : ''}
                 <div class="wc-field">
                     <span class="wc-label">最终拼装注入文本预览（${esc(viewInspect.secretMode.toUpperCase())} · depth ${viewInspect.depth}）</span>
                     <div class="wc-log-box" style="max-height:240px;">${esc(viewInspect.finalPromptPreview || '（空）')}</div>

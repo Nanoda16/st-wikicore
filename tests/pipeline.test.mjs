@@ -4696,7 +4696,9 @@ async function run() {
         const withoutEp = await epPipe.retrieveAndAssemble({ queryText: '书院夜战林雪发生了什么', allMessages: [] });
         assert.ok(withoutEp.inspection.hits.some((h) => h.pageId === '林雪'), '共存模式点名已故人物必须正常注入');
         assert.ok(withoutEp.recallText.includes('状态:dead'), '共存模式必须保留人物生死状态');
-        assert.ok(withoutEp.recallText.includes('书院夜战身亡'), '极简人物页无其他正文时应触发保底记录避免空白卡');
+        assert.ok(!withoutEp.recallText.includes('书院夜战身亡'), '极简人物只保留身份与生死，不回填历史');
+        assert.ok(withoutEp.inspection.filterReasons.some(r => r.includes('人物历史')));
+        assert.ok(withEp.recallText.includes('书院夜战身亡'), '完整模式保留原始人物事实');
         assert.ok(!withoutEp.inspection.hits.some((h) => h.category === 'episode' || h.category === 'arc'), '共存模式绝不得注入 episode 或 arc');
         assert.ok(!withoutEp.recallText.includes('书院夜战爆发') && !withoutEp.recallText.includes('书院风波始末'));
         assert.ok(!withoutEp.pinnedText.includes('连环旧剧情回顾摘要段落'), '共存模式常驻快照应跳过 state 进行中事件摘要');
@@ -4716,8 +4718,33 @@ async function run() {
         assert.ok(!singleCharRes.recallText.includes('冗长旧约定副本占位文本'), '有 loops.json 账本时共存模式应跳过角色页旧约定副本');
         assert.ok(singleCharRes.recallText.includes('明早卯时校场比试'), '共存模式应继续保留未了之事精选待办');
 
+        assert.equal(singleCharRes.inspection.ledgerStatus, 'valid');
+        for (const status of ['corrupt', 'missing']) {
+            const path = 'wiki/_meta/loops.json';
+            const tree = { ...epSwitchCommit.tree };
+            if (status === 'missing') delete tree[path];
+            const simulatedVcs = {
+                getHeadCommit: async () => ({ ...epSwitchCommit, tree }),
+                async readTreePaths(t, paths) {
+                    const files = { ...await newVcs.readTreePaths(t, paths) };
+                    if (paths.includes(path)) {
+                        if (status === 'corrupt') files[path] = '{bad';
+                        files['wiki/_meta/foreshadowing.md'] = '## 未回收伏笔\n- [置顶] 查找遗失的地图';
+                    }
+                    return files;
+                }
+            };
+            const fallbackPipe = new ReadP3({ vaultManager, vcs: simulatedVcs, settingsStore: newSettings });
+            const result = await fallbackPipe.retrieveAndAssemble({ queryText: '墨', allMessages: [] });
+            assert.equal(result.inspection.ledgerStatus, status);
+            assert.equal(result.inspection.filterReasons.some(r => r.includes('账本损坏')), status === 'corrupt');
+            assert.match(result.recallText, /冗长旧约定副本占位文本/);
+            assert.match(result.recallText, /查找遗失的地图/);
+        }
         await newSettings.setPath('injection.topK', prevTopK);
         await newSettings.setPath('injection.injectEpisodeSummaries', true);
+        const restored = await epPipe.retrieveAndAssemble({ queryText: '书院夜战林雪发生了什么', allMessages: [] });
+        assert.equal(restored.recallText, withEp.recallText, '切换回普通模式后应恢复原始召回');
         assert.ok(epSwitchCommit.commitId);
 
         console.log('[Phase3-Decouple] FloorSpace migration + POV guard + ledger 3-way merge + snapshot heal + retries=0 + Tauri nested u8 + exclusive lock + episode toggle tests passed');

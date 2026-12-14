@@ -142,28 +142,30 @@ function normalizeItem(raw, fallbackId = 'lp-001') {
     };
 }
 
-/** 从 filesMap 读取统一账本；若老存档尚无 loops.json，则从 foreshadowing.md 与各角色页「未兑现约定」自动无损迁入。 */
-export function loadOrBootstrapLedger(filesMap = {}) {
-    const rawJson = filesMap?.[LOOPS_LEDGER_PATH];
-    if (rawJson && typeof rawJson === 'string') {
-        try {
-            const parsed = JSON.parse(rawJson);
-            if (parsed && Array.isArray(parsed.items)) {
-                const ledger = {
-                    version: 1,
-                    updatedThrough: Math.max(0, Math.floor(Number(parsed.updatedThrough) || 0)),
-                    items: parsed.items
-                        .map((item, idx) => normalizeItem(item, `lp-${String(idx + 1).padStart(3, '0')}`))
-                        .filter((item) => item.text.length > 0)
-                };
-                return ledger;
-            }
-        } catch {
-            // 损坏时退回到从 Markdown 重建，绝不阻断流程
-        }
-    }
+// 损坏时仅提供只读降级结果，避免将旧档当作新档自动初始化。
+const CORRUPT_WARNING = '待办账本损坏，已阻止覆盖。请从备份恢复 loops.json。';
 
+export function inspectLedger(raw) {
+    if (raw === undefined) return { status: 'missing' };
+    try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed?.items) && parsed.items.every(item =>
+            typeof item?.text === 'string' && item.text.trim() &&
+            (item.status == null || VALID_LOOP_STATUSES.has(item.status)))) {
+            const items = parsed.items.map((item, idx) => normalizeItem(item, 'lp-' + String(idx + 1).padStart(3, '0')));
+            return { status: 'valid', ledger: {
+                version: 1, updatedThrough: Math.max(0, Math.floor(Number(parsed.updatedThrough) || 0)), items
+            } };
+        }
+    } catch { /* 使用 Markdown 只读视图 */ }
+    return { status: 'corrupt' };
+}
+
+export function loadOrBootstrapLedger(filesMap = {}) {
+    const source = inspectLedger(filesMap?.[LOOPS_LEDGER_PATH]);
+    if (source.status === 'valid') return source.ledger;
     const ledger = createEmptyLedger();
+    if (source.status === 'corrupt') ledger.readOnlyReason = CORRUPT_WARNING;
     const fsMd = filesMap?.['wiki/_meta/foreshadowing.md'] || '';
     if (fsMd) {
         try {
@@ -258,6 +260,7 @@ export function loadOrBootstrapLedger(filesMap = {}) {
 }
 
 export function serializeLedger(ledger) {
+    if (ledger?.readOnlyReason) throw new Error(ledger.readOnlyReason);
     const clean = {
         version: 1,
         updatedThrough: Math.max(0, Math.floor(Number(ledger?.updatedThrough) || 0)),
@@ -1137,6 +1140,7 @@ const LEDGER_STATUS_RANK = { open: 1, progressed: 2, dormant: 2, resolved: 4, ex
 export function threeWayMergeLedgerJson(baseStr, currentStr, incomingStr) {
     if (incomingStr === undefined) return currentStr;
     if (currentStr === incomingStr) return currentStr;
+    if (inspectLedger(currentStr).status === 'corrupt') throw new Error(CORRUPT_WARNING);
     if (currentStr === baseStr || currentStr === undefined) return incomingStr;
 
     const emptyLedger = () => ({ version: 1, updatedThrough: 0, items: [] });

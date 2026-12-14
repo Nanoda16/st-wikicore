@@ -115,6 +115,52 @@ export function mountTopPill({ container = null, onClick, settingsStore }) {
 
     let visibleQr = settingsStore?.get()?.showQrButton !== false;
     let observer = null;
+    let qrAttrObserver = null;
+    let observedQrBar = null;
+
+    function isElementVisible(el) {
+        if (!el || !el.isConnected || el.hidden || el.classList?.contains('hidden')) return false;
+        try {
+            const st = getComputedStyle(el);
+            if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+        } catch { /* 非浏览器或脱离样式表环境按可见处理 */ }
+        return true;
+    }
+
+    function pickVisibleQrTarget(qrBar) {
+        const wraps = [...qrBar.querySelectorAll('.qr--buttons')];
+        if (wraps.length === 0) return qrBar;
+        const visibleWraps = wraps.filter((w) => isElementVisible(w));
+        if (visibleWraps.length === 0) return qrBar;
+        // 合并快速回复时，优先挂到真正装着其他 QR 按钮的可见容器，避免挂进被折叠/空置的首个占位组
+        const populated = visibleWraps.find((w) =>
+            [...w.children].some((child) => child !== btn && isElementVisible(child))
+        );
+        return populated || visibleWraps[0];
+    }
+
+    function attachQrAttrObserver(qrBar) {
+        if (typeof MutationObserver === 'undefined' || container) return;
+        if (observedQrBar === qrBar) return;
+        qrAttrObserver?.disconnect();
+        qrAttrObserver = null;
+        observedQrBar = qrBar || null;
+        if (!qrBar) return;
+        let attrRaf = false;
+        qrAttrObserver = new MutationObserver(() => {
+            if (attrRaf) return;
+            attrRaf = true;
+            requestAnimationFrame(() => {
+                attrRaf = false;
+                ensureMounted();
+            });
+        });
+        qrAttrObserver.observe(qrBar, {
+            attributes: true,
+            attributeFilter: ['class', 'style', 'hidden'],
+            subtree: true
+        });
+    }
 
     function ensureMounted() {
         // A. 始终挂载到左下角魔棒菜单 (#extensionsMenu)
@@ -133,6 +179,7 @@ export function mountTopPill({ container = null, onClick, settingsStore }) {
             return;
         }
         const qrBar = document.querySelector('#qr--bar');
+        attachQrAttrObserver(qrBar);
         if (qrBar) {
             // 去重：原生 QR 里已有一条「打开 WikiCore」（registerNativeQuickReply 注册的）时，
             // 不再往 QR 栏塞胶囊按钮，避免 QR 栏出现两个 WikiCore 入口
@@ -141,10 +188,12 @@ export function mountTopPill({ container = null, onClick, settingsStore }) {
                 if (btn.isConnected) btn.remove();
                 return;
             }
-            const hiddenByHelper = getComputedStyle(qrBar).display === 'none' || qrBar.classList.contains('hidden');
-            if (!hiddenByHelper) {
-                const buttonsWrap = qrBar.querySelector('.qr--buttons') || qrBar;
-                if (btn.parentElement !== buttonsWrap) buttonsWrap.appendChild(btn);
+            if (isElementVisible(qrBar)) {
+                const buttonsWrap = pickVisibleQrTarget(qrBar);
+                // 保持挂在可见容器末尾，不抢占用户常用快捷按钮的首位顺序
+                if (btn.parentElement !== buttonsWrap) {
+                    buttonsWrap.appendChild(btn);
+                }
             } else if (btn.isConnected) {
                 btn.remove();
             }
@@ -226,6 +275,7 @@ export function mountTopPill({ container = null, onClick, settingsStore }) {
         ensureMounted,
         destroy: () => {
             observer?.disconnect();
+            qrAttrObserver?.disconnect();
             btn.remove();
             menuItem.remove();
         }

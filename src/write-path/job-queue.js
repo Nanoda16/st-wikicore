@@ -17,6 +17,10 @@ import {
 } from './extractor.js';
 import { mergeChangeset, purgeFloorRangeFromFiles } from './merger.js';
 import {
+    EVENT_LINKS_PATH,
+    threeWayMergeEventLinksJson
+} from '../engine/event-links.js';
+import {
     LOOPS_LEDGER_PATH,
     reconcileLedgerWithMarkdownDiff,
     threeWayMergeLedgerJson
@@ -51,6 +55,11 @@ export function threeWayMergeFile(base, current, incoming, relPath = '') {
         || (!relPath && typeof incoming === 'string' && incoming.trim().startsWith('{') && incoming.includes('"items"') && incoming.includes('"updatedThrough"'));
     if (isLedgerJson) {
         return threeWayMergeLedgerJson(base, current, incoming);
+    }
+    const isEventLinksJson = relPath === EVENT_LINKS_PATH
+        || (!relPath && typeof incoming === 'string' && incoming.trim().startsWith('{') && incoming.includes('"events"') && incoming.includes('"updatedThrough"'));
+    if (isEventLinksJson) {
+        return threeWayMergeEventLinksJson(base, current, incoming);
     }
     try {
         const basePage = parsePageMarkdown(base || '');

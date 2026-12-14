@@ -10,6 +10,15 @@
 
 import { DEFAULT_PROMPTS } from '../config/defaults.js';
 import {
+    EVENT_LINKS_PATH,
+    computeEventFingerprint,
+    findEventLinkByTimelineLine,
+    inspectEventLinks,
+    normalizeEventBody,
+    serializeEventLinks,
+    upsertEventLink
+} from '../engine/event-links.js';
+import {
     ensureSection,
     formatSectionBullets,
     isPageLocked,
@@ -430,12 +439,20 @@ export function extractTimelineAnnotationsFromLines(flashbacks = [], events = []
     return out;
 }
 
-function extractMatchBigrams(rawLine = '') {
-    const clean = String(rawLine || '')
-        .replace(/^\[F\d+(?:[-–]F?\d+)?\]\s*/i, '')
-        .replace(/^(?:\[[^\]\n]{1,32}\]\s*)+/, '')
-        .replace(/\s+cite:\S+/g, '')
-        .trim();
+const TIMELINE_NOISE_WORDS_RE = /(?:今天|昨天|明天|昨日|今日|次日|当时|当夜|此时|这时|随后|后来|突然|忽然|已经|正在|自己|我们|你们|他们|她们)/g;
+
+function normalizeForStrictMatch(rawLine = '', stripNames = []) {
+    let body = normalizeEventBody(rawLine);
+    const names = Array.from(new Set((stripNames || []).map((n) => String(n || '').trim()).filter((n) => n.length >= 2)))
+        .sort((a, b) => b.length - a.length);
+    for (const n of names) {
+        body = body.replaceAll(n, '');
+    }
+    return body.replace(/[\s「」『』“”"《》()（）\[\]【】,，。！？!?、:：;；·\-—]/g, '').toLowerCase();
+}
+
+function extractMatchBigrams(rawLine = '', stripNames = []) {
+    const clean = normalizeForStrictMatch(rawLine, stripNames).replace(TIMELINE_NOISE_WORDS_RE, ' ');
     const grams = new Set();
     const runs = clean.match(/[\u4e00-\u9fa5]{2,}|[a-zA-Z0-9]{2,}/g) || [];
     for (const run of runs) {
@@ -459,8 +476,18 @@ function scoreBigramOverlap(aSet, bSet) {
     return { hits, ratio: hits / Math.min(aSet.size, bSet.size) };
 }
 
-/** 将时间线梳理出的时间坐标、同步视角与过往回忆，按 [Fxxx] + 内容重合精准同步回写到对应人物页（严守整页锁与小节锁）。 */
+/**
+ * 将时间线梳理出的时间坐标、同步视角与过往回忆同步回写到对应人物页（严守整页锁与小节锁）：
+ * 1. 优先通过 wiki/_meta/event-links.json 中的稳定事件 ID 精确命中并校验正文指纹未冲突；
+ * 2. 旧档无索引时走保守匹配：允许正文完全一致或仅省略当前人物正名/别名且目标唯一，
+ *    低置信相似或同楼层多目标歧义一律保留原文并记入 skippedAmbiguous，不误移、不误标。
+ */
 export function syncTimelineAnnotationsToCharacters(filesMap = {}, annotations = []) {
+    const linkInspect = inspectEventLinks(filesMap?.[EVENT_LINKS_PATH]);
+    const canWriteLinks = linkInspect.status !== 'corrupt';
+    const eventIndex = canWriteLinks ? linkInspect.index : null;
+    let linksTouched = false;
+
     const byFloor = new Map();
     for (const ann of Array.isArray(annotations) ? annotations : []) {
         const floor = Number(ann?.floor || 0);
@@ -469,13 +496,19 @@ export function syncTimelineAnnotationsToCharacters(filesMap = {}, annotations =
         const time = sanitizeTimelineTagText(ann.time || '');
         const parallel = kind !== 'flashback' && Boolean(ann.parallel);
         if (kind !== 'flashback' && !time && !parallel) continue;
+        const sourceLine = String(ann.sourceLine || '');
+        const linkedEvent = (ann.eventId && eventIndex)
+            ? (eventIndex.events.find((e) => e.id === ann.eventId) || findEventLinkByTimelineLine(eventIndex, floor, sourceLine))
+            : (eventIndex ? findEventLinkByTimelineLine(eventIndex, floor, sourceLine) : null);
         if (!byFloor.has(floor)) byFloor.set(floor, []);
         byFloor.get(floor).push({
             floor,
             kind,
             time,
             parallel,
-            grams: extractMatchBigrams(ann.sourceLine || '')
+            sourceLine,
+            fingerprint: computeEventFingerprint(sourceLine),
+            linkedEvent
         });
     }
 
@@ -483,8 +516,10 @@ export function syncTimelineAnnotationsToCharacters(filesMap = {}, annotations =
     let updatedCharacters = 0;
     let taggedFacts = 0;
     let movedFlashbacks = 0;
+    let skippedAmbiguous = 0;
+    let skippedConflict = 0;
     if (byFloor.size === 0) {
-        return { updatedFiles, updatedCharacters, taggedFacts, movedFlashbacks };
+        return { updatedFiles, updatedCharacters, taggedFacts, movedFlashbacks, skippedAmbiguous, skippedConflict };
     }
 
     for (const [relPath, content] of Object.entries(filesMap || {})) {
@@ -498,6 +533,9 @@ export function syncTimelineAnnotationsToCharacters(filesMap = {}, annotations =
         const oldKnown = parseSectionBullets(knownSec.content || '');
         if (oldKnown.length === 0) continue;
 
+        const charNames = [page.frontmatter?.title, ...(Array.isArray(page.frontmatter?.aliases) ? page.frontmatter.aliases : [])]
+            .map((x) => String(x || '').trim())
+            .filter(Boolean);
         const canMoveHistory = !isSectionLocked(page, '过往历程');
         const nextKnown = [];
         const newlyMovedHistory = [];
@@ -505,7 +543,24 @@ export function syncTimelineAnnotationsToCharacters(filesMap = {}, annotations =
         let pageTagged = 0;
         let pageMoved = 0;
 
-        for (const bullet of oldKnown) {
+        // 预计算该页同楼层条目的去人名正文，供旧档唯一性判定
+        const bulletsByFloor = new Map();
+        oldKnown.forEach((bullet, idx) => {
+            const fm = bullet.match(/^\[F0*(\d+)\]/i);
+            const fl = fm ? Number(fm[1]) : 0;
+            if (!fl) return;
+            if (!bulletsByFloor.has(fl)) bulletsByFloor.set(fl, []);
+            bulletsByFloor.get(fl).push({
+                idx,
+                bullet,
+                fp: computeEventFingerprint(bullet),
+                strictNorm: normalizeForStrictMatch(bullet, charNames),
+                grams: extractMatchBigrams(bullet, charNames)
+            });
+        });
+
+        for (let bIdx = 0; bIdx < oldKnown.length; bIdx++) {
+            const bullet = oldKnown[bIdx];
             const fm = bullet.match(/^\[F0*(\d+)\]/i);
             const floor = fm ? Number(fm[1]) : 0;
             const cands = floor ? byFloor.get(floor) : null;
@@ -514,45 +569,110 @@ export function syncTimelineAnnotationsToCharacters(filesMap = {}, annotations =
                 continue;
             }
 
-            const bGrams = extractMatchBigrams(bullet);
-            let best = null;
+            const floorBullets = bulletsByFloor.get(floor) || [];
+            const curMeta = floorBullets.find((x) => x.idx === bIdx);
+            const curFp = curMeta?.fp || computeEventFingerprint(bullet);
+            const curStrict = curMeta?.strictNorm || normalizeForStrictMatch(bullet, charNames);
+            const curGrams = curMeta?.grams || extractMatchBigrams(bullet, charNames);
+
+            // 1. 优先按稳定事件 ID 精确匹配，并校验正文指纹未发生人工编辑冲突
+            let matchedCand = null;
+            let matchSource = '';
             for (const c of cands) {
-                const ov = scoreBigramOverlap(bGrams, c.grams);
-                if (!best || ov.hits > best.hits || (ov.hits === best.hits && ov.ratio > best.ratio)) {
-                    best = { cand: c, hits: ov.hits, ratio: ov.ratio };
+                if (!c.linkedEvent) continue;
+                const targetEntry = (c.linkedEvent.targets || []).find((t) => t.relPath === relPath);
+                if (!targetEntry) continue;
+                if (targetEntry.fingerprint && curFp === targetEntry.fingerprint) {
+                    matchedCand = c;
+                    matchSource = 'event_id';
+                    break;
+                }
+                // 同楼层仅此一条但指纹已不符：说明用户手动编辑过正文，记入冲突且保守跳过
+                if (floorBullets.length === 1 && targetEntry.fingerprint && curFp !== targetEntry.fingerprint) {
+                    skippedConflict += 1;
                 }
             }
 
-            if (best && best.cand.kind === 'flashback') {
-                // 移入过往历程要求明确内容重合，防止同楼层现实主线被误移
-                if (canMoveHistory && (best.hits >= 2 || best.ratio >= 0.18)) {
-                    const decorated = decorateTimelineBullet(bullet, { kind: 'flashback', time: best.cand.time });
+            // 2. 旧档无事件 ID 时走保守匹配：精确一致 / 仅省人名唯一一致 / 高置信实词唯一重合
+            if (!matchedCand) {
+                let bestCandidate = null;
+                for (const c of cands) {
+                    if (!c.sourceLine) continue;
+                    const cStrict = normalizeForStrictMatch(c.sourceLine, charNames);
+                    const exactFp = Boolean(c.fingerprint && curFp === c.fingerprint);
+                    const exactStripped = Boolean(cStrict && curStrict && curStrict === cStrict);
+                    if (exactFp || exactStripped) {
+                        const peerMatches = floorBullets.filter((x) => x.fp === c.fingerprint || (cStrict && x.strictNorm === cStrict));
+                        if (peerMatches.length === 1) {
+                            bestCandidate = { cand: c, level: 'exact', hits: 99, ratio: 1 };
+                            break;
+                        }
+                        skippedAmbiguous += 1;
+                        continue;
+                    }
+                    const cGrams = extractMatchBigrams(c.sourceLine, charNames);
+                    const ov = scoreBigramOverlap(curGrams, cGrams);
+                    if (ov.hits >= 4 && ov.ratio >= 0.55) {
+                        // 确认该注解在同楼层内仅唯一高置信命中当前这一条，防多目标误伤
+                        const competing = floorBullets.filter((x) => {
+                            if (x.idx === bIdx) return false;
+                            const otherOv = scoreBigramOverlap(x.grams, cGrams);
+                            return otherOv.hits >= 4 && otherOv.ratio >= 0.55;
+                        });
+                        if (competing.length === 0) {
+                            if (!bestCandidate || ov.ratio > bestCandidate.ratio || (ov.ratio === bestCandidate.ratio && ov.hits > bestCandidate.hits)) {
+                                bestCandidate = { cand: c, level: 'high_conf', hits: ov.hits, ratio: ov.ratio };
+                            }
+                        } else {
+                            skippedAmbiguous += 1;
+                        }
+                    }
+                }
+                if (bestCandidate) {
+                    matchedCand = bestCandidate.cand;
+                    matchSource = bestCandidate.level;
+                }
+            }
+
+            if (matchedCand && matchedCand.kind === 'flashback') {
+                if (canMoveHistory) {
+                    const decorated = decorateTimelineBullet(bullet, { kind: 'flashback', time: matchedCand.time });
                     newlyMovedHistory.push(decorated);
                     pageChanged = true;
                     pageMoved += 1;
+                    if (canWriteLinks && eventIndex) {
+                        upsertEventLink(eventIndex, {
+                            id: matchedCand.linkedEvent?.id || '',
+                            floor,
+                            reality: 'fact',
+                            temporal: 'flashback',
+                            storyTime: matchedCand.time || matchedCand.linkedEvent?.storyTime || '',
+                            summary: matchedCand.linkedEvent?.summary || normalizeEventBody(bullet),
+                            actors: charNames[0] ? [charNames[0]] : [],
+                            targets: [{ relPath, section: '过往历程', fingerprint: curFp }]
+                        });
+                        linksTouched = true;
+                    }
                     continue;
                 }
                 nextKnown.push(bullet);
                 continue;
             }
 
-            const eventCands = cands.filter((c) => c.kind === 'event');
-            const sharedTimes = Array.from(new Set(eventCands.map((c) => c.time).filter(Boolean)));
-            const singleSharedTime = sharedTimes.length === 1 && eventCands.length === cands.length ? sharedTimes[0] : '';
-
             let patchToApply = null;
-            if (best && best.cand.kind === 'event') {
-                if (best.cand.parallel) {
-                    if (cands.length === 1 || best.hits >= 2 || best.ratio >= 0.15) {
-                        patchToApply = { kind: 'event', time: best.cand.time, parallel: true };
-                    } else if (singleSharedTime) {
-                        patchToApply = { kind: 'event', time: singleSharedTime, parallel: false };
-                    }
-                } else if (best.cand.time && (best.hits >= 1 || singleSharedTime)) {
-                    patchToApply = { kind: 'event', time: best.cand.time, parallel: false };
+            if (matchedCand && matchedCand.kind === 'event') {
+                if (matchedCand.parallel) {
+                    patchToApply = { kind: 'event', time: matchedCand.time, parallel: true };
+                } else if (matchedCand.time) {
+                    patchToApply = { kind: 'event', time: matchedCand.time, parallel: false };
                 }
-            } else if (singleSharedTime) {
-                patchToApply = { kind: 'event', time: singleSharedTime, parallel: false };
+            } else if (!matchedCand) {
+                // 仅补充非回忆、非平行的同楼层唯一共享剧情时间坐标（绝不因此添加同步视角或移入回忆）
+                const nonFlashbacks = cands.filter((c) => c.kind === 'event' && !c.parallel && c.time);
+                const sharedTimes = Array.from(new Set(nonFlashbacks.map((c) => c.time)));
+                if (sharedTimes.length === 1 && nonFlashbacks.length === cands.length && cands.every((c) => !c.sourceLine)) {
+                    patchToApply = { kind: 'event', time: sharedTimes[0], parallel: false };
+                }
             }
 
             if (patchToApply) {
@@ -561,6 +681,19 @@ export function syncTimelineAnnotationsToCharacters(filesMap = {}, annotations =
                     nextKnown.push(decorated);
                     pageChanged = true;
                     pageTagged += 1;
+                    if (canWriteLinks && eventIndex && matchedCand && (matchSource === 'event_id' || matchSource === 'exact' || matchSource === 'high_conf')) {
+                        upsertEventLink(eventIndex, {
+                            id: matchedCand.linkedEvent?.id || '',
+                            floor,
+                            reality: 'fact',
+                            temporal: patchToApply.parallel ? 'parallel' : 'present',
+                            storyTime: patchToApply.time || matchedCand.linkedEvent?.storyTime || '',
+                            summary: matchedCand.linkedEvent?.summary || normalizeEventBody(bullet),
+                            actors: charNames[0] ? [charNames[0]] : [],
+                            targets: [{ relPath, section: '已知事实', fingerprint: curFp }]
+                        });
+                        linksTouched = true;
+                    }
                     continue;
                 }
             }
@@ -583,7 +716,11 @@ export function syncTimelineAnnotationsToCharacters(filesMap = {}, annotations =
         movedFlashbacks += pageMoved;
     }
 
-    return { updatedFiles, updatedCharacters, taggedFacts, movedFlashbacks };
+    if (canWriteLinks && eventIndex && linksTouched) {
+        updatedFiles[EVENT_LINKS_PATH] = serializeEventLinks(eventIndex);
+    }
+
+    return { updatedFiles, updatedCharacters, taggedFacts, movedFlashbacks, skippedAmbiguous, skippedConflict };
 }
 
 export function buildTimelineOrganizeMessages({

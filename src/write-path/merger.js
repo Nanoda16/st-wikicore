@@ -18,6 +18,16 @@ import {
 } from '../engine/markdown-ast.js';
 import { normalizePageId } from '../engine/vault-manager.js';
 import {
+    EVENT_LINKS_PATH,
+    computeEventFingerprint,
+    inspectEventLinks,
+    normalizeEventBody,
+    purgeEventLinksFloorRange,
+    remapEventLinksEntity,
+    serializeEventLinks,
+    upsertEventLink
+} from '../engine/event-links.js';
+import {
     LOOPS_LEDGER_PATH,
     applyLoopAuditDecisions,
     applyLoopDecay,
@@ -101,6 +111,111 @@ function appendUniqueBullet(sec, bulletText) {
 /** 判定一条「未兑现约定 / 未回收伏笔 / 秘密」是否与目标核销描述指向同一事项（统一委托给待办账本同源匹配器）。 */
 export function matchPromiseLine(bulletLine, queryText) {
     return isSameLoopTopic(bulletLine, queryText);
+}
+
+const STRICT_STOP_RE = /(?:今天|昨天|明天|当时|已经|正在|曾经|原来|原先|一直|还是|因为|所以|以及|关于|进行|发生|出现|自己|我们|你们|他们|她们)/g;
+const STRICT_FUNC_RE = /[的了着过吗呢吧啊呀么是在有和跟把被让给这那我你他她它都还也就又才只很太几多什哪怎别向与为]/g;
+
+function normalizeStrictSegment(text, selfNames = []) {
+    let s = normalizeEventBody(text);
+    const names = Array.from(new Set((selfNames || []).map((n) => String(n || '').trim()).filter((n) => n.length >= 2)))
+        .sort((a, b) => b.length - a.length);
+    for (const n of names) s = s.replaceAll(n, ' ');
+    return s
+        .replace(/[\s「」『』“”"《》()（）\[\]【】,，。！？!?、:：;；·\-—]/g, ' ')
+        .replace(STRICT_STOP_RE, ' ')
+        .replace(STRICT_FUNC_RE, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .toLowerCase();
+}
+
+function strictBigrams(normText) {
+    const out = new Set();
+    for (const run of String(normText || '').match(/[\u4e00-\u9fa5]{2,}|[a-z0-9]{2,}/g) || []) {
+        if (/^[a-z0-9]+$/.test(run)) {
+            out.add(run);
+        } else {
+            for (let i = 0; i + 2 <= run.length; i++) out.add(run.slice(i, i + 2));
+        }
+    }
+    return out;
+}
+
+/**
+ * 高置信单条条目定位器（用于 supersede_fact / update_hearsay / retire_hearsay / evolve_secret / retire_secret）：
+ * 优先按稳定事件 ID 精确匹配；无 ID 时仅接受精确子串或高覆盖实词 2-gram 唯一胜出项，
+ * 单条指令最多匹配 1 条，杜绝模糊关键词一次扫射整页历史。
+ */
+export function findBestMatchingBulletIndex(bullets = [], queryText = '', {
+    selfNames = [],
+    eventIndex = null,
+    relPath = '',
+    eventId = ''
+} = {}) {
+    if (!Array.isArray(bullets) || bullets.length === 0) return -1;
+
+    // 1. 优先按稳定事件 ID 精确命中
+    if (eventId && eventIndex?.events?.length) {
+        const ev = eventIndex.events.find((e) => e.id === eventId);
+        const target = ev?.targets?.find((t) => !relPath || t.relPath === relPath);
+        const fp = target?.fingerprint || ev?.fingerprint || '';
+        if (fp) {
+            const hitIdx = bullets.findIndex((b) => computeEventFingerprint(b) === fp);
+            if (hitIdx >= 0) return hitIdx;
+        }
+    }
+
+    const rawQuery = String(queryText || '').trim();
+    if (!rawQuery) return -1;
+
+    // 若查询中自带显式楼层号 [Fxxx]，优先限定该楼层
+    const explicitFloorMatch = rawQuery.match(/\[?F0*(\d+)\]?/i);
+    const explicitFloor = explicitFloorMatch ? Number(explicitFloorMatch[1]) : 0;
+
+    const cleanQueryBody = normalizeEventBody(rawQuery);
+    const queryFp = computeEventFingerprint(cleanQueryBody);
+    const normQuery = normalizeStrictSegment(rawQuery, selfNames);
+    const compactQuery = cleanQueryBody.replace(/[\s「」『』“”"《》()（）\[\]【】,，。！？!?、:：;；·\-—]/g, '').toLowerCase();
+    const qGrams = strictBigrams(normQuery);
+
+    const scored = [];
+    for (let i = 0; i < bullets.length; i++) {
+        const line = bullets[i];
+        if (explicitFloor > 0) {
+            const lf = extractBulletFloor(line, 0);
+            if (lf && lf !== explicitFloor) continue;
+        }
+        const lineFp = computeEventFingerprint(line);
+        if (queryFp && lineFp === queryFp) {
+            scored.push({ idx: i, score: 100 });
+            continue;
+        }
+        const compactLine = normalizeEventBody(line).replace(/[\s「」『』“”"《》()（）\[\]【】,，。！？!?、:：;；·\-—]/g, '').toLowerCase();
+        // 要求有效子串长度 >= 4（避免“将棋”“学习”这种 2 字泛词扫射整页）
+        if (compactQuery.length >= 4 && compactLine.includes(compactQuery)) {
+            scored.push({ idx: i, score: 80 + Math.min(15, compactQuery.length / 2) });
+            continue;
+        }
+        if (qGrams.size === 0) continue;
+        const lGrams = strictBigrams(normalizeStrictSegment(line, selfNames));
+        if (lGrams.size === 0) continue;
+        let hits = 0;
+        for (const g of qGrams) if (lGrams.has(g)) hits++;
+        const queryCoverage = hits / qGrams.size;
+        const minHits = qGrams.size <= 2 ? qGrams.size : Math.max(3, Math.ceil(qGrams.size * 0.65));
+        if (hits >= minHits && queryCoverage >= 0.65) {
+            scored.push({ idx: i, score: 40 + queryCoverage * 30 + Math.min(10, hits) });
+        }
+    }
+
+    if (scored.length === 0) return -1;
+    scored.sort((a, b) => (b.score - a.score) || (b.idx - a.idx));
+    if (scored.length >= 2) {
+        // 多条同分歧义且非完全指纹命中时，宁可保守跳过也不误取代无关事实
+        if (scored[0].score < 80 && Math.abs(scored[0].score - scored[1].score) < 6) return -1;
+    }
+    return scored[0].idx;
 }
 
 /**
@@ -424,7 +539,15 @@ export async function mergeChangeset({
         addSourceIfMissing(entry.page, rawRelPath);
     }
 
-    // 2. 处理 events —— 核心代码级防全知推导 & 真实性/时间性正交分流
+    // 2. 处理 events —— 核心代码级防全知推导、真实性/时间性正交分流 & 轻量事件身份索引建档
+    const linkInspect = inspectEventLinks(nextFiles[EVENT_LINKS_PATH]);
+    const eventLinksWritable = linkInspect.status !== 'corrupt';
+    const eventIndex = eventLinksWritable ? linkInspect.index : null;
+    if (!eventLinksWritable) {
+        protectedLogs.push(`事件索引 ${EVENT_LINKS_PATH} 已损坏，已跳过覆盖以保护原数据`);
+    }
+    let eventLinksTouched = false;
+
     const timelineLines = [];
     const flashbackTimelineLines = [];
     const normalizedEvents = [];
@@ -445,6 +568,7 @@ export async function mergeChangeset({
         normalizedEvents.push({ ...ev, floor: fl, reality, temporal, story_time: effectiveStoryTime, actors, witnesses });
         const actorSet = new Set(actors);
         const summaryStr = String(ev.summary || '');
+        const evTargets = [];
 
         if (reality === 'fact' && temporal === 'flashback') {
             // 真实发生过的过往回忆/前史：不混入梦境/谎言非事实区，也不污染当下主时间线，
@@ -461,6 +585,7 @@ export async function mergeChangeset({
                 }
                 const sec = ensureSection(entry.page, '过往历程');
                 appendUniqueBullet(sec, fbLine);
+                evTargets.push({ relPath: entry.relPath, section: '过往历程', fingerprint: computeEventFingerprint(fbLine) });
                 entry.page.frontmatter.updated_through = Math.max(Number(entry.page.frontmatter.updated_through || 0), fl);
                 addSourceIfMissing(entry.page, rawRelPath);
             }
@@ -475,6 +600,7 @@ export async function mergeChangeset({
             const timelineTimeTag = temporal === 'parallel'
                 ? (effectiveStoryTime ? `[同步视角·${effectiveStoryTime}]` : '[同步视角]')
                 : (effectiveStoryTime ? `[${effectiveStoryTime}]` : '');
+            const factLine = `[F${fl}] ${parallelPrefix}${ev.summary}${cite}`;
             for (const wName of recipients) {
                 if (filterBystanders && !actorSet.has(wName)) {
                     const pid = normalizePageId(wName);
@@ -490,7 +616,8 @@ export async function mergeChangeset({
                     continue;
                 }
                 const sec = ensureSection(entry.page, '已知事实');
-                appendUniqueBullet(sec, `[F${fl}] ${parallelPrefix}${ev.summary}${cite}`);
+                appendUniqueBullet(sec, factLine);
+                evTargets.push({ relPath: entry.relPath, section: '已知事实', fingerprint: computeEventFingerprint(factLine) });
                 entry.page.frontmatter.updated_through = Math.max(Number(entry.page.frontmatter.updated_through || 0), fl);
                 addSourceIfMissing(entry.page, rawRelPath);
             }
@@ -498,6 +625,7 @@ export async function mergeChangeset({
         } else {
             // dream / imagination / lie / rumor 强制隔离至「## 非事实记录」，绝不混入事实区！
             const targetNames = actors.length > 0 ? actors : witnesses;
+            const nonFactLine = `[F${fl}][${reality}] ${ev.summary}${cite}`;
             for (const tName of targetNames) {
                 const entry = loadOrCreateEntity(tName, 'character', { first_floor: fl });
                 if (!entry) continue;
@@ -506,10 +634,24 @@ export async function mergeChangeset({
                     continue;
                 }
                 const sec = ensureSection(entry.page, '非事实记录');
-                appendUniqueBullet(sec, `[F${fl}][${reality}] ${ev.summary}${cite}`);
+                appendUniqueBullet(sec, nonFactLine);
+                evTargets.push({ relPath: entry.relPath, section: '非事实记录', fingerprint: computeEventFingerprint(nonFactLine) });
                 entry.page.frontmatter.updated_through = Math.max(Number(entry.page.frontmatter.updated_through || 0), fl);
                 addSourceIfMissing(entry.page, rawRelPath);
             }
+        }
+        if (eventLinksWritable && eventIndex && summaryStr.trim()) {
+            const linked = upsertEventLink(eventIndex, {
+                floor: fl,
+                reality,
+                temporal,
+                storyTime: effectiveStoryTime,
+                summary: summaryStr,
+                actors,
+                witnesses,
+                targets: evTargets
+            });
+            if (linked) eventLinksTouched = true;
         }
     }
 
@@ -528,8 +670,13 @@ export async function mergeChangeset({
             continue;
         }
 
-        // 区间重编加固：状态类、未兑现约定与秘密曝光核销写的是「那个时点」的值，绝不能覆盖最新进度
-        if (recompileRange && (op.op === 'set_status' || op.op === 'set_state' || op.op === 'set_relation' || op.op === 'add_promise' || op.op === 'resolve_promise' || op.op === 'reveal_secret')) {
+        // 区间重编加固：状态类、未兑现约定、认知/秘密生命周期指令写的是「那个时点」的值，绝不能覆盖最新进度
+        if (recompileRange && (
+            op.op === 'set_status' || op.op === 'set_state' || op.op === 'set_relation'
+            || op.op === 'add_promise' || op.op === 'resolve_promise' || op.op === 'reveal_secret'
+            || op.op === 'update_hearsay' || op.op === 'retire_hearsay'
+            || op.op === 'evolve_secret' || op.op === 'retire_secret'
+        )) {
             protectedLogs.push(`区间重编跳过状态类指令 ${op.op}：${entry.name}（当前状态以最新进度为准，不被旧区间回滚）`);
             continue;
         }
@@ -601,6 +748,33 @@ export async function mergeChangeset({
             const sec = ensureSection(entry.page, '认知边界');
             const fromWho = op.from ? resolveName(op.from) : '未知来源';
             appendUniqueBullet(sec, `[F${fl}][转述自:${fromWho}] ${op.value}${cite}`);
+        } else if (op.op === 'update_hearsay' || op.op === 'retire_hearsay') {
+            if (isSectionLocked(entry.page, '认知边界')) {
+                protectedLogs.push(`小节已锁定，跳过认知生命周期更新 [${entry.name}##认知边界]`);
+                continue;
+            }
+            const sec = ensureSection(entry.page, '认知边界');
+            const prevItems = parseSectionBullets(sec.content);
+            const selfNames = [entry.name, ...(entry.page.frontmatter?.aliases || [])];
+            const matchQuery = op.target || op.value;
+            const hitIdx = findBestMatchingBulletIndex(prevItems, matchQuery, { selfNames });
+            const fromTag = op.from ? `[转述自:${resolveName(op.from)}] ` : '';
+            if (op.op === 'retire_hearsay' || !op.value) {
+                if (hitIdx >= 0) {
+                    prevItems.splice(hitIdx, 1);
+                    sec.content = formatSectionBullets(prevItems);
+                    changeLog.push({ type: 'retire_hearsay', entity: entry.name, detail: matchQuery, floor: fl });
+                }
+            } else {
+                const nextLine = `[F${fl}] ${fromTag}${op.value}${cite}`;
+                if (hitIdx >= 0) {
+                    prevItems[hitIdx] = nextLine;
+                    sec.content = formatSectionBullets(prevItems);
+                } else {
+                    appendUniqueBullet(sec, nextLine);
+                }
+                changeLog.push({ type: 'update_hearsay', entity: entry.name, detail: op.value, floor: fl });
+            }
         } else if (op.op === 'add_secret') {
             if (!op.value) continue;
             if (isSectionLocked(entry.page, '秘密')) {
@@ -616,6 +790,41 @@ export async function mergeChangeset({
                     entity: entry.name,
                     detail: `${entry.name} 新增或变更核心秘密：${op.value.slice(0, 140)}`
                 });
+            }
+        } else if (op.op === 'evolve_secret' || op.op === 'retire_secret') {
+            if (isSectionLocked(entry.page, '秘密')) {
+                protectedLogs.push(`小节已锁定，跳过秘密状态演变 [${entry.name}##秘密]`);
+                continue;
+            }
+            const secretSec = entry.page.sections.find((s) => s.heading === '秘密');
+            const prevSecrets = secretSec ? parseSectionBullets(secretSec.content) : [];
+            const selfNames = [entry.name, ...(entry.page.frontmatter?.aliases || [])];
+            const matchQuery = op.target || op.value;
+            const hitIdx = findBestMatchingBulletIndex(prevSecrets, matchQuery, { selfNames });
+            if (op.op === 'retire_secret' || !op.value) {
+                if (hitIdx >= 0) {
+                    const [removedSecret] = prevSecrets.splice(hitIdx, 1);
+                    secretSec.content = formatSectionBullets(prevSecrets);
+                    if (!isSectionLocked(entry.page, '过往历程')) {
+                        const histSec = ensureSection(entry.page, '过往历程');
+                        const cleanOld = removedSecret.replace(/^\[已消解(?:·F\d+)?\]\s*/, '').trim();
+                        appendUniqueBullet(histSec, `[已消解·F${fl}] ${cleanOld}`);
+                    }
+                    changeLog.push({ type: 'retire_secret', entity: entry.name, detail: matchQuery, floor: fl });
+                }
+            } else if (hitIdx >= 0) {
+                prevSecrets[hitIdx] = `[F${fl}] ${op.value}${cite}`;
+                secretSec.content = formatSectionBullets(prevSecrets);
+                changeLog.push({ type: 'evolve_secret', entity: entry.name, detail: op.value, floor: fl });
+                riskSignals.push({
+                    kind: 'secretChanged',
+                    entity: entry.name,
+                    detail: `${entry.name} 核心秘密阶段更新：${op.value.slice(0, 140)}`
+                });
+            } else {
+                const sec = ensureSection(entry.page, '秘密');
+                appendUniqueBullet(sec, `[F${fl}] ${op.value}${cite}`);
+                changeLog.push({ type: 'evolve_secret', entity: entry.name, detail: op.value, floor: fl });
             }
         } else if (op.op === 'reveal_secret') {
             const query = op.value || op.target;
@@ -680,7 +889,7 @@ export async function mergeChangeset({
             }
         } else if (op.op === 'supersede_fact') {
             const query = op.value || op.target;
-            if (!query) continue;
+            if (!query && !op.event_id) continue;
             if (isSectionLocked(entry.page, '已知事实')) {
                 protectedLogs.push(`小节已锁定，跳过过时事实归档 [${entry.name}##已知事实]`);
                 continue;
@@ -688,22 +897,31 @@ export async function mergeChangeset({
             const factSec = entry.page.sections.find((s) => s.heading === '已知事实');
             if (factSec) {
                 const prevFacts = parseSectionBullets(factSec.content);
-                const superseded = [];
-                const remainFacts = [];
-                for (const line of prevFacts) {
-                    if (matchPromiseLine(line, query)) superseded.push(line);
-                    else remainFacts.push(line);
-                }
-                if (superseded.length > 0) {
-                    factSec.content = formatSectionBullets(remainFacts);
+                const selfNames = [entry.name, ...(entry.page.frontmatter?.aliases || [])];
+                const hitIdx = findBestMatchingBulletIndex(prevFacts, query, {
+                    selfNames,
+                    eventIndex,
+                    relPath: entry.relPath,
+                    eventId: op.event_id || ''
+                });
+                if (hitIdx >= 0) {
+                    const [oldLine] = prevFacts.splice(hitIdx, 1);
+                    factSec.content = formatSectionBullets(prevFacts);
                     if (!isSectionLocked(entry.page, '过往历程')) {
                         const histSec = ensureSection(entry.page, '过往历程');
-                        for (const oldLine of superseded) {
-                            const cleanOld = oldLine.replace(/^\[已被F\d+取代\]\s*/, '').trim();
-                            appendUniqueBullet(histSec, `[已被F${fl}取代] ${cleanOld}`);
+                        const cleanOld = oldLine.replace(/^\[已被F\d+取代\]\s*/, '').trim();
+                        appendUniqueBullet(histSec, `[已被F${fl}取代] ${cleanOld}`);
+                    }
+                    if (eventLinksWritable && eventIndex) {
+                        const oldFp = computeEventFingerprint(oldLine);
+                        const linkedEv = (op.event_id && eventIndex.events.find((e) => e.id === op.event_id))
+                            || eventIndex.events.find((e) => e.fingerprint === oldFp && e.targets.some((t) => t.relPath === entry.relPath));
+                        if (linkedEv) {
+                            linkedEv.supersededByFloor = fl;
+                            eventLinksTouched = true;
                         }
                     }
-                    changeLog.push({ type: 'supersede_fact', entity: entry.name, count: superseded.length, detail: query, floor: fl });
+                    changeLog.push({ type: 'supersede_fact', entity: entry.name, count: 1, detail: query || op.event_id, floor: fl });
                 }
             }
         }
@@ -1002,14 +1220,38 @@ export async function mergeChangeset({
     // 副模型常在事实正文里写 [[小雪]] / [[半枚残玉]] 这类别名双链，若不归一，
     // WASM wiki_lint 只按页标题精确匹配，会把它们全报成 BROKEN_LINK。
     // 只改写能被别名表（页标题 / frontmatter aliases / 强制正名表）确定的链接，未知链接原样保留。
+    const normalizeInlineLinks = (text) => {
+        const s = String(text || '');
+        if (!s.includes('[[')) return s;
+        return s.replace(/\[\[([^\]|]+)(\|[^\]]*)?\]\]/g, (m, rawName, pipe) => {
+            const canonical = aliasToCanonicalTitle.get(String(rawName).trim().toLowerCase());
+            return canonical ? `[[${canonical}${pipe || ''}]]` : m;
+        });
+    };
     for (const relPath of Object.keys(nextFiles)) {
         if (!relPath.startsWith('wiki/') || !relPath.endsWith('.md')) continue;
         const before = nextFiles[relPath];
         if (!before.includes('[[')) continue;
-        nextFiles[relPath] = before.replace(/\[\[([^\]|]+)(\|[^\]]*)?\]\]/g, (m, rawName, pipe) => {
-            const canonical = aliasToCanonicalTitle.get(String(rawName).trim().toLowerCase());
-            return canonical ? `[[${canonical}${pipe || ''}]]` : m;
-        });
+        nextFiles[relPath] = normalizeInlineLinks(before);
+    }
+
+    // 6.6 在内联双链归一完成后统一落盘轻量事件索引，确保索引正文、指纹与 Markdown 页面严格同源
+    if (eventLinksWritable && eventIndex && eventLinksTouched) {
+        for (const ev of eventIndex.events) {
+            if (ev.summary && ev.summary.includes('[[')) {
+                const normalizedSum = normalizeInlineLinks(ev.summary);
+                if (normalizedSum !== ev.summary) {
+                    ev.summary = normalizedSum;
+                    const newFp = computeEventFingerprint(normalizedSum);
+                    if (newFp) {
+                        ev.fingerprint = newFp;
+                        for (const t of ev.targets || []) t.fingerprint = newFp;
+                    }
+                }
+            }
+        }
+        eventIndex.updatedThrough = Math.max(Number(eventIndex.updatedThrough || 0), Number(floorRange[1] || 0));
+        nextFiles[EVENT_LINKS_PATH] = serializeEventLinks(eventIndex);
     }
 
     // 收集变更文件 Diff 列表
@@ -1097,6 +1339,17 @@ export function purgeFloorRangeFromFiles(files, startFloor, endFloor, { preserve
             out[LOOPS_LEDGER_PATH] = serializeLedger(ledger);
             syncLedgerToMarkdownFiles(ledger, out);
             removed += ledgerChanged;
+        }
+    }
+    // 同步清理轻量事件身份索引中对应区间的事件记录（索引损坏时保护原文件不覆写）
+    if (out[EVENT_LINKS_PATH]) {
+        const linkCheck = inspectEventLinks(out[EVENT_LINKS_PATH]);
+        if (linkCheck.status === 'valid') {
+            const removedLinks = purgeEventLinksFloorRange(linkCheck.index, startFloor, endFloor);
+            if (removedLinks > 0) {
+                out[EVENT_LINKS_PATH] = serializeEventLinks(linkCheck.index);
+                removed += removedLinks;
+            }
         }
     }
     return { files: out, removed };
@@ -1193,12 +1446,25 @@ export function mergeEntityPages(filesMap = {}, { sourceRelPath = '', targetRelP
         }
     }
 
-    // 5. 同步迁移待办账本归属名
+    // 5. 同步迁移待办账本与轻量事件索引中的路径与归属名
     if (nextFiles[LOOPS_LEDGER_PATH] && srcTitle && dstTitle && srcTitle !== dstTitle) {
         const ledger = loadOrBootstrapLedger(nextFiles);
         if (renameOwnerInLedger(ledger, srcTitle, dstTitle) > 0) {
             nextFiles[LOOPS_LEDGER_PATH] = serializeLedger(ledger);
             syncLedgerToMarkdownFiles(ledger, nextFiles);
+        }
+    }
+    if (nextFiles[EVENT_LINKS_PATH]) {
+        const linkCheck = inspectEventLinks(nextFiles[EVENT_LINKS_PATH]);
+        if (linkCheck.status === 'valid') {
+            if (remapEventLinksEntity(linkCheck.index, {
+                oldRelPath: sourceRelPath,
+                newRelPath: targetRelPath,
+                oldTitle: srcTitle,
+                newTitle: dstTitle
+            }) > 0) {
+                nextFiles[EVENT_LINKS_PATH] = serializeEventLinks(linkCheck.index);
+            }
         }
     }
 
@@ -1277,6 +1543,19 @@ export function renameEntityPage(filesMap = {}, { sourceRelPath = '', newTitle =
         if (renameOwnerInLedger(ledger, oldTitle, cleanNew) > 0) {
             nextFiles[LOOPS_LEDGER_PATH] = serializeLedger(ledger);
             syncLedgerToMarkdownFiles(ledger, nextFiles);
+        }
+    }
+    if (nextFiles[EVENT_LINKS_PATH]) {
+        const linkCheck = inspectEventLinks(nextFiles[EVENT_LINKS_PATH]);
+        if (linkCheck.status === 'valid') {
+            if (remapEventLinksEntity(linkCheck.index, {
+                oldRelPath: sourceRelPath,
+                newRelPath,
+                oldTitle,
+                newTitle: cleanNew
+            }) > 0) {
+                nextFiles[EVENT_LINKS_PATH] = serializeEventLinks(linkCheck.index);
+            }
         }
     }
 

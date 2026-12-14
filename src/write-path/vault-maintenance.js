@@ -711,9 +711,13 @@ export async function executeTimelineOrganizePass(queue, {
             ...(applied.changed ? { [TIMELINE_PATH]: applied.markdown } : {}),
             ...charSync.updatedFiles
         };
+        const skipNotes = [];
+        if (charSync.skippedAmbiguous > 0) skipNotes.push(`跳过低置信/多目标 ${charSync.skippedAmbiguous} 条`);
+        if (charSync.skippedConflict > 0) skipNotes.push(`保护手改冲突 ${charSync.skippedConflict} 条`);
+        const skipSuffix = skipNotes.length > 0 ? ` · ${skipNotes.join(' / ')}` : '';
         const charSummaryPart = charSync.updatedCharacters > 0
-            ? ` · 回写 ${charSync.updatedCharacters} 位角色（补标 ${charSync.taggedFacts} 条 / 移入回忆 ${charSync.movedFlashbacks} 条）`
-            : '';
+            ? ` · 回写 ${charSync.updatedCharacters} 位角色（补标 ${charSync.taggedFacts} 条 / 移入回忆 ${charSync.movedFlashbacks} 条${skipSuffix}）`
+            : (skipSuffix ? `（${skipNotes.join(' / ')}）` : '');
         const commit = await queue.vcs.createCommit({
             vaultId: head.vaultId,
             parentId: head.commitId,

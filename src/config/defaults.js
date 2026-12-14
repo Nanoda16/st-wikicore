@@ -62,7 +62,7 @@ export const LOCKED_EXTRACTION_SCHEMA = `{
     }
   ],
   "entity_ops": [
-    { "entity": "角色正名", "category": "character", "op": "set_state | set_status | set_core | set_relation | add_hearsay | add_secret | reveal_secret | add_promise | resolve_promise | supersede_fact", "field": "仅set_state用：状态/身体状况/所在地/目标/进度", "target": "仅set_relation用：关系对象", "from": "仅add_hearsay用：转述人", "scope": "仅add_promise可选：immediate/arc/long_term", "value": "更新值；set_status只填alive/dead/missing/sealed；add_secret填新秘密；reveal_secret填已曝光或已坦白的旧秘密关键词；add_promise填新约定；resolve_promise填已兑现或作废的旧约定关键词；supersede_fact填已被推翻或痊愈的旧事实关键词", "floor": 12 }
+    { "entity": "角色正名", "category": "character", "op": "set_state | set_status | set_core | set_relation | add_hearsay | update_hearsay | retire_hearsay | add_secret | evolve_secret | retire_secret | reveal_secret | add_promise | resolve_promise | supersede_fact", "field": "仅set_state用：状态/身体状况/所在地/目标/进度", "target": "关系对象，或 update_hearsay/retire_hearsay/evolve_secret/retire_secret 待替换核销的旧条目关键词", "from": "仅add_hearsay/update_hearsay用：转述人", "scope": "仅add_promise可选：immediate/arc/long_term", "value": "更新值；set_status只填alive/dead/missing/sealed；add_secret填新秘密；evolve_secret填更新后的新秘密；retire_secret填因和解或过时而自行消解的旧秘密关键词；reveal_secret填已曝光或已坦白的旧秘密关键词；add_promise填新约定；resolve_promise填已兑现或作废的旧约定关键词；supersede_fact填已被推翻或痊愈的单条旧事实精准关键词", "floor": 12 }
   ],
   "new_entities": [
     { "name": "唯一正名", "category": "character | location | faction | item | lore", "aliases": ["别名"], "summary": "一句话摘要", "first_floor": 12 }

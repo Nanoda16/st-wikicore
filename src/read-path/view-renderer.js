@@ -643,12 +643,12 @@ export function preparePageForInjection(markdown, {
             continue;
         }
 
-        // 明确标记为已被取代的历史记录保留在 Wiki 中，但不作为当前有效现状注入。
+        // 明确标记为已被取代或已消解的历史记录保留在 Wiki 中，但不作为当前有效现状注入。
         if (isChar && heading === '过往历程') {
             const original = parseSectionBullets(body);
-            const active = original.filter(line => !/^\[已被F\d+取代\]/.test(line));
+            const active = original.filter(line => !/^\[(?:已被F\d+取代|已消解(?:·F\d+)?)\]/.test(line));
             if (active.length < original.length) {
-                onFilter?.('过往历程：已跳过标记为被取代的旧记录');
+                onFilter?.('过往历程：已跳过标记为被取代或已消解的旧记录');
                 body = active.map(line => '- ' + line).join('\n');
             }
             if (!body) continue;

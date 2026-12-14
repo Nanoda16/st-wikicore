@@ -43,7 +43,7 @@ function makeSettingsStore(overrides = {}) {
     };
 }
 
-async function setupVaultWithFiles(files, t = null) {
+async function setupVaultWithFiles(files, t = null, compiledThrough = 80) {
     const storage = new MemoryStorageAdapter();
     const vaultManager = new VaultManager();
     await vaultManager.init();
@@ -53,8 +53,8 @@ async function setupVaultWithFiles(files, t = null) {
         vaultId: 'vault_beta4_test',
         chatId: 'chat_beta4_test',
         filesMap: files,
-        floorRange: [1, 80],
-        compiledThrough: 80,
+        floorRange: [1, compiledThrough],
+        compiledThrough,
         source: 'manual',
         summary: 'init beta4 test vault'
     });
@@ -874,6 +874,233 @@ function beforeSecondHeadRead(t, vcs, edit) {
         return getHead();
     });
 }
+
+const missingName = '绢曜簌';
+const missingPath = `wiki/characters/${missingName}.md`;
+const missingPage = [
+    '---', `title: ${missingName}`, 'category: character', 'summary: 磁瓷灯守望员',
+    'status: alive', 'tier: major', 'first_floor: 3', 'updated_through: 12',
+    'aliases: [绢灯, 瓷哨]', 'sources: [值守札, 港务簿]', 'tags: [灯标, 夜巡]',
+    'route: 渌箔隘', 'badge: 磁瓷扣', '---',
+    '## 已知事实', '- [F12] 在鸢琉汊调整磁瓷灯。',
+    '## 过往历程', '- [F3] 在朔纺塬学习辨风。'
+].join('\n');
+const missingFact = `${missingName}在鸢琉汊失踪。`;
+const missingBatch = {
+    startFloor: 22,
+    endFloor: 22,
+    customChangeset: {
+        batch_id: 'F0022-F0022',
+        events: [{ floor: 22, actors: [missingName], summary: missingFact, reality: 'fact', temporal: 'present' }],
+        entity_ops: [{ entity: missingName, category: 'character', floor: 22, op: 'set_status', value: 'missing' }]
+    }
+};
+
+async function buildCharacterDraft({ customChangeset } = missingBatch) {
+    const { nextFiles } = await mergeChangeset({
+        currentFiles: { [missingPath]: missingPage }, changeset: customChangeset,
+        rawRelPath: 'raw/chats/f0022-0022.md',
+        rawMarkdown: customChangeset.events.map(({ floor, summary }) => `[F${floor}] ${summary}`).join('\n'),
+        floorRange: [22, 22], settings: {}
+    });
+    return nextFiles[missingPath];
+}
+
+test('写入安全：人物失踪状态、楼层和并发改写的旧事实共同合入', async (t) => {
+    const editedFact = '在鸢琉汊更换磁瓷灯罩。';
+    const live = missingPage.replace('在鸢琉汊调整磁瓷灯。', editedFact);
+    const assertMerged = (markdown) => {
+        const { frontmatter } = parsePageMarkdown(markdown);
+        assert.equal(frontmatter.status, 'missing');
+        assert.equal(frontmatter.updated_through, '22');
+        const facts = getSection(markdown, '已知事实');
+        assert.ok(facts.includes(editedFact));
+        assert.ok(facts.includes(missingFact));
+        assert.doesNotMatch(facts, /调整磁瓷灯/);
+    };
+    const detailed = threeWayMergeFileDetailed(missingPage, live, await buildCharacterDraft(), missingPath);
+    assert.equal(detailed.conflict, false);
+    assert.equal(detailed.hasDestructiveChange, true);
+    assertMerged(detailed.content);
+
+    const vault = await setupVaultWithFiles({ [missingPath]: missingPage }, t, 12);
+    const queue = makeSafetyQueue(vault);
+    beforeSecondHeadRead(t, vault.vcs, () => saveConcurrentFiles(vault, { [missingPath]: live }));
+    const result = await queue.executeSingleBatch(missingBatch);
+    assert.equal(result.queuedForReview, false);
+    assert.equal(result.commit.compiledThrough, 22);
+    assertMerged((await vault.vcs.getActiveFiles())[missingPath]);
+});
+
+test('写入安全：并发改写人物状态时原子回退、自动转待审且审批拒绝', async (t) => {
+    const live = missingPage.replace('status: alive', 'status: dead');
+    const liveFiles = { [missingPath]: live };
+    const draft = await buildCharacterDraft();
+    const conflict = { relPath: missingPath, reasons: ['frontmatter-conflict'], atomicAborted: true, lockedSections: [] };
+    assert.deepEqual(threeWayMergeFileDetailed(missingPage, live, draft, missingPath), {
+        content: live, changed: false, conflict: true, atomicAborted: true,
+        reasons: conflict.reasons, lockedSections: [], hasDestructiveChange: true
+    });
+
+    const vault = await setupVaultWithFiles({ [missingPath]: missingPage }, t, 12);
+    const queue = makeSafetyQueue(vault);
+    let manualHead;
+    beforeSecondHeadRead(t, vault.vcs, async () => { manualHead = await saveConcurrentFiles(vault, liveFiles); });
+    const { queuedForReview, reviewItem, conflicts } = await queue.executeSingleBatch(missingBatch);
+    assert.equal(queuedForReview, true);
+    assert.deepEqual(conflicts, [conflict]);
+    assert.deepEqual(reviewItem.conflicts, [conflict]);
+    assert.ok(reviewItem.fileDiffs.find((diff) => diff.relPath === missingPath).after.includes(missingFact));
+    assert.deepEqual(await vault.vcs.getActiveFiles(), liveFiles);
+
+    await assert.rejects(queue.approveReview(reviewItem.id), /审批合入冲突.*frontmatter-conflict/);
+    assert.equal((await vault.vcs.getHeadCommit()).commitId, manualHead.commitId);
+    assert.deepEqual(await vault.vcs.getActiveFiles(), liveFiles);
+    assert.deepEqual(queue.reviews, [reviewItem]);
+    assert.deepEqual(await vault.storage.get('jobs_reviews', 'pending_reviews_v1'), [reviewItem]);
+});
+
+test('写入安全：单值和自定义元数据独立合并且分歧时整页回退', () => {
+    const merge = (live, draft) => threeWayMergeFileDetailed(missingPage, live, draft, missingPath);
+    const live = missingPage.replace('tier: major', 'tier: core').replace('badge: 磁瓷扣', 'watch: 鸢琉汊');
+    const draft = missingPage.replace(`title: ${missingName}`, 'title: 绢曜篁')
+        .replace('category: character', 'category: lore').replace('first_floor: 3\n', '')
+        .replace('summary: 磁瓷灯守望员', 'summary: 磁瓷灯修缮员')
+        .replace('route: 渌箔隘', 'ledger: 瓷哨册\nremark: ""');
+    const result = merge(live, draft);
+    assert.equal(result.changed, true);
+    assert.equal(result.conflict, false);
+    assert.equal(result.hasDestructiveChange, true);
+    const parsed = parsePageMarkdown(result.content);
+    const { title, category, first_floor, summary, tier, extra } = parsed.frontmatter;
+    assert.deepEqual({ title, category, first_floor, summary, tier, extra }, {
+        title: '绢曜篁', category: 'lore', first_floor: '', summary: '磁瓷灯修缮员', tier: 'core',
+        extra: { watch: '鸢琉汊', ledger: '瓷哨册', remark: '' }
+    });
+    assert.deepEqual(parsed.sections, parsePageMarkdown(live).sections);
+    assert.equal(merge(live, missingPage.replace('tier: major', 'tier: core')).changed, false);
+    assert.equal(merge(draft, draft).hasDestructiveChange, true);
+
+    for (const [key, value, liveValue, draftValue] of [
+        ['summary', '磁瓷灯守望员', '磁瓷灯学徒', '磁瓷灯修缮员'],
+        ['route', '渌箔隘', '桦绡屿', '朔纺塬'],
+        ['route', '渌箔隘', '桦绡屿', null],
+        ['route', '渌箔隘', null, '朔纺塬']
+    ]) {
+        const replace = (next) => missingPage.replace(`${key}: ${value}\n`, next === null ? '' : `${key}: ${next}\n`);
+        const current = replace(liveValue);
+        const pending = replace(draftValue).replace('调整磁瓷灯。', `调整磁瓷灯。\n- [F22] ${missingFact}`);
+        const conflict = merge(current, pending);
+        assert.equal(conflict.content, current, key);
+        assert.equal(conflict.conflict, true, key);
+        assert.equal(conflict.atomicAborted, true, key);
+        assert.deepEqual(conflict.reasons, ['frontmatter-conflict'], key);
+    }
+});
+
+test('写入安全：数组元数据合并增删并校验并发楼层推进', () => {
+    const merge = (live, draft) => threeWayMergeFileDetailed(missingPage, live, draft, missingPath);
+    for (const [key, removed, kept] of [
+        ['aliases', '绢灯', '瓷哨'], ['sources', '值守札', '港务簿'], ['tags', '灯标', '夜巡']
+    ]) {
+        const list = (items, floor) => missingPage.replace(`${key}: [${removed}, ${kept}]`, `${key}: [${items.join(', ')}]`)
+            .replace('updated_through: 12', `updated_through: ${floor}`);
+        const current = list([removed, kept, '潮瓷', '双箔'], 18);
+        const additions = merge(current, list([removed, kept, '双箔', '栖纱'], 22));
+        assert.equal(additions.conflict, false, key);
+        assert.equal(additions.hasDestructiveChange, false, key);
+        const fm = parsePageMarkdown(additions.content).frontmatter;
+        assert.deepEqual(fm[key], [removed, kept, '潮瓷', '双箔', '栖纱'], key);
+        assert.equal(fm.updated_through, '22', key);
+
+        const proposed = list([kept, '栖纱'], 22);
+        const deleted = merge(current, proposed);
+        assert.equal(deleted.conflict, false, key);
+        assert.equal(deleted.hasDestructiveChange, true, key);
+        assert.deepEqual(parsePageMarkdown(deleted.content).frontmatter[key], [kept, '潮瓷', '双箔', '栖纱'], key);
+        const unchangedList = merge(list([removed, kept], 18), proposed);
+        assert.deepEqual(parsePageMarkdown(unchangedList.content).frontmatter[key], [kept, '栖纱'], key);
+
+        const concurrentRemoval = list([removed], 18);
+        const conflict = merge(concurrentRemoval, proposed);
+        assert.equal(conflict.content, concurrentRemoval, key);
+        assert.equal(conflict.atomicAborted, true, key);
+        assert.deepEqual(conflict.reasons, ['frontmatter-conflict'], key);
+    }
+
+    const atFloor = (value) => missingPage.replace('updated_through: 12\n', value ? `updated_through: ${value}\n` : '');
+    for (const [live, draft] of [['11', '22'], ['22', '11'], ['18', '22.5'], ['-1', '22']]) {
+        const conflict = merge(atFloor(live), atFloor(draft));
+        assert.equal(conflict.content, atFloor(live));
+        assert.equal(conflict.conflict, true);
+        assert.equal(conflict.atomicAborted, true);
+        assert.deepEqual(conflict.reasons, ['frontmatter-conflict']);
+    }
+    const initialized = threeWayMergeFileDetailed(atFloor(''), atFloor('18'), atFloor('022'), missingPath);
+    assert.equal(initialized.conflict, false);
+    assert.equal(initialized.hasDestructiveChange, false);
+    assert.equal(parsePageMarkdown(initialized.content).frontmatter.updated_through, '22');
+});
+
+test('写入安全：并发小节锁回退状态变更并允许纯新增与楼层推进', async (t) => {
+    const live = missingPage.replace('status: alive', 'status: alive\nlocked_sections: [已知事实, 未刊札记]');
+    const draft = await buildCharacterDraft();
+    const rejected = threeWayMergeFileDetailed(missingPage, live, draft, missingPath);
+    assert.deepEqual(rejected, {
+        content: live, changed: false, conflict: true, atomicAborted: true,
+        reasons: ['section-locked'], lockedSections: ['已知事实'], hasDestructiveChange: true
+    });
+    const lockedVault = await setupVaultWithFiles({ [missingPath]: missingPage }, t, 12);
+    const lockedQueue = makeSafetyQueue(lockedVault);
+    beforeSecondHeadRead(t, lockedVault.vcs, () => saveConcurrentFiles(lockedVault, { [missingPath]: live }));
+    const blockedBatch = await lockedQueue.executeSingleBatch(missingBatch);
+    assert.equal(blockedBatch.queuedForReview, true);
+    assert.deepEqual(blockedBatch.conflicts, [{
+        relPath: missingPath, reasons: ['section-locked'], atomicAborted: true, lockedSections: ['已知事实']
+    }]);
+    assert.equal((await lockedVault.vcs.getActiveFiles())[missingPath], live);
+
+    const pageLocked = live.replace('status: alive', 'status: alive\nlocked: true');
+    const guarded = threeWayMergeFileDetailed(missingPage, pageLocked, draft, missingPath);
+    assert.equal(guarded.content, pageLocked);
+    assert.equal(guarded.atomicAborted, true);
+    assert.deepEqual(guarded.reasons, ['page-locked']);
+
+    const lockedFact = `${missingName}在鸢琉汊点亮瓷灯。`;
+    const unlockedFact = `${missingName}曾在朔纺塬编织测风索。`;
+    const factBatch = {
+        ...missingBatch,
+        customChangeset: {
+            batch_id: missingBatch.customChangeset.batch_id,
+            events: [
+                { floor: 22, actors: [missingName], summary: lockedFact, reality: 'fact', temporal: 'present' },
+                { floor: 22, actors: [missingName], summary: unlockedFact, reality: 'fact', temporal: 'flashback' }
+            ]
+        }
+    };
+    const factDraft = await buildCharacterDraft(factBatch);
+    const detailed = threeWayMergeFileDetailed(missingPage, live, factDraft, missingPath);
+    assert.equal(detailed.hasDestructiveChange, false);
+    assert.equal(detailed.atomicAborted, false);
+    assert.equal(detailed.conflict, false);
+    assert.deepEqual(detailed.lockedSections, ['已知事实']);
+    const assertPartial = (markdown) => {
+        const { frontmatter } = parsePageMarkdown(markdown);
+        assert.equal(frontmatter.status, 'alive');
+        assert.equal(frontmatter.updated_through, '22');
+        assert.deepEqual(frontmatter.locked_sections, ['已知事实', '未刊札记']);
+        assert.equal(getSection(markdown, '已知事实'), getSection(live, '已知事实'));
+        assert.ok(getSection(markdown, '过往历程').includes(unlockedFact));
+    };
+    assertPartial(detailed.content);
+
+    const vault = await setupVaultWithFiles({ [missingPath]: missingPage }, t, 12);
+    const queue = makeSafetyQueue(vault);
+    beforeSecondHeadRead(t, vault.vcs, () => saveConcurrentFiles(vault, { [missingPath]: live }));
+    const result = await queue.executeSingleBatch(factBatch);
+    assert.equal(result.queuedForReview, false);
+    assertPartial((await vault.vcs.getActiveFiles())[missingPath]);
+});
 
 async function buildReveal(files) {
     const pending = await mergeChangeset({

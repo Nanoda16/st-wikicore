@@ -220,7 +220,7 @@ export function serializePageMarkdown(page) {
     if (Array.isArray(fm.sources) && fm.sources.length > 0) fmLines.push(`sources: ${formatInlineList(fm.sources)}`);
     if (fm.extra && typeof fm.extra === 'object') {
         for (const [k, v] of Object.entries(fm.extra)) {
-            if (v !== undefined && v !== '') fmLines.push(`${k}: ${formatScalar(v)}`);
+            if (v !== undefined) fmLines.push(`${k}: ${v === '' ? '""' : formatScalar(v)}`);
         }
     }
     fmLines.push('---');

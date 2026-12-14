@@ -555,12 +555,21 @@ async function run() {
     try { await queue.approveReview(lateRev.id); } catch (e) { orderBlocked = /请先审批更早的批次/.test(e.message); }
     assert.ok(orderBlocked, '乱序审批（先批晚批次）必须被拒绝');
     const beforeApproval = await vcs.getHeadCommit();
-    await assert.rejects(queue.approveReview(earlyRev.id), /审批合入冲突.*wiki\/_meta\/state\.md.*line-conflict/);
+    const floorConflicts = ['wiki/_meta/timeline.md', 'wiki/_meta/foreshadowing.md', 'wiki/characters/主角.md'];
+    await assert.rejects(queue.approveReview(earlyRev.id), (err) =>
+        /审批合入冲突.*wiki\/_meta\/state\.md.*line-conflict/.test(err.message)
+        && floorConflicts.every((path) => err.message.includes(`${path}（frontmatter-conflict）`)));
     assert.equal((await vcs.getHeadCommit()).commitId, beforeApproval.commitId);
     assert.ok(queue.getState().reviews.some((rev) => rev.id === earlyRev.id));
-    // 显式保留当前场景快照，继续验证两个批次的独立新增可正常审批。
+    // 显式保留当前场景快照及回滚后的楼层，继续验证两个批次的独立新增可正常审批。
+    const currentApprovalFiles = await vcs.getActiveFiles();
     const approvedEarlyDiffs = Object.fromEntries(earlyRev.fileDiffs
-        .filter((d) => d.relPath !== 'wiki/_meta/state.md').map((d) => [d.relPath, d.after]));
+        .filter((d) => d.relPath !== 'wiki/_meta/state.md').map(({ relPath, after }) => {
+            if (!floorConflicts.includes(relPath)) return [relPath, after];
+            const page = parsePageMarkdown(after);
+            page.frontmatter.updated_through = parsePageMarkdown(currentApprovalFiles[relPath]).frontmatter.updated_through;
+            return [relPath, serializePageMarkdown(page)];
+        }));
     await queue.approveReview(earlyRev.id, approvedEarlyDiffs);
     await queue.approveReview(lateRev.id);
     const finalFiles = await vcs.getActiveFiles();

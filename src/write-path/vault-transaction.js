@@ -45,6 +45,95 @@ function sameSection(a, b) {
     return a?.content === b?.content;
 }
 
+function hasAbsentSectionLock(page, heading) {
+    return page.frontmatter.locked_sections.includes(heading) && !page.sections.some((sec) => sec.heading === heading);
+}
+
+function sameList(a, b) {
+    return a.length === b.length && a.every((value, index) => value === b[index]);
+}
+
+function parseFloor(value) {
+    const text = value.trim();
+    const floor = Number(text);
+    return /^\d*$/.test(text) && Number.isSafeInteger(floor) ? floor : NaN;
+}
+
+function mergeFrontmatter(base, current, incoming, respectWriteLocks, reasons) {
+    const frontmatter = { ...current, extra: { ...current.extra } };
+    let changed = false;
+    let destructive = false;
+    const set = (target, key, value) => {
+        if (target[key] === value) return;
+        if (value === undefined) delete target[key];
+        else target[key] = value;
+        changed = true;
+    };
+    const mergeValue = (before, live, proposed) => {
+        if (proposed === before || proposed === live) return live;
+        if (live === before) return proposed;
+        reasons.add('frontmatter-conflict');
+        return live;
+    };
+    const mergeScalar = (target, key, before, live, proposed) => {
+        destructive ||= proposed !== before;
+        set(target, key, mergeValue(before, live, proposed));
+    };
+    const mergeList = (key) => {
+        const before = base[key];
+        const live = current[key];
+        const proposed = incoming[key];
+        if (sameList(proposed, before)) return;
+        const removed = lineDiff(before, proposed);
+        destructive ||= removed.length > 0;
+        if (sameList(live, before)) {
+            set(frontmatter, key, proposed);
+            return;
+        }
+        if (removed.length && lineDiff(before, live).length) {
+            reasons.add('frontmatter-conflict');
+            return;
+        }
+        const kept = removed.length ? lineDiff(live, removed) : live;
+        const added = uniqueAdditions(kept, proposed, before);
+        if (removed.length || added.length) set(frontmatter, key, [...kept, ...added]);
+    };
+
+    for (const key of ['title', 'category', 'summary', 'status', 'tier', 'first_floor']) {
+        mergeScalar(frontmatter, key, base[key], current[key], incoming[key]);
+    }
+    for (const key of new Set([...Object.keys(base.extra), ...Object.keys(incoming.extra)])) {
+        const read = (extra) => Object.hasOwn(extra, key) ? extra[key] : undefined;
+        mergeScalar(frontmatter.extra, key, read(base.extra), read(current.extra), read(incoming.extra));
+    }
+    for (const key of ['aliases', 'sources', 'tags']) mergeList(key);
+
+    const before = base.updated_through;
+    const live = current.updated_through;
+    const proposed = incoming.updated_through;
+    if (proposed !== before) {
+        const baselineFloor = parseFloor(before);
+        const liveFloor = parseFloor(live);
+        const proposedFloor = parseFloor(proposed);
+        const advances = proposedFloor >= baselineFloor;
+        destructive ||= !advances;
+        const mergedFloor = live !== before && advances && liveFloor >= baselineFloor
+            ? String(Math.max(liveFloor, proposedFloor))
+            : mergeValue(before, live, proposed);
+        set(frontmatter, 'updated_through', mergedFloor);
+    }
+
+    if (respectWriteLocks) {
+        if (!base.locked && incoming.locked) set(frontmatter, 'locked', true);
+        const addedLocks = uniqueAdditions(current.locked_sections, incoming.locked_sections, base.locked_sections);
+        if (addedLocks.length) set(frontmatter, 'locked_sections', [...current.locked_sections, ...addedLocks]);
+    } else {
+        mergeScalar(frontmatter, 'locked', base.locked, current.locked, incoming.locked);
+        mergeList('locked_sections');
+    }
+    return { frontmatter, changed, destructive };
+}
+
 export function threeWayMergeFile(base, current, incoming, relPath = '', options) {
     return threeWayMergeFileDetailed(base, current, incoming, relPath, options).content;
 }
@@ -100,8 +189,14 @@ export function threeWayMergeFileDetailed(base, current, incoming, relPath = '',
     const curPage = parsePageMarkdown(current);
     const inPage = parsePageMarkdown(incoming);
     const baseSecs = indexSections(basePage);
-    const curSecs = indexSections(curPage);
+    const originalCurSecs = indexSections(curPage);
+    const curSecs = new Map(originalCurSecs);
     const inSecs = indexSections(inPage);
+    // 文件缺失或两侧已一致时，以基准识别传入版的变更意图。
+    const currentMetadata = current == null || current === incoming ? basePage.frontmatter : curPage.frontmatter;
+    const metadata = incoming === null ? null
+        : mergeFrontmatter(basePage.frontmatter, currentMetadata, inPage.frontmatter, respectWriteLocks, reasons);
+    hasDestructiveChange ||= Boolean(metadata?.destructive);
     const changes = [];
     for (const key of new Set([...baseSecs.keys(), ...inSecs.keys()])) {
         const baseSec = baseSecs.get(key);
@@ -124,14 +219,11 @@ export function threeWayMergeFileDetailed(base, current, incoming, relPath = '',
         if (incoming !== null) return finish(current, hasDestructiveChange);
     }
 
-    let changed = false;
-    let preservedSectionLock = false;
+    let changed = Boolean(metadata?.changed);
     for (const { key, baseSec, inSec, baseLines, inLines, removed } of changes) {
         const curSec = curSecs.get(key);
         const heading = inSec?.heading ?? baseSec?.heading;
-        const declaredAbsentLock = !curSec && curPage.frontmatter.locked_sections.includes(heading)
-            && !curPage.sections.some((sec) => sec.heading === heading);
-        if (respectWriteLocks && (curSec?.locked || declaredAbsentLock)) {
+        if (respectWriteLocks && (curSec?.locked ?? hasAbsentSectionLock(curPage, heading))) {
             reasons.add('section-locked');
             lockedSections.add(heading);
             continue;
@@ -160,36 +252,30 @@ export function threeWayMergeFileDetailed(base, current, incoming, relPath = '',
         }
     }
 
-    if (hasDestructiveChange && reasons.size) return finish(current, true);
+    if (reasons.has('frontmatter-conflict') || (hasDestructiveChange && reasons.size)) return finish(current, true);
     if (incoming === null) return finish(fastForward ? null : current);
 
-    if (fastForward) {
-        if (respectWriteLocks) {
-            for (const [key, sec] of curSecs) {
-                if (sec.locked && !inSecs.get(key)?.locked) preservedSectionLock = true;
-            }
-            preservedSectionLock ||= curPage.frontmatter.locked_sections.some((heading) =>
-                !inPage.frontmatter.locked_sections.includes(heading));
-        }
-        if (!reasons.size && !preservedSectionLock) return finish(incoming);
-        curPage.frontmatter = {
-            ...inPage.frontmatter,
-            locked_sections: [...new Set([...curPage.frontmatter.locked_sections, ...inPage.frontmatter.locked_sections])]
-        };
-        changed = true;
-    } else {
-        for (const key of ['aliases', 'sources']) {
-            const curList = curPage.frontmatter[key];
-            const added = uniqueAdditions(curList, inPage.frontmatter[key], basePage.frontmatter[key]);
-            if (added.length) {
-                curPage.frontmatter[key] = [...curList, ...added];
-                changed = true;
-            }
+    // 保留同名小节各自的锁标记，锁定列表无法单独表达这种情况。
+    let preservedSectionLock = false;
+    for (const [key, sec] of curSecs) {
+        if (key === 'intro') continue;
+        const baseLocked = baseSecs.get(key)?.locked ?? hasAbsentSectionLock(basePage, sec.heading);
+        const curLocked = originalCurSecs.get(key)?.locked ?? hasAbsentSectionLock(curPage, sec.heading);
+        const inLocked = inSecs.get(key)?.locked ?? hasAbsentSectionLock(inPage, sec.heading);
+        const locked = (respectWriteLocks && curLocked) || (inLocked === baseLocked ? curLocked : inLocked);
+        preservedSectionLock ||= locked && !inLocked;
+        if (locked !== sec.locked) {
+            curSecs.set(key, { ...sec, locked });
+            changed = true;
         }
     }
+    preservedSectionLock ||= respectWriteLocks && curPage.frontmatter.locked_sections.some((heading) =>
+        !inPage.frontmatter.locked_sections.includes(heading));
+    if (fastForward && !reasons.size && !preservedSectionLock) return finish(incoming);
     if (!changed) return finish();
     // 保留并发侧的小节顺序，快进时沿用传入版顺序。
     const keys = fastForward ? new Set([...inSecs.keys(), ...curSecs.keys()]) : curSecs.keys();
+    curPage.frontmatter = metadata.frontmatter;
     curPage.intro = curSecs.get('intro').content;
     curPage.sections = [...keys].filter((key) => key !== 'intro' && curSecs.has(key)).map((key) => curSecs.get(key));
     return finish(serializePageMarkdown(curPage));
@@ -341,9 +427,10 @@ export async function commitVaultTransaction({
             const incoming = finalFiles[k] ?? null;
             const detailed = threeWayMergeFileDetailed(baseline[k], liveFiles[k], incoming, k, { respectWriteLocks });
             let content = detailed.content;
-            const lockConflict = detailed.reasons.includes('page-locked') || detailed.lockedSections.length > 0;
-            if (!customMerge || incoming === null || lockConflict) recordConflict(k, detailed);
-            if (customMerge && incoming !== null && !(lockConflict && detailed.atomicAborted)) {
+            const protectedChange = detailed.reasons.includes('frontmatter-conflict')
+                || detailed.reasons.includes('page-locked') || detailed.lockedSections.length > 0;
+            if (!customMerge || incoming === null || protectedChange) recordConflict(k, detailed);
+            if (customMerge && incoming !== null && !(protectedChange && detailed.atomicAborted)) {
                 content = mergeFile(baseline[k], liveFiles[k], incoming, k);
             }
             setMergedFile(reconciled, k, content);

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createDefaultSettings } from '../src/config/defaults.js';
+import { EVENT_LINKS_PATH } from '../src/engine/event-links.js';
 import {
     LOOPS_LEDGER_PATH,
     closeLoopInFiles,
@@ -17,8 +18,10 @@ import { estimateTokens, inspectCharacterFactsForRerank } from '../src/read-path
 import { MemoryStorageAdapter } from '../src/storage/adapter.js';
 import { MiniVCS } from '../src/storage/mini-vcs.js';
 import { callGeminiDecisions, callGeminiDecisionsBatched } from '../src/write-path/api-client.js';
+import { syncTimelineAnnotationsToCharacters } from '../src/write-path/arc-compiler.js';
+import { CompileJobQueue } from '../src/write-path/job-queue.js';
 import { mergeChangeset, mergeEntityPages, purgeFloorRangeFromFiles, renameEntityPage } from '../src/write-path/merger.js';
-import { commitVaultTransaction, threeWayMergeFile } from '../src/write-path/vault-transaction.js';
+import { commitVaultTransaction, threeWayMergeFile, threeWayMergeFileDetailed } from '../src/write-path/vault-transaction.js';
 import { extractJsonObjectSlice, parseJsonObjectFromLlm, stripReasoningTags, unwrapCodeFence } from '../src/engine/llm-output.js';
 import {
     detectDecisionsVendor,
@@ -711,9 +714,8 @@ test('写入安全：基准小节锁抵御删节和删页并允许手动编辑',
     assert.deepEqual(guarded.lockedProtectedSections, [`${modified}##已知事实`, `${deleted}##概述`]);
     assert.equal(guarded.finalFiles[deleted], files[deleted]);
     assert.deepEqual(await vcs.readTreeFiles(guarded.commit.tree), guarded.finalFiles);
-    const sections = parsePageMarkdown(guarded.finalFiles[modified]).sections;
-    assert.deepEqual(sections.find((sec) => sec.heading === '已知事实'), parsePageMarkdown(files[modified]).sections[0]);
-    assert.deepEqual(sections.find((sec) => sec.heading === '过往历程'), parsePageMarkdown(incoming).sections[0]);
+    assert.equal(guarded.finalFiles[modified], files[modified]);
+    assert.ok(guarded.conflicts.every((conflict) => conflict.atomicAborted));
 
     const manual = await commitVaultTransaction({
         vcs, baseHead: guarded.commit, nextFiles: { [modified]: incoming }, commitMeta: { source: 'manual-edit' }
@@ -735,9 +737,13 @@ test('写入安全：并发新小节锁贯穿三方合并且保留合法变更',
     const knownSection = (md) => parsePageMarkdown(md).sections.find((sec) => sec.heading === '已知事实');
 
     for (const ancestor of [base, live]) {
-        const merged = threeWayMergeFile(ancestor, live, incoming, relPath);
-        assert.deepEqual(knownSection(merged), knownSection(live));
-        assert.match(merged, /修好铜制罗盘/);
+        const draft = ancestor === base ? incoming : incoming.replace('四只', '五只');
+        const merged = threeWayMergeFileDetailed(ancestor, live, draft, relPath);
+        assert.equal(merged.hasDestructiveChange, false);
+        assert.equal(merged.atomicAborted, false);
+        assert.deepEqual(merged.lockedSections, ['已知事实']);
+        assert.deepEqual(knownSection(merged.content), knownSection(live));
+        assert.match(merged.content, /修好铜制罗盘/);
     }
 
     const { vcs, commit: baseHead } = await setupVaultWithFiles({ [relPath]: base }, t);
@@ -763,13 +769,372 @@ test('写入安全：并发新小节锁贯穿三方合并且保留合法变更',
         vcs, baseHead,
         nextFiles: { [relPath]: base.replace('学习绘图。', '学习绘图。\n- [F82] 画完河口地形图。') },
         threeWayMergeFile: (previous, current, pending, path) =>
-            threeWayMergeFile(previous, current, pending, path).replace('五只纸灯。', '六只纸灯。'),
+            threeWayMergeFile(previous, current, pending, path).replace('五只纸灯。', '五只纸灯。\n- [F82] 第六只灯还没做好。'),
         commitMeta: { source: 'auto' }
     });
     assert.deepEqual(fromMerge.lockedProtectedPaths, [relPath]);
     assert.deepEqual(fromMerge.lockedProtectedSections, [`${relPath}##已知事实`]);
     assert.deepEqual(knownSection(fromMerge.finalFiles[relPath]), knownSection(live));
     assert.match(fromMerge.finalFiles[relPath], /画完河口地形图/);
+});
+
+const transactionCharacter = '昼箔澜';
+const transactionPath = 'wiki/characters/' + transactionCharacter + '.md';
+const secretText = '把霁纱屿的曙晶图藏在纸钟里';
+const knownText = '在络絮湾修好了贝壳罗盘';
+const transactionPage = [
+    '---', 'title: ' + transactionCharacter, 'category: character', '---',
+    '## 秘密', '- [F70] ' + secretText + '。',
+    '## 已知事实', '- [F73] ' + transactionCharacter + knownText + '。',
+    '## 过往历程', '- [F12] 在缬雾原学习绘图。'
+].join('\n');
+const revealBatch = {
+    startFloor: 81,
+    endFloor: 81,
+    customChangeset: {
+        batch_id: 'F0081-F0081',
+        entity_ops: [{ entity: transactionCharacter, category: 'character', floor: 81, op: 'reveal_secret', target: secretText }]
+    }
+};
+const lockSecret = transactionPage.replace('## 秘密', '## 秘密 <!-- locked -->');
+const editSecret = transactionPage.replace('藏在纸钟里', '缝进了帆布领口');
+
+test('写入安全：同名小节按序合并并精确保留排序、重复行和删节', () => {
+    const path = 'wiki/items/铜箔蜃钟.md';
+    const base = [
+        '---', 'title: 铜箔蜃钟', 'aliases: [蜃钟]', 'sources: [旧札]', '---',
+        '## 记录', '- 首条', '- 次条', '## 记录', '- 重复', '- 重复', '- 准备开箱', '## 空节'
+    ].join('\n');
+    const current = base.replace('蜃钟]', '蜃钟, 银匣钟]').replace('旧札]', '旧札, 藏品账]')
+        .replace('- 准备开箱', '- 准备开箱\n- 手记仍在');
+    const incoming = base.replace('蜃钟]', '蜃钟, 双针钟]').replace('旧札]', '旧札, 校验表]')
+        .replace('- 首条\n- 次条', '- 次条\n- 首条')
+        .replace('- 重复\n- 重复\n- 准备开箱\n## 空节', '- 重复\n- 完成开箱\n## 检验\n- 铃声正常');
+    const result = threeWayMergeFileDetailed(base, current, incoming, path);
+    const parsed = parsePageMarkdown(result.content);
+    assert.equal(result.conflict, false);
+    assert.equal(result.hasDestructiveChange, true);
+    assert.deepEqual(parsed.frontmatter.aliases, ['蜃钟', '银匣钟', '双针钟']);
+    assert.deepEqual(parsed.frontmatter.sources, ['旧札', '藏品账', '校验表']);
+    assert.deepEqual(parsed.sections.map(({ heading, content }) => [heading, content]), [
+        ['记录', '- 次条\n- 首条'], ['记录', '- 重复\n- 手记仍在\n- 完成开箱'], ['检验', '- 铃声正常']
+    ]);
+
+    const lockedSecond = base.replace('## 记录\n- 重复', '## 记录 <!-- locked -->\n- 重复');
+    const editableFirst = base.replace('- 首条', '- 修订首条');
+    const merged = threeWayMergeFileDetailed(base, lockedSecond, editableFirst, path);
+    assert.equal(merged.conflict, false);
+    assert.deepEqual(parsePageMarkdown(merged.content).sections.slice(0, 2).map(({ content, locked }) => [content, locked]), [
+        ['- 修订首条\n- 次条', false], ['- 重复\n- 重复\n- 准备开箱', true]
+    ]);
+
+    for (const [jsonPath, valid] of [
+        [LOOPS_LEDGER_PATH, '{"items":[]}'], [EVENT_LINKS_PATH, '{"events":[]}']
+    ]) {
+        const corrupt = '{invalid';
+        for (const [live, proposed] of [[corrupt, valid], [valid, corrupt]]) {
+            assert.deepEqual(threeWayMergeFileDetailed(undefined, live, proposed, jsonPath), {
+                content: live, changed: false, conflict: true, atomicAborted: false,
+                reasons: ['corrupt-json'], lockedSections: [], hasDestructiveChange: false
+            });
+        }
+    }
+});
+
+function getSection(markdown, heading) {
+    return parsePageMarkdown(markdown).sections.find((sec) => sec.heading === heading)?.content;
+}
+
+function assertSecretIntact(markdown, expected) {
+    assert.equal(getSection(markdown, '秘密'), getSection(expected, '秘密'));
+    assert.equal(getSection(markdown, '已知事实'), getSection(expected, '已知事实'));
+    assert.doesNotMatch(markdown, /秘密已曝光/);
+}
+
+function makeSafetyQueue(vault, policy = 'auto') {
+    const settings = createDefaultSettings();
+    settings.review.policy = policy;
+    settings.runner.autoHideCompiledFloors = false;
+    return new CompileJobQueue({ ...vault, settingsStore: { get: () => settings } });
+}
+
+function saveConcurrentFiles({ vcs, commit }, filesMap) {
+    return vcs.createCommit({
+        vaultId: commit.vaultId, parentId: commit.commitId, chatId: commit.chatId,
+        compiledThrough: commit.compiledThrough, floorOffset: commit.floorOffset,
+        filesMap, source: 'manual-edit', summary: '保存同时发生的手工变更'
+    });
+}
+
+function beforeSecondHeadRead(t, vcs, edit) {
+    const getHead = vcs.getHeadCommit.bind(vcs);
+    let reads = 0;
+    t.mock.method(vcs, 'getHeadCommit', async () => {
+        if (++reads === 2) await edit();
+        return getHead();
+    });
+}
+
+async function buildReveal(files) {
+    const pending = await mergeChangeset({
+        currentFiles: files,
+        changeset: revealBatch.customChangeset,
+        rawRelPath: 'raw/chats/f0081-0081.md',
+        rawMarkdown: '[F81] 公开说明了图册的下落。',
+        floorRange: [81, 81],
+        settings: {}
+    });
+    assert.equal(getSection(pending.nextFiles[transactionPath], '秘密'), '');
+    assert.match(getSection(pending.nextFiles[transactionPath], '已知事实'), /秘密已曝光/);
+    return pending.nextFiles;
+}
+
+for (const [scenario, markdown, reason] of [
+    ['锁定秘密小节', lockSecret, 'section-locked'],
+    ['改写秘密正文', editSecret, 'line-conflict']
+]) {
+    test('写入安全：秘密曝光并发' + scenario + '时整页回退且自动转待审', async (t) => {
+        const baseFiles = { [transactionPath]: transactionPage };
+        const liveFiles = { [transactionPath]: markdown };
+        const incoming = await buildReveal(baseFiles);
+        const conflict = {
+            relPath: transactionPath, reasons: [reason], atomicAborted: true,
+            lockedSections: reason === 'section-locked' ? ['秘密'] : []
+        };
+        const detailed = threeWayMergeFileDetailed(transactionPage, markdown, incoming[transactionPath], transactionPath);
+        assert.deepEqual(detailed, {
+            content: markdown, changed: false, conflict: true, atomicAborted: true,
+            reasons: conflict.reasons, lockedSections: conflict.lockedSections, hasDestructiveChange: true
+        });
+        const vault = await setupVaultWithFiles(baseFiles, t);
+        const queue = makeSafetyQueue(vault);
+        const persisted = t.mock.fn();
+        queue.setCommitPersistCallback(persisted);
+        let manualHead;
+        beforeSecondHeadRead(t, vault.vcs, async () => { manualHead = await saveConcurrentFiles(vault, liveFiles); });
+        const batch = await queue.executeSingleBatch(revealBatch);
+        assert.equal(batch.queuedForReview, true);
+        assert.equal(batch.conflicted, true);
+        assert.equal(batch.switchedContext, false);
+        assert.equal(batch.reviewItem.parentCommitId, vault.commit.commitId);
+        assert.deepEqual(batch.reviewItem.conflicts, [conflict]);
+        assert.ok(batch.reviewItem.reasons.some((text) => text.includes(transactionPath) && text.includes(reason)));
+        assert.equal((await vault.storage.get('jobs_reviews', 'pending_reviews_v1'))[0].id, batch.reviewItem.id);
+        assert.equal((await vault.vcs.getHeadCommit()).commitId, manualHead.commitId);
+        assert.equal(persisted.mock.callCount(), 0);
+        assert.deepEqual(await vault.vcs.getActiveFiles(), liveFiles);
+        assertSecretIntact((await vault.vcs.getActiveFiles())[transactionPath], markdown);
+
+        const kept = await commitVaultTransaction({
+            vcs: vault.vcs, baseHead: vault.commit, baseFiles,
+            nextFiles: incoming, onMergeConflict: 'keep-current', commitMeta: { source: 'auto' }
+        });
+        assert.equal(kept.committed, true);
+        assert.equal(kept.conflicted, true);
+        assert.deepEqual(kept.conflicts, [conflict]);
+        assert.equal(kept.finalFiles[transactionPath], markdown);
+        assertSecretIntact((await vault.vcs.getActiveFiles())[transactionPath], markdown);
+    });
+}
+
+test('写入安全：秘密曝光与同页无关事实改写共同合入', async (t) => {
+    const baseFiles = { [transactionPath]: transactionPage };
+    const editedFact = '在络絮湾校准了铜丝风标';
+    const live = transactionPage.replace(knownText, editedFact);
+    const incoming = await buildReveal(baseFiles);
+    const detailed = threeWayMergeFileDetailed(transactionPage, live, incoming[transactionPath], transactionPath);
+    assert.equal(detailed.conflict, false);
+    assert.equal(detailed.hasDestructiveChange, true);
+
+    const vault = await setupVaultWithFiles(baseFiles, t);
+    const queue = makeSafetyQueue(vault);
+    beforeSecondHeadRead(t, vault.vcs, () => saveConcurrentFiles(vault, { [transactionPath]: live }));
+    const batch = await queue.executeSingleBatch(revealBatch);
+    assert.equal(batch.queuedForReview, false);
+    const active = await vault.vcs.getActiveFiles();
+    assert.equal(getSection(active[transactionPath], '秘密'), '');
+    const known = getSection(active[transactionPath], '已知事实');
+    assert.ok(known.includes(editedFact));
+    assert.ok(!known.includes(knownText));
+    assert.match(known, /秘密已曝光.*曙晶图/);
+});
+
+test('写入安全：纯新增遇到并发新小节锁时跳过锁定小节而不误中止整批', async (t) => {
+    const baseFiles = { [transactionPath]: transactionPage };
+    const lockedKnown = transactionPage.replace('## 已知事实', '## 已知事实 <!-- locked -->');
+    const addedBoth = transactionPage
+        .replace(knownText + '。', `${knownText}。\n- [F82] 在潮汐塔抄录了水位刻度。`)
+        .replace('学习绘图。', '学习绘图。\n- [F82] 曾随商队穿过白雾礁。');
+    const detailed = threeWayMergeFileDetailed(transactionPage, lockedKnown, addedBoth, transactionPath);
+    assert.equal(detailed.conflict, false);
+    assert.equal(detailed.atomicAborted, false);
+    assert.deepEqual(detailed.lockedSections, ['已知事实']);
+    assert.ok(!getSection(detailed.content, '已知事实').includes('水位刻度'));
+    assert.ok(getSection(detailed.content, '过往历程').includes('白雾礁'));
+
+    const vault = await setupVaultWithFiles(baseFiles, t);
+    await saveConcurrentFiles(vault, { [transactionPath]: lockedKnown });
+    const tx = await commitVaultTransaction({
+        vcs: vault.vcs,
+        baseHead: vault.commit,
+        baseFiles,
+        nextFiles: { [transactionPath]: addedBoth },
+        onMergeConflict: 'abort',
+        commitMeta: { source: 'auto' }
+    });
+    assert.equal(tx.committed, true);
+    assert.equal(tx.conflicted, false);
+    assert.deepEqual(tx.lockedProtectedSections, [`${transactionPath}##已知事实`]);
+    const active = await vault.vcs.getActiveFiles();
+    assert.ok(!getSection(active[transactionPath], '已知事实').includes('水位刻度'));
+    assert.ok(getSection(active[transactionPath], '过往历程').includes('白雾礁'));
+});
+
+test('写入安全：人工审批拒绝并发锁定或改写秘密且保留待审批次', async (t) => {
+    for (const [scenario, markdown, reason, duringApproval] of [
+        ['审批前锁定', lockSecret, 'section-locked', false],
+        ['审批前改写', editSecret, 'line-conflict', false],
+        ['审批时锁定', lockSecret, 'section-locked', true],
+        ['审批时改写', editSecret, 'line-conflict', true]
+    ]) {
+        await t.test(scenario, async (subtest) => {
+            const vault = await setupVaultWithFiles({ [transactionPath]: transactionPage }, subtest);
+            const queue = makeSafetyQueue(vault, 'always');
+            const { reviewItem } = await queue.executeSingleBatch(revealBatch);
+            assert.match(reviewItem.fileDiffs.find((diff) => diff.relPath === transactionPath).after, /秘密已曝光/);
+            const liveFiles = { [transactionPath]: markdown };
+            let manualHead;
+            const edit = async () => { manualHead = await saveConcurrentFiles(vault, liveFiles); };
+            if (duringApproval) beforeSecondHeadRead(subtest, vault.vcs, edit);
+            else await edit();
+            const approved = Object.fromEntries(reviewItem.fileDiffs.map((d) => [d.relPath, d.after]));
+            await assert.rejects(queue.approveReview(reviewItem.id, duringApproval ? null : approved), (err) =>
+                err.message.includes('审批合入冲突') && err.message.includes(transactionPath) && err.message.includes(reason));
+            assert.equal((await vault.vcs.getHeadCommit()).commitId, manualHead.commitId);
+            assert.deepEqual(await vault.vcs.getActiveFiles(), liveFiles);
+            assert.deepEqual(queue.reviews, [reviewItem]);
+            assert.deepEqual(await vault.storage.get('jobs_reviews', 'pending_reviews_v1'), [reviewItem]);
+        });
+    }
+    await t.test('落盘时再次推进 HEAD', async (subtest) => {
+        const vault = await setupVaultWithFiles({ [transactionPath]: transactionPage }, subtest);
+        const queue = makeSafetyQueue(vault, 'always');
+        const { reviewItem } = await queue.executeSingleBatch(revealBatch);
+        const liveFiles = { [transactionPath]: lockSecret };
+        const createCommit = vault.vcs.createCommit.bind(vault.vcs);
+        let manualHead;
+        subtest.mock.method(vault.vcs, 'createCommit', async (options) => {
+            manualHead = await createCommit({
+                ...options, parentId: vault.commit.commitId, expectedHeadCommitId: undefined,
+                filesMap: liveFiles, compiledThrough: vault.commit.compiledThrough, source: 'manual-edit'
+            });
+            return createCommit(options);
+        });
+        await assert.rejects(queue.approveReview(reviewItem.id), (err) =>
+            err.message.includes(transactionPath) && err.message.includes('head-conflict'));
+        assert.equal((await vault.vcs.getHeadCommit()).commitId, manualHead.commitId);
+        assert.deepEqual(await vault.vcs.getActiveFiles(), liveFiles);
+        assert.deepEqual(queue.reviews, [reviewItem]);
+    });
+});
+
+test('写入安全：回忆回写与并发锁定或改写相撞时整笔事务中止', async (t) => {
+    const timelinePath = 'wiki/_meta/timeline.md';
+    const timeline = '---\ntitle: 编年史\n---\n## 事件年表\n- [F73] ' + transactionCharacter + knownText;
+    const baseFiles = { [transactionPath]: transactionPage, [timelinePath]: timeline };
+    const sync = syncTimelineAnnotationsToCharacters(baseFiles, [
+        { floor: 73, kind: 'flashback', time: '初春', sourceLine: transactionCharacter + knownText }
+    ]);
+    assert.equal(sync.movedFlashbacks, 1);
+    assert.ok(sync.updatedFiles[EVENT_LINKS_PATH]);
+    assert.equal(getSection(sync.updatedFiles[transactionPath], '已知事实'), '');
+    assert.match(getSection(sync.updatedFiles[transactionPath], '过往历程'), /贝壳罗盘/);
+    const nextFiles = { ...baseFiles, ...sync.updatedFiles, [timelinePath]: timeline.replace('事件年表', '过往回忆与前史补完') };
+    for (const [live, reason] of [
+        [transactionPage.replace('## 过往历程', '## 过往历程 <!-- locked -->'), 'section-locked'],
+        [transactionPage.replace('贝壳罗盘', '藤骨透镜'), 'line-conflict']
+    ]) {
+        const vault = await setupVaultWithFiles(baseFiles, t);
+        const liveFiles = { ...baseFiles, [transactionPath]: live };
+        const head = await saveConcurrentFiles(vault, liveFiles);
+        const createCommit = t.mock.method(vault.vcs, 'createCommit');
+        const dispose = t.mock.fn();
+        const onPersisted = t.mock.fn();
+        const tx = await commitVaultTransaction({
+            vcs: vault.vcs, baseHead: vault.commit, baseFiles, nextFiles, onMergeConflict: 'abort',
+            commitMeta: { source: 'timeline-organize', stagingVault: { dispose } },
+            afterCommit: { onPersisted }
+        });
+        assert.equal(tx.committed, false);
+        assert.equal(tx.switchedContext, false);
+        assert.equal(tx.conflicted, true);
+        assert.equal(tx.rebased, true);
+        assert.equal(tx.commit, null);
+        assert.equal(tx.finalFiles, null);
+        assert.deepEqual(tx.conflicts, [{
+            relPath: transactionPath, reasons: [reason], atomicAborted: true,
+            lockedSections: reason === 'section-locked' ? ['过往历程'] : []
+        }]);
+        assert.equal(createCommit.mock.callCount(), 0);
+        assert.equal(dispose.mock.callCount(), 1);
+        assert.equal(onPersisted.mock.callCount(), 0);
+        assert.equal((await vault.vcs.getHeadCommit()).commitId, head.commitId);
+        assert.deepEqual(await vault.vcs.getActiveFiles(), liveFiles);
+    }
+});
+
+test('写入安全：待办兑现与并发手改经自动合并和人工审批后保持投影一致', async (t) => {
+    const otherName = '螺纱翎';
+    const otherPath = 'wiki/characters/' + otherName + '.md';
+    const resolvedText = '把磁瓷扣送到絮珀港';
+    const otherText = '在风箔陉搭好藤绳桥';
+    const makePage = (name) => '---\ntitle: ' + name + '\ncategory: character\n---\n## 未兑现约定\n';
+    const baseFiles = {
+        [transactionPath]: makePage(transactionCharacter),
+        [otherPath]: makePage(otherName),
+        [LOOPS_LEDGER_PATH]: JSON.stringify({ version: 1, items: [] })
+    };
+    mutateLedgerInFiles(baseFiles, (ledger) => {
+        ledger.items.push(
+            { id: 'lp-safety-catch', owners: [transactionCharacter], text: resolvedText, kind: 'promise', status: 'open', createdFloor: 70 },
+            { id: 'lp-safety-bridge', owners: [otherName], text: otherText, kind: 'promise', status: 'open', createdFloor: 73 }
+        );
+        return true;
+    });
+    const batch = {
+        ...revealBatch,
+        customChangeset: {
+            ...revealBatch.customChangeset,
+            entity_ops: [{ entity: transactionCharacter, category: 'character', floor: 81, op: 'resolve_promise', target: resolvedText }]
+        }
+    };
+    for (const policy of ['auto', 'always']) {
+        const vault = await setupVaultWithFiles(baseFiles, t);
+        const queue = makeSafetyQueue(vault, policy);
+        const liveFiles = { ...baseFiles };
+        assert.equal(togglePinLoopInFiles(liveFiles, { id: 'lp-safety-bridge' }).changed, true);
+        if (policy === 'auto') beforeSecondHeadRead(t, vault.vcs, () => saveConcurrentFiles(vault, liveFiles));
+        const result = await queue.executeSingleBatch(batch);
+        assert.equal(result.queuedForReview, policy === 'always');
+        if (result.queuedForReview) {
+            await saveConcurrentFiles(vault, liveFiles);
+            const approved = Object.fromEntries(result.reviewItem.fileDiffs.map((d) => [d.relPath, d.after]));
+            await queue.approveReview(result.reviewItem.id, approved);
+            assert.deepEqual(queue.reviews, []);
+        }
+        const active = await vault.vcs.getActiveFiles();
+        const { items } = JSON.parse(active[LOOPS_LEDGER_PATH]);
+        assert.deepEqual(items.map(({ id, status, pinned }) => [id, status, pinned]), [
+            ['lp-safety-catch', 'resolved', false],
+            ['lp-safety-bridge', 'open', true]
+        ], policy);
+        assert.equal(getSection(active[transactionPath], '未兑现约定'), '');
+        assert.equal(getSection(active[otherPath], '未兑现约定'), getSection(liveFiles[otherPath], '未兑现约定'));
+        assert.match(getSection(active[otherPath], '未兑现约定'), /置顶.*藤绳桥|藤绳桥.*置顶/);
+        const foreshadowing = active['wiki/_meta/foreshadowing.md'];
+        assert.match(getSection(foreshadowing, '未回收伏笔'), /置顶.*藤绳桥/);
+        assert.match(getSection(foreshadowing, '已回收伏笔'), /回收于F81.*磁瓷扣/);
+    }
 });
 
 test('公共组件单一事实源：llm-output 清洗抽取、profile-protocol 识别规范化、dom-utils 转义与体积格式化', () => {

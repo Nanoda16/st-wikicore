@@ -529,8 +529,7 @@ async function run() {
 
     // =========================================================================
     // 验收 9：待审乱序审批防护 + 三方合并不覆盖（师父实测 bug：先批后批互相覆盖）
-    // 两批都转待审且基于同一 HEAD：批 B（31-35）与批 A（36-40 的死人批次已在队列中）
-    // 这里用已在队列中的 dead 批次（F0031-F0035）验证：待审项不得保存整库快照
+    // 先前的待审项与主库场景快照发生分叉，解决冲突后验证两批可依序合入。
     // =========================================================================
     const pendingBefore = queue.getState().reviews;
     assert.ok(pendingBefore.length >= 1, '应至少有 1 条待审');
@@ -555,7 +554,14 @@ async function run() {
     let orderBlocked = false;
     try { await queue.approveReview(lateRev.id); } catch (e) { orderBlocked = /请先审批更早的批次/.test(e.message); }
     assert.ok(orderBlocked, '乱序审批（先批晚批次）必须被拒绝');
-    await queue.approveReview(earlyRev.id);
+    const beforeApproval = await vcs.getHeadCommit();
+    await assert.rejects(queue.approveReview(earlyRev.id), /审批合入冲突.*wiki\/_meta\/state\.md.*line-conflict/);
+    assert.equal((await vcs.getHeadCommit()).commitId, beforeApproval.commitId);
+    assert.ok(queue.getState().reviews.some((rev) => rev.id === earlyRev.id));
+    // 显式保留当前场景快照，继续验证两个批次的独立新增可正常审批。
+    const approvedEarlyDiffs = Object.fromEntries(earlyRev.fileDiffs
+        .filter((d) => d.relPath !== 'wiki/_meta/state.md').map((d) => [d.relPath, d.after]));
+    await queue.approveReview(earlyRev.id, approvedEarlyDiffs);
     await queue.approveReview(lateRev.id);
     const finalFiles = await vcs.getActiveFiles();
     const finalHero = parsePageMarkdown(finalFiles['wiki/characters/主角.md']);

@@ -198,7 +198,10 @@ export function serializePageMarkdown(page) {
     const lockedSet = new Set((fm.locked_sections || []).filter(Boolean));
     for (const s of sections) {
         if (s.locked) lockedSet.add(s.heading);
-        else lockedSet.delete(s.heading);
+    }
+    // 同名小节的锁状态可以不同。此时仅用对应标题上的标记表示锁定。
+    for (const s of sections) {
+        if (!s.locked) lockedSet.delete(s.heading);
     }
     const lockedList = Array.from(lockedSet);
 

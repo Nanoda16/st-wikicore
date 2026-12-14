@@ -17,6 +17,7 @@ import {
     inspectEventLinks,
     normalizeEventBody,
     serializeEventLinks,
+    stripLeadingEntityName,
     upsertEventLink
 } from '../engine/event-links.js';
 import {
@@ -427,12 +428,7 @@ export function extractTimelineAnnotationsFromLines(flashbacks = [], events = []
 const TIMELINE_NOISE_WORDS_RE = /(?:今天|昨天|明天|昨日|今日|次日|当时|当夜|此时|这时|随后|后来|突然|忽然|已经|正在|自己|我们|你们|他们|她们)/g;
 
 function normalizeForStrictMatch(rawLine = '', stripNames = []) {
-    let body = normalizeEventBody(rawLine);
-    const names = Array.from(new Set((stripNames || []).map((n) => String(n || '').trim()).filter((n) => n.length >= 2)))
-        .sort((a, b) => b.length - a.length);
-    for (const n of names) {
-        body = body.replaceAll(n, '');
-    }
+    const body = stripLeadingEntityName(normalizeEventBody(rawLine), stripNames);
     return body.replace(/[\s「」『』“”"《》()（）\[\]【】,，。！？!?、:：;；·\-—]/g, '').toLowerCase();
 }
 
@@ -455,7 +451,7 @@ function extractMatchBigrams(rawLine = '', stripNames = []) {
 /**
  * 将时间线梳理出的时间坐标、同步视角与过往回忆同步回写到对应人物页（严守整页锁与小节锁）：
  * 1. 优先通过 wiki/_meta/event-links.json 中的稳定事件 ID 精确命中并校验正文指纹未冲突；
- * 2. 旧档允许完整正文或去人名正文精确匹配，低置信相似仅用于统计；
+ * 2. 旧档允许完整正文或仅剥离句首主语后精确匹配，低置信相似仅用于统计；
  * 3. 同楼层注解与人物事实必须双向唯一，相同回写动作可合并。
  */
 export function syncTimelineAnnotationsToCharacters(filesMap = {}, annotations = []) {

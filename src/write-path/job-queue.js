@@ -4,6 +4,7 @@ import {
     computeFloorBoundaryAnchor,
     createFloorSpace
 } from '../engine/floors.js';
+import { LOOPS_LEDGER_PATH } from '../engine/loop-ledger.js';
 import { generateId, sha256HexSync } from '../storage/mini-vcs.js';
 import { chatCompletion } from './api-client.js';
 import { runBatchExtractionPipeline } from './extraction-runner.js';
@@ -16,7 +17,7 @@ import {
     parseAndValidateChangeset
 } from './extractor.js';
 import { mergeChangeset, purgeFloorRangeFromFiles } from './merger.js';
-import { commitVaultTransaction, threeWayMergeFile } from './vault-transaction.js';
+import { commitVaultTransaction, formatMergeConflicts, threeWayMergeFileDetailed } from './vault-transaction.js';
 import { evaluateReviewGate, runCombinedLint } from './rp-lint.js';
 import {
     executeArcCompilationPass,
@@ -38,6 +39,23 @@ export { threeWayMergeFile } from './vault-transaction.js';
 
 const QUEUE_STATE_KEY = 'compile_queue_state_v1';
 const REVIEWS_KEY = 'pending_reviews_v1';
+
+function diffFileSnapshots(beforeFiles, afterFiles) {
+    const paths = new Set([...Object.keys(beforeFiles), ...Object.keys(afterFiles)]);
+    const diffs = [];
+    for (const relPath of paths) {
+        const before = beforeFiles[relPath] ?? null;
+        const after = afterFiles[relPath] ?? null;
+        if (before === after) continue;
+        diffs.push({
+            relPath,
+            status: before === null ? 'added' : (after === null ? 'removed' : 'modified'),
+            before: before ?? '',
+            after: after ?? ''
+        });
+    }
+    return diffs;
+}
 
 export class CompileJobQueue {
     constructor({ storage, settingsStore, vcs, vaultManager, embeddingIndex = null, fetchImpl = globalThis.fetch, stContextProvider = null }) {
@@ -457,7 +475,8 @@ export class CompileJobQueue {
         // 批量跑批期间使用本地毫秒级确定性折叠，避免多角色串行重调 API 导致耗时雪崩）
         const tStep2 = typeof performance !== 'undefined' ? performance.now() : Date.now();
         this._pushLog(`[${batchId}] Step 2: 代码确定性合并与防全知校验（Step 1 用时 ${step1Sec}s）`);
-        let currentFiles = await this.vcs.readTreeFiles(head.tree);
+        const baseFiles = await this.vcs.readTreeFiles(head.tree);
+        let currentFiles = baseFiles;
 
         // 区间重编：目标区间已在 compiledThrough 之内（以前编过），先按楼层标记摘除该区间的
         // 旧事实再合并新 changeset，否则旧错事实永不消失、新旧还会重复累积。
@@ -516,16 +535,9 @@ export class CompileJobQueue {
 
         const elapsedMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
         const compiledThrough = Math.max(Number(head.compiledThrough || 0), endFloor);
+        const fileDiffs = currentFiles === baseFiles ? merged.fileDiffs : diffFileSnapshots(baseFiles, merged.nextFiles);
 
-        // 落盘前硬校验：编译期间若切换了聊天，绝不激活旧库、绝不写新聊天的 chatMetadata、绝不隐藏新聊天的楼层；
-        // 把成果安全封存至原 vault 的待审队列，切回原聊天后一键合入不浪费 API 费用。
-        const switchedContext = !this._isSameChatAndVault(targetVaultId, targetChatId);
-        if (gate.needsReview || switchedContext) {
-            // 绝不移动主库 HEAD！销毁影子实例，存入原库待审队列等待人工确认
-            staging.dispose();
-            const reasons = switchedContext
-                ? ['编译期间检测到已切换聊天，为防串库已安全封存至原聊天待审队列', ...(gate.reasons || [])]
-                : gate.reasons;
+        const queueForReview = async (reasons, { switchedContext = false, conflicts = [] } = {}) => {
             const reviewItem = {
                 id: generateId('rev'),
                 vaultId: head.vaultId,
@@ -537,24 +549,36 @@ export class CompileJobQueue {
                 source,
                 createdAt: Date.now(),
                 reasons,
+                conflicts,
                 lintReport: combinedLint,
-                fileDiffs: merged.fileDiffs,
+                fileDiffs,
                 protectedLogs: merged.protectedLogs,
                 changeset
             };
             this.reviews.unshift(reviewItem);
             await this._persist();
-            this._pushLog(`[${batchId}] ${switchedContext ? '检测到聊天已切换，已安全封存至原库待审（未改动当前聊天）' : `命中审核规则，已转入【待审队列】（${reasons[0]}）`}`);
+            this._pushLog(`[${batchId}] 已封存至原库待审队列（${reasons[0]}）`);
             this._emit('review-added');
             return {
                 queuedForReview: true,
                 switchedContext,
+                conflicted: conflicts.length > 0,
+                conflicts,
                 reviewItem,
                 lintReport: combinedLint,
                 protectedLogs: merged.protectedLogs,
                 elapsedMs,
                 summary: switchedContext ? '已切聊安全转待审' : `待人工审核：${reasons[0]}`
             };
+        };
+
+        // 切聊后将结果封存至原库待审，避免激活旧库或写入新聊天。
+        const switchedContext = !this._isSameChatAndVault(targetVaultId, targetChatId);
+        const switchedReason = '编译期间检测到已切换聊天，为防串库已安全封存至原聊天待审队列';
+        if (gate.needsReview || switchedContext) {
+            staging.dispose();
+            const reasons = switchedContext ? [switchedReason, ...gate.reasons] : gate.reasons;
+            return queueForReview(reasons, { switchedContext });
         }
 
         // 统一事务落盘：自动处理并发 HEAD 漂移三方合并、切聊防串库、原子提交与受控后置副作用
@@ -562,9 +586,10 @@ export class CompileJobQueue {
         const txRes = await commitVaultTransaction({
             vcs: this.vcs,
             baseHead: head,
-            baseFiles: currentFiles,
+            baseFiles,
             nextFiles: merged.nextFiles,
             isContextValid: () => this._isSameChatAndVault(targetVaultId, targetChatId),
+            onMergeConflict: 'abort',
             onRebased: () => {
                 this._pushLog(`[${batchId}] 检测到编译期间有手动编辑，已自动三方合并保留你的修改`);
             },
@@ -596,40 +621,12 @@ export class CompileJobQueue {
                 }
             }
         });
-        if (txRes.switchedContext || !txRes.commit) {
-            const reasons = ['编译落盘前检测到已切换聊天，为防串库已安全封存至原聊天待审队列'];
-            const reviewItem = {
-                id: generateId('rev'),
-                vaultId: head.vaultId,
-                chatId: targetChatId,
-                parentCommitId: head.commitId,
-                batchId,
-                floorRange: [startFloor, endFloor],
-                compiledThrough,
-                source,
-                createdAt: Date.now(),
-                reasons,
-                lintReport: combinedLint,
-                fileDiffs: merged.fileDiffs,
-                protectedLogs: merged.protectedLogs,
-                changeset
-            };
-            this.reviews.unshift(reviewItem);
-            await this._persist();
-            this._pushLog(`[${batchId}] 落盘前检测到聊天已切换，已安全封存至原库待审（未改动当前聊天）`);
-            this._emit('review-added');
-            return {
-                queuedForReview: true,
-                switchedContext: true,
-                reviewItem,
-                lintReport: combinedLint,
-                protectedLogs: merged.protectedLogs,
-                elapsedMs,
-                summary: '已切聊安全转待审'
-            };
+        if (txRes.conflicted) {
+            return queueForReview([`写入冲突：${formatMergeConflicts(txRes.conflicts)}`], { conflicts: txRes.conflicts });
         }
+        if (txRes.switchedContext) return queueForReview([switchedReason], { switchedContext: true });
         const commit = txRes.commit;
-        this._pushLog(`[${batchId}] 编译完成并自动入库（${elapsedMs}ms，变更 ${merged.fileDiffs.length} 个文件）`);
+        this._pushLog(`[${batchId}] 编译完成并自动入库（${elapsedMs}ms，变更 ${fileDiffs.length} 个文件）`);
         return {
             queuedForReview: false,
             commit,
@@ -643,7 +640,7 @@ export class CompileJobQueue {
     // 人工审批通过某条待审变更（支持按文件勾选与行内微调后的文件内容）
     // 安全约束：
     // 1. 强制按楼层顺序审批：同库还有更早的待审批次时拒绝合入，防止旧快照覆盖新内容
-    // 2. 合入以「当前主库」为底，按文件做三方合并（见 threeWayMergeFile），绝不整库覆盖
+    // 2. 合入以「当前主库」为底，逐文件检查三方合并，冲突时保留整个待审项
     // 3. 合入/驳回后同步更新对应批次任务状态，避免概览里永远挂着 review
     async approveReview(reviewId, approvedDiffsMap = null, { force = false } = {}) {
         const idx = this.reviews.findIndex((r) => r.id === reviewId);
@@ -665,42 +662,54 @@ export class CompileJobQueue {
         const head = await this.vcs.getHeadCommit();
         const baseFiles = head ? await this.vcs.readTreeFiles(head.tree) : {};
         const finalFiles = { ...baseFiles };
-        const conflictPaths = [];
+        const conflicts = [];
+        const mergePending = (relPath, before, incoming) => {
+            const result = threeWayMergeFileDetailed(before, baseFiles[relPath], incoming, relPath);
+            if (result.conflict || result.atomicAborted) {
+                conflicts.push({ relPath, reasons: result.reasons, lockedSections: result.lockedSections });
+            } else if (result.content == null) {
+                delete finalFiles[relPath];
+            } else {
+                finalFiles[relPath] = result.content;
+            }
+        };
+        const rejectConflicts = (details) => {
+            throw new Error(`审批合入冲突，待审项已保留：${formatMergeConflicts(details)}`);
+        };
 
+        let pendingDiffs = rev.fileDiffs || [];
+        if (!pendingDiffs.length && rev.nextFiles) {
+            // 旧版待审项只存整库快照，从基准树恢复逐文件增删。
+            const parent = rev.parentCommitId && await this.vcs.getCommit(rev.parentCommitId);
+            if (!parent?.tree) throw new Error('旧版待审项缺少原始基准，无法安全合入，请重新编译该批次');
+            const originalFiles = await this.vcs.readTreeFiles(parent.tree);
+            pendingDiffs = diffFileSnapshots(originalFiles, rev.nextFiles);
+        }
         if (approvedDiffsMap && typeof approvedDiffsMap === 'object') {
             // UI 勾选模式：approvedDiffsMap 是用户确认后的文件全文（以待审生成时为底）。
             // 仍须与当前主库按文件类型三方合并，不能直接覆盖主库里更新的版本。
-            const diffByPath = new Map((rev.fileDiffs || []).map((d) => [d.relPath, d]));
+            const diffByPath = new Map(pendingDiffs.map((d) => [d.relPath, d]));
             for (const [relPath, content] of Object.entries(approvedDiffsMap)) {
-                if (content === null) { delete finalFiles[relPath]; continue; }
                 const d = diffByPath.get(relPath);
-                const merged = d ? threeWayMergeFile(d.before, baseFiles[relPath], content, relPath) : content;
-                if (d && baseFiles[relPath] !== undefined && baseFiles[relPath] !== d.before && merged !== content) conflictPaths.push(relPath);
-                finalFiles[relPath] = merged;
+                const before = d ? (d.status === 'added' ? undefined : d.before) : baseFiles[relPath];
+                mergePending(relPath, before, d?.status === 'removed' && content === '' ? null : content);
             }
-        } else if (Array.isArray(rev.fileDiffs) && rev.fileDiffs.length) {
-            for (const d of rev.fileDiffs) {
-                const merged = threeWayMergeFile(d.before, baseFiles[d.relPath], d.after, d.relPath);
-                if (baseFiles[d.relPath] !== undefined && baseFiles[d.relPath] !== d.before && merged !== d.after) conflictPaths.push(d.relPath);
-                if (merged === undefined) delete finalFiles[d.relPath];
-                else finalFiles[d.relPath] = merged;
-            }
-        } else if (rev.nextFiles) {
-            // 旧版待审项（存有整库快照）：逐文件类型感知三方合并兜底，避免整库 Object.assign 覆盖
-            for (const [relPath, content] of Object.entries(rev.nextFiles)) {
-                if (baseFiles[relPath] === content) continue;
-                finalFiles[relPath] = threeWayMergeFile(undefined, baseFiles[relPath], content, relPath);
+        } else {
+            for (const d of pendingDiffs) {
+                mergePending(d.relPath, d.status === 'added' ? undefined : d.before, d.status === 'removed' ? null : d.after);
             }
         }
-
-        if (conflictPaths.length) {
-            this._pushLog(`[${rev.batchId}] 有 ${conflictPaths.length} 个文件与当前主库有分叉，已按小节/账本结构并集合入：${conflictPaths.join('、')}`);
-        }
+        if (conflicts.length) rejectConflicts(conflicts);
 
         const nextCompiled = Math.max(Number(head?.compiledThrough || 0), Number(rev.compiledThrough || 0));
         const headOffset = Number(head?.floorOffset || 0);
-        // 若用户在待审页手动改过角色页或取消勾选了 loops.json，强制以最终 Markdown 协调账本
-        const hasManualMarkdownEdit = Boolean(approvedDiffsMap && typeof approvedDiffsMap === 'object');
+        // 审批时实际修改了 Markdown 一侧，或取消勾选了账本时，以最终 Markdown 协调账本。
+        const preferMarkdown = approvedDiffsMap && pendingDiffs.some(({ relPath, after }) => {
+            if (relPath === LOOPS_LEDGER_PATH) return !Object.hasOwn(approvedDiffsMap, relPath);
+            const projectsLoops = relPath === 'wiki/_meta/foreshadowing.md'
+                || (relPath.startsWith('wiki/characters/') && relPath.endsWith('.md') && !relPath.endsWith('-archive.md'));
+            return projectsLoops && approvedDiffsMap[relPath] !== after;
+        });
         const curMsgs = typeof this._messageProvider === 'function' ? this._messageProvider() : [];
         const boundaryAnchor = computeFloorBoundaryAnchor(curMsgs, nextCompiled, headOffset) || head?.boundaryAnchor || null;
         const txRes = await commitVaultTransaction({
@@ -708,11 +717,13 @@ export class CompileJobQueue {
             baseHead: head,
             baseFiles,
             nextFiles: finalFiles,
+            onMergeConflict: 'abort',
+            isContextValid: () => this._isSameChatAndVault(rev.vaultId || head?.vaultId, rev.chatId || head?.chatId),
             reconcileLedger: {
                 enabled: true,
                 removedPromiseMode: 'delete',
                 currentFloor: nextCompiled,
-                forceMarkdownPriority: hasManualMarkdownEdit,
+                forceMarkdownPriority: preferMarkdown,
                 onCorrupt: 'preserve'
             },
             commitMeta: {
@@ -729,12 +740,14 @@ export class CompileJobQueue {
                 activate: true
             }
         });
+        if (txRes.conflicted) rejectConflicts(txRes.conflicts);
+        if (!txRes.committed) throw new Error('审批落盘前聊天已切换，待审项已保留');
         const commit = txRes.commit;
         if (txRes.ledgerCorruptProtected && txRes.ledgerWarning) {
             this._pushLog(`[${rev.batchId}] ${txRes.ledgerWarning}`);
         }
 
-        this.reviews.splice(idx, 1);
+        this.reviews = this.reviews.filter((review) => review.id !== reviewId);
         const job = this.jobs.find((j) => j.batchId === rev.batchId && j.status === 'review');
         if (job) { job.status = 'done'; job.summary = `已审批合入 ${rev.batchId}`; }
         await this._persist();

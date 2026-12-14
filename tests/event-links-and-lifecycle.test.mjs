@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { EVENT_LINKS_PATH, computeEventFingerprint, inspectEventLinks } from '../src/engine/event-links.js';
+import {
+    EVENT_LINKS_PATH, computeEventFingerprint, findEventLinkByTimelineLine, inspectEventLinks, stripLeadingEntityName
+} from '../src/engine/event-links.js';
 import { parsePageMarkdown, parseSectionBullets } from '../src/engine/markdown-ast.js';
 import { syncTimelineAnnotationsToCharacters } from '../src/write-path/arc-compiler.js';
 import { buildEntityBriefTable, parseAndValidateChangeset } from '../src/write-path/extractor.js';
@@ -9,6 +11,41 @@ import {
     findBestMatchingBulletIndex, mergeChangeset, mergeEntityPages, purgeFloorRangeFromFiles, renameEntityPage, revealSecretInPage
 } from '../src/write-path/merger.js';
 import { renderPageForInjection } from '../src/read-path/view-renderer.js';
+
+test('写入安全：时间线仅剥离句首主语并保留句中的人物名称', () => {
+    const relPath = 'wiki/characters/小林.md';
+    const body = '小林答应帮助白舟';
+    const files = { [relPath]: '---\ntitle: 小林\ncategory: character\n---\n## 已知事实\n- [F12] ' + body };
+    const event = {
+        id: 'evt_0012_fictional_promise', floor: 12, summary: body,
+        fingerprint: computeEventFingerprint(body), actors: ['小林'], witnesses: ['白舟'],
+        targets: [{ relPath, fingerprint: computeEventFingerprint(body) }]
+    };
+    const index = { events: [event] };
+    assert.equal(stripLeadingEntityName('  「小林澜：小林答应帮助白舟', ['小林', '小林澜']), '小林答应帮助白舟');
+    assert.equal(stripLeadingEntityName('林中漫步遇到旧友', ['林']), '林中漫步遇到旧友');
+    for (const [line, matches] of [
+        [body, true],
+        ['答应帮助白舟', true],
+        ['小林，答应帮助白舟', true],
+        ['答应小林帮助白舟', false],
+        ['白舟答应帮助白舟', false],
+        ['小林答应帮助', false]
+    ]) {
+        assert.equal(findEventLinkByTimelineLine(index, 12, '[F12] ' + line)?.id, matches ? event.id : undefined);
+        for (const pages of [files, { ...files, [EVENT_LINKS_PATH]: JSON.stringify(index) }]) {
+            const result = syncTimelineAnnotationsToCharacters(pages, [
+                { floor: 12, kind: 'flashback', time: '初晴', sourceLine: '[F12] ' + line }
+            ]);
+            assert.equal(result.movedFlashbacks, Number(matches), line);
+            if (matches) assert.match(result.updatedFiles[relPath], /过往历程[\s\S]*小林答应帮助白舟/);
+            else assert.deepEqual(result.updatedFiles, {});
+        }
+    }
+    const samePredicate = { ...event, id: 'evt_0012_fictional_other', summary: '纱屿芜答应帮助白舟',
+        fingerprint: computeEventFingerprint('纱屿芜答应帮助白舟'), actors: ['纱屿芜'] };
+    assert.equal(findEventLinkByTimelineLine({ events: [event, samePredicate] }, 12, '答应帮助白舟'), null);
+});
 
 test('正向回归（原 known-defects）：同楼层无关回忆与平行视角绝不误移或误标现实事实', () => {
     const md = '---\ncategory: character\ntitle: 小林\n---\n## 已知事实\n- [F12] 小林今天在车站购买车票。';

@@ -30,11 +30,23 @@ export function normalizeEventBody(rawLine = '') {
     return s.replace(/\s+/g, ' ').trim();
 }
 
+/** 按最长正名或别名剥离一次句首主语（忽略单字别名以防误切普通句首），保留正文中的其余人名。 */
+export function stripLeadingEntityName(body = '', names = []) {
+    const text = String(body ?? '');
+    const start = text.replace(/^[\s"'“”‘’「」『』]+/, '');
+    const name = names.map((value) => String(value ?? '').trim()).filter((value) => value.length >= 2)
+        .sort((a, b) => b.length - a.length)
+        .find((candidate) => start.startsWith(candidate));
+    return name ? start.slice(name.length).replace(/^[\s:：,，、]+/, '') : text;
+}
+
+function canonicalizeEventBody(body) {
+    return body.replace(/[\s「」『』“”"《》()（）\[\]【】,，。！？!?、:：;；·\-—]/g, '').toLowerCase();
+}
+
 /** 计算事件纯净正文指纹（忽略标点、书名号与空白差异）。 */
 export function computeEventFingerprint(rawLine = '') {
-    const body = normalizeEventBody(rawLine)
-        .replace(/[\s「」『』“”"《》()（）\[\]【】,，。！？!?、:：;；·\-—]/g, '')
-        .toLowerCase();
+    const body = canonicalizeEventBody(normalizeEventBody(rawLine));
     return body ? fnv1a8(body) : '';
 }
 
@@ -185,18 +197,18 @@ export function findEventLinkByTimelineLine(index, floor, sourceLine) {
     if (!fl || !fp) return null;
     const sameFloor = index.events.filter((e) => e.floor === fl);
     if (sameFloor.length === 0) return null;
-    const exact = sameFloor.find((e) => e.fingerprint === fp);
-    if (exact) return exact;
+    const exact = sameFloor.filter((e) => e.fingerprint === fp);
+    if (exact.length) return exact.length === 1 ? exact[0] : null;
     // 兼容仅省略事件主语正名的精确匹配（且必须唯一）
     const cleanLine = normalizeEventBody(sourceLine);
+    const lineBody = canonicalizeEventBody(cleanLine);
     const matchedByStrip = sameFloor.filter((e) => {
-        for (const name of [...(e.actors || []), ...(e.witnesses || [])]) {
-            if (!name || name.length < 2) continue;
-            const strippedEvent = e.summary.replace(name, '').replace(/\s+/g, ' ').trim();
-            const strippedLine = cleanLine.replace(name, '').replace(/\s+/g, ' ').trim();
-            if (strippedEvent && strippedEvent === strippedLine) return true;
-        }
-        return false;
+        const names = [...(e.actors || []), ...(e.witnesses || [])];
+        const summary = normalizeEventBody(e.summary);
+        const eventBody = canonicalizeEventBody(summary);
+        // 只允许一侧省略主语。两句分别写明不同的人时不能合为同一事件。
+        return (lineBody && canonicalizeEventBody(stripLeadingEntityName(summary, names)) === lineBody)
+            || (eventBody && canonicalizeEventBody(stripLeadingEntityName(cleanLine, names)) === eventBody);
     });
     return matchedByStrip.length === 1 ? matchedByStrip[0] : null;
 }

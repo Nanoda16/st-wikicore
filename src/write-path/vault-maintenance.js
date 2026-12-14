@@ -14,7 +14,7 @@ import {
     inspectLedger,
     loadOrBootstrapLedger
 } from '../engine/loop-ledger.js';
-import { commitVaultTransaction } from './vault-transaction.js';
+import { commitVaultTransaction, formatMergeConflicts } from './vault-transaction.js';
 import { parsePageMarkdown, parseSectionBullets } from '../engine/markdown-ast.js';
 import { chatCompletion } from './api-client.js';
 import {
@@ -78,7 +78,7 @@ export async function runExclusiveVaultTask(queue, initialLabel, { allowNested =
 }
 
 /** 统一维护任务提交与后置同步辅助：复用 commitVaultTransaction 保证切聊防串库与后置钩子一致。 */
-async function commitMaintenancePass(queue, {
+async function commitMaintenanceChanges(queue, {
     baseHead,
     baseFiles = null,
     nextFiles,
@@ -93,13 +93,14 @@ async function commitMaintenancePass(queue, {
     const checkCtx = typeof isStillSameContext === 'function'
         ? isStillSameContext
         : () => queue._isSameChatAndVault(targetVaultId || baseHead?.vaultId, targetChatId || baseHead?.chatId || '');
-    return await commitVaultTransaction({
+    const tx = await commitVaultTransaction({
         vcs: queue.vcs,
         baseHead,
         baseFiles,
         nextFiles,
         isContextValid: checkCtx,
         reconcileLedger,
+        onMergeConflict: 'abort',
         commitMeta: {
             vaultId: baseHead.vaultId,
             parentId: baseHead.commitId,
@@ -121,6 +122,11 @@ async function commitMaintenancePass(queue, {
             }
         }
     });
+    if (tx.conflicted) {
+        queue._pushLog(`[${label}] 提交因写入冲突中止：${formatMergeConflicts(tx.conflicts)}`);
+        return { committed: false, conflicted: true, conflicts: tx.conflicts };
+    }
+    return tx;
 }
 
 // ==================== 1. 宿主楼层自动隐藏与回滚恢复协调 ====================
@@ -225,7 +231,7 @@ export async function executeCompactionPass(queue, { budgets = {}, allowNested =
             queue._pushLog('预算整理：没有页面超预算，未做任何变更');
             return { report, commit: null };
         }
-        const tx = await commitMaintenancePass(queue, {
+        const tx = await commitMaintenanceChanges(queue, {
             baseHead: head,
             nextFiles,
             commitMeta: {
@@ -240,6 +246,7 @@ export async function executeCompactionPass(queue, { budgets = {}, allowNested =
             targetChatId,
             isStillSameContext
         });
+        if (tx.conflicted) return { ...tx, report: [], commit: null };
         if (tx.switchedContext) {
             queue._pushLog('预算整理取消：检测到聊天已切换，跳过落盘以防串库');
             return { report: [], commit: null, switchedContext: true };
@@ -268,7 +275,7 @@ export async function executeMergeArchivesPass(queue, { allowNested = false } = 
             return { report, commit: null };
         }
         const totalRestored = report.reduce((acc, r) => acc + r.restored, 0);
-        const tx = await commitMaintenancePass(queue, {
+        const tx = await commitMaintenanceChanges(queue, {
             baseHead: head,
             nextFiles,
             commitMeta: {
@@ -283,6 +290,7 @@ export async function executeMergeArchivesPass(queue, { allowNested = false } = 
             targetChatId,
             isStillSameContext
         });
+        if (tx.conflicted) return { ...tx, report: [], commit: null };
         if (tx.switchedContext) {
             queue._pushLog('归档合并取消：检测到聊天已切换，跳过落盘以防串库');
             return { report: [], commit: null, switchedContext: true };
@@ -411,7 +419,7 @@ export async function executeArcCompilationPass(queue, { episodesPerArc = null, 
             }
         }
 
-        const tx = await commitMaintenancePass(queue, {
+        const tx = await commitMaintenanceChanges(queue, {
             baseHead: head,
             nextFiles,
             commitMeta: {
@@ -426,6 +434,7 @@ export async function executeArcCompilationPass(queue, { episodesPerArc = null, 
             targetChatId,
             isStillSameContext
         });
+        if (tx.conflicted) return { ...tx, report: [], commit: null, plan };
         if (tx.switchedContext) {
             queue._pushLog('[整卷归档] 落盘前检测到聊天已切换，跳过提交以防串库');
             return { report: [], commit: null, plan, switchedContext: true };
@@ -541,7 +550,7 @@ export async function executeProfileSynthesisPass(queue, {
             return { report, commit: null };
         }
         // 保留既有置顶与休眠标记，防止画像模型简化文本时静默取消置顶或唤醒休眠约定；原账本损坏时自动保护
-        const tx = await commitMaintenancePass(queue, {
+        const tx = await commitMaintenanceChanges(queue, {
             baseHead: head,
             baseFiles: files,
             nextFiles,
@@ -564,6 +573,7 @@ export async function executeProfileSynthesisPass(queue, {
             targetChatId,
             isStillSameContext
         });
+        if (tx.conflicted) return { ...tx, report: [], commit: null };
         if (tx.switchedContext) {
             queue._pushLog('[画像综合] 落盘前检测到聊天已切换，跳过提交以防串库');
             return { report: [], commit: null, switchedContext: true };
@@ -768,7 +778,7 @@ export async function executeTimelineOrganizePass(queue, {
         const charSummaryPart = charSync.updatedCharacters > 0
             ? ` · 回写 ${charSync.updatedCharacters} 位角色（补标 ${charSync.taggedFacts} 条 / 移入回忆 ${charSync.movedFlashbacks} 条${skipSuffix}）`
             : (skipSuffix ? `（${skipNotes.join(' / ')}）` : '');
-        const tx = await commitMaintenancePass(queue, {
+        const tx = await commitMaintenanceChanges(queue, {
             baseHead: head,
             nextFiles,
             commitMeta: {
@@ -783,6 +793,7 @@ export async function executeTimelineOrganizePass(queue, {
             targetChatId,
             isStillSameContext
         });
+        if (tx.conflicted) return { ...tx, changed: false, commit: null };
         if (tx.switchedContext) {
             queue._pushLog(`[${taskPrefix}] 落盘前检测到聊天已切换，跳过提交以防串库`);
             return { changed: false, commit: null, switchedContext: true };

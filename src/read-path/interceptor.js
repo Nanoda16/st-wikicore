@@ -22,7 +22,7 @@ import {
     estimateTokens,
     isRetrospectiveQuery,
     parseActiveCastFromState,
-    renderPageForInjection,
+    preparePageForInjection,
     resolveCharacterTierConfig
 } from './view-renderer.js';
 
@@ -521,14 +521,11 @@ export class ReadPipeline {
                 : await this.vcs.readTreeFiles(head.tree))
             : {};
 
-        // 跨角色卡片事实去重集合：同时召回多位同行角色时，同一条事实只在首位角色卡片注入一次，
-        // 后续角色自动把 maxFacts 名额留给自己的独有事件，避免重复消耗 Token。
-        const injectedFactKeys = new Set();
-        const recallBudgetTotal = Math.max(200, Number(inj.recallBudget ?? 6000));
+        const recallBudgetTotal = Math.max(0, Math.floor(Number(inj.recallBudget ?? 6000) || 0));
         const source = inspectLedger(loopsJson);
         const hasLoopsLedger = source.status === 'valid';
         if (source.status === 'corrupt') onFilter('待办账本损坏，改用人物约定和伏笔页，不覆盖原账本');
-        const renderOneCandidate = (cand, { maxTokenBudget = 0, dedupSet = injectedFactKeys } = {}) => {
+        const recalledEntries = ordered.map(cand => {
             const rawMd = selectedFiles[cand.relPath] || '';
             const archiveRel = !characterStateOnly && cand.category === 'character' && cand.relPath.endsWith('.md')
                 ? cand.relPath.replace(/\.md$/, '-archive.md')
@@ -539,8 +536,7 @@ export class ReadPipeline {
             const tokenBudgetOverride = (!characterStateOnly && cand.category === 'character' && isDirectFocus && retrospectiveQuery)
                 ? Math.max(baseCharBudget, Math.min(Math.round(recallBudgetTotal * 0.7), Math.max(baseCharBudget, 4200)))
                 : 0;
-            const metaOut = {};
-            const renderedText = renderPageForInjection(rawMd, {
+            const page = preparePageForInjection(rawMd, {
                 secretMode: inj.secretMode || 'gm',
                 maxFactsPerCharacter: Number(inj.maxFactsPerCharacter ?? 8),
                 characterTiers: inj.characterTiers,
@@ -549,88 +545,13 @@ export class ReadPipeline {
                 factQuery: combinedQuery,
                 focusNames,
                 archiveMarkdown: archiveMd,
-                excludeFactKeys: dedupSet,
                 onFilter,
                 skipHistorySections: characterStateOnly,
                 skipRedundantPromises: characterStateOnly && hasLoopsLedger,
-                tokenBudgetOverride,
-                maxTokenBudget,
-                metaOut
+                tokenBudgetOverride
             });
-            const charBudgetTruncated = metaOut.trimmedBy === 'hard_truncate' || renderedText.endsWith('…（已按预算截断）');
-            const effectiveBudget = metaOut.effectiveTokenBudget || tokenBudgetOverride || cand.charTokenBudget || 0;
-            const usedFairShare = Boolean(maxTokenBudget > 0 && effectiveBudget === maxTokenBudget && (!cand.charTokenBudget || maxTokenBudget < (tokenBudgetOverride || cand.charTokenBudget)));
-            return {
-                ...cand,
-                charTokenBudget: effectiveBudget || cand.charTokenBudget,
-                configuredCharBudget: tokenBudgetOverride || cand.charTokenBudget || 0,
-                rawTokens: metaOut.rawTokens || estimateTokens(renderedText),
-                trimmedBy: metaOut.trimmedBy || (charBudgetTruncated ? 'hard_truncate' : 'none'),
-                prunedSections: metaOut.prunedSections || [],
-                budgetCapReason: metaOut.trimmedBy && metaOut.trimmedBy !== 'none'
-                    ? (usedFairShare ? 'fair_share' : 'tier_budget')
-                    : '',
-                charBudgetTruncated,
-                renderedText
-            };
-        };
-
-        // 第一遍：先按用户自己设置的单页预算完整渲染（总预算宽裕时绝不额外压低单页上限）
-        let recalledEntries = ordered.map((cand) => renderOneCandidate(cand, { maxTokenBudget: 0, dedupSet: injectedFactKeys }));
-        const initialSumTokens = recalledEntries.reduce((acc, e) => acc + estimateTokens(e.renderedText), 0);
-
-        // 第二遍：仅当全部入选页面合计确实会吃爆动态召回总预算（且多页并存）时，才按权重为超份额胖页分配公平预算并走智能瘦身，
-        // 确保全部入选页面与「未了之事 / 原话引文」总和稳稳落在 recallBudget 内，避免末页落入尾部硬截断或被整体丢弃。
-        if (ordered.length >= 2 && initialSumTokens + 450 > recallBudgetTotal) {
-            const reserveForMeta = Math.min(450, Math.floor(recallBudgetTotal * 0.12));
-            const availForPages = Math.max(600, recallBudgetTotal - reserveForMeta);
-            const weights = ordered.map((c) => {
-                const isDirect = directHitIds.has(c.pageId);
-                if (c.category === 'character' && isDirect && retrospectiveQuery) return 2.5;
-                if (c.priorityTier === 1) return 2.0;
-                if (c.priorityTier === 2) return 1.25;
-                if (c.priorityTier === 3) return 0.75;
-                return 0.55;
-            });
-            const totalWeight = weights.reduce((a, b) => a + b, 0) || 1;
-            // 把本身就很短、用不满份额的页面余量让渡给真正需要空间的胖页
-            const rawNeeds = recalledEntries.map((e) => estimateTokens(e.renderedText));
-            const caps = ordered.map((c, idx) => {
-                const baseCharBudget = c.charTokenBudget || 1600;
-                const share = Math.max(500, Math.floor((availForPages * weights[idx]) / totalWeight));
-                return Math.min(baseCharBudget, share);
-            });
-            let surplus = 0;
-            const hungryIdx = [];
-            for (let i = 0; i < ordered.length; i++) {
-                if (rawNeeds[i] < caps[i]) {
-                    surplus += (caps[i] - rawNeeds[i]);
-                } else {
-                    hungryIdx.push(i);
-                }
-            }
-            if (surplus > 80 && hungryIdx.length > 0) {
-                const bonusEach = Math.floor(surplus / hungryIdx.length);
-                for (const i of hungryIdx) {
-                    const baseCharBudget = ordered[i].charTokenBudget || 1600;
-                    caps[i] = Math.min(baseCharBudget, caps[i] + bonusEach);
-                }
-            }
-
-            const rerunDedup = new Set();
-            recalledEntries = ordered.map((cand, idx) => {
-                const isDirectFocus = directHitIds.has(cand.pageId);
-                const isRetroFocus = cand.category === 'character' && isDirectFocus && retrospectiveQuery;
-                if (isRetroFocus) {
-                    return renderOneCandidate(cand, { maxTokenBudget: 0, dedupSet: rerunDedup });
-                }
-                const cap = caps[idx];
-                if (rawNeeds[idx] <= cap) {
-                    return renderOneCandidate(cand, { maxTokenBudget: 0, dedupSet: rerunDedup });
-                }
-                return renderOneCandidate(cand, { maxTokenBudget: cap, dedupSet: rerunDedup });
-            });
-        }
+            return { ...cand, page, retroFocus: Boolean(tokenBudgetOverride) };
+        });
 
         // 路 4：未了之事通道（优先走统一状态账本 loops.json，含年龄标尺与近期已完结反向提醒；无账本时回退 foreshadowing.md）
         if (hasLoopsLedger) {
@@ -654,7 +575,8 @@ export class ReadPipeline {
                         priorityTier: 2,
                         reasons: ['未回收伏笔/约定'],
                         score: 0,
-                        renderedText: `### 未了之事（尚未回收的伏笔与约定）\n${openItems.map((it) => `- ${formatLoopInjectionLine(it, currentFloor)}`).join('\n')}`
+                        header: '### 未了之事（尚未回收的伏笔与约定）',
+                        lines: openItems.map(it => '- ' + formatLoopInjectionLine(it, currentFloor))
                     });
                 }
                 if (recentClosedItems.length > 0) {
@@ -666,7 +588,8 @@ export class ReadPipeline {
                         priorityTier: 2,
                         reasons: ['防重提反向记忆'],
                         score: 0,
-                        renderedText: `### 近期已完结事项（以下约定/伏笔已履行或作废，切勿再作为未完成待办重提）\n${recentClosedItems.map((it) => `- ${formatRecentClosedInjectionLine(it)}`).join('\n')}`
+                        header: '### 近期已完结事项（以下约定/伏笔已履行或作废，切勿再作为未完成待办重提）',
+                        lines: recentClosedItems.map(it => '- ' + formatRecentClosedInjectionLine(it))
                     });
                 }
             } catch { /* 账本解析失败不阻断注入 */ }
@@ -695,7 +618,8 @@ export class ReadPipeline {
                             priorityTier: 2,
                             reasons: ['未回收伏笔/约定'],
                             score: 0,
-                            renderedText: `### 未了之事（尚未回收的伏笔与约定）\n${pickedLoops.map((l) => `- ${l}`).join('\n')}`
+                            header: '### 未了之事（尚未回收的伏笔与约定）',
+                            lines: pickedLoops.map(l => '- ' + l)
                         });
                     }
                 }
@@ -704,13 +628,17 @@ export class ReadPipeline {
 
         // 路 5：本地原文证据穿透（仅在用户显式点明楼层号、追问字面原话口令金额，或后续由决策模型指定合法锚点时按需读单文件）
         const explicitFloors = detectExplicitFloorRequests(userQuery, 2);
-        const visibleFactFloors = new Set();
-        for (const entry of recalledEntries) {
-            for (const m of String(entry.renderedText || '').matchAll(/\[F0*(\d+)\]/gi)) {
-                const n = Number(m[1]);
-                if (n > 0) visibleFactFloors.add(n);
+        // 仅读取通过可见性策略的候选正文，不为寻找楼层锚点提前渲染整页。
+        function* visibleLines(entry) {
+            if (!entry.page) {
+                yield* entry.lines || [];
+                return;
+            }
+            for (const section of entry.page.sections) {
+                for (const item of section.items) yield item.content;
             }
         }
+        const visibleFactFloors = new Set();
         const autoEvidenceFloors = Array.from(new Set([...explicitFloors, ...decisionRawFloors])).slice(0, 2);
         if (autoEvidenceFloors.length === 0 && hasVerbatimEvidenceIntent(userQuery)) {
             // 从本轮已经过 POV 过滤并选入的 Wiki 事实中，取与本轮提问关键词重合最高的 1 个楼层锚点
@@ -721,7 +649,7 @@ export class ReadPipeline {
             let bestFloor = 0;
             let bestScore = 0;
             for (const entry of recalledEntries) {
-                for (const line of String(entry.renderedText || '').split('\n')) {
+                for (const line of visibleLines(entry)) {
                     const fm = line.match(/\[F0*(\d+)\]/i);
                     if (!fm) continue;
                     const fl = Number(fm[1]);
@@ -743,6 +671,15 @@ export class ReadPipeline {
 
         let evidenceInfo = { requestedFloors: [], quotes: [], blocked: [], totalTokens: 0 };
         if (autoEvidenceFloors.length > 0 && head?.tree && typeof this.vcs.readTreePaths === 'function') {
+            if (inj.secretMode === 'pov') {
+                for (const entry of recalledEntries) {
+                    for (const line of visibleLines(entry)) {
+                        for (const m of line.matchAll(/\[F0*(\d+)\]/gi)) {
+                            if (Number(m[1]) > 0) visibleFactFloors.add(Number(m[1]));
+                        }
+                    }
+                }
+            }
             evidenceInfo = await loadFloorEvidenceQuotes({
                 requestedFloors: autoEvidenceFloors,
                 tree: head.tree,
@@ -765,6 +702,7 @@ export class ReadPipeline {
                     priorityTier: 2,
                     reasons: ['本地原文引文查证'],
                     score: 1.0,
+                    requiredFloors: inj.secretMode === 'pov' ? evidenceInfo.quotes.map(q => q.floor) : [],
                     renderedText: evidenceInfo.renderedText
                 });
             }
@@ -778,6 +716,10 @@ export class ReadPipeline {
             onFilter
         });
 
+        if (evidenceInfo.quotes.length && !assembled.includedEntries.some(e => e.category === '_evidence')) {
+            evidenceInfo.blocked.push(...evidenceInfo.quotes.map(q => ({ floor: q.floor, reason: '原文或其可见性依据未能进入预算' })));
+            evidenceInfo = { ...evidenceInfo, quotes: [], renderedText: '', totalTokens: 0 };
+        }
         const elapsedMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
 
         for (const block of evidenceInfo.blocked || []) onFilter(block.reason);

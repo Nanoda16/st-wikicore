@@ -245,16 +245,16 @@ export function createInjectionTab(app) {
             const droppedNames = droppedHits.map((d) => `${d.title}(${d.tokens}t)`).join('、');
             const clipNames = recallTruncHits.map((h) => `${h.title}(截为${h.tokens}t)`).join('、');
             const detail = [
-                clipNames ? `末页被截断：${clipNames}` : '',
+                clipNames ? `超长内容已截短：${clipNames}` : '',
                 droppedNames ? `未装下被丢弃：${droppedNames}` : ''
             ].filter(Boolean).join('；');
             trimNoticeLines.push(`动态召回触及总预算上限 ${effectiveRecallBudget} tok${detail ? `（${detail}）` : ''}，可在下方高级预算调大「动态召回预算」。`);
         }
         if (smartPrunedHits.length > 0) {
-            trimNoticeLines.push(`已智能瘦身（完整保留核心设定、当前状态与未兑现约定）：${smartPrunedHits.map(formatTrimDetail).join('；')}。`);
+            trimNoticeLines.push(`已按预算精简条目：${smartPrunedHits.map(formatTrimDetail).join('；')}。`);
         }
         if (hardTruncHits.length > 0) {
-            trimNoticeLines.push(`触及尾部硬截断：${hardTruncHits.map(formatTrimDetail).join('；')}。`);
+            trimNoticeLines.push(`单条内容超长，已截短：${hardTruncHits.map(formatTrimDetail).join('；')}。`);
         }
         const isAlreadyMaxPreset = effectiveRecallBudget >= 64000;
         const trimAdvice = isAlreadyMaxPreset
@@ -263,7 +263,7 @@ export function createInjectionTab(app) {
 
         const renderHitBadge = (h) => {
             if (h.truncatedBy === 'recallBudget') return ' <span class="wc-tag wc-tag-danger">总预算截断</span>';
-            if (h.trimmedBy === 'hard_truncate' || h.charBudgetTruncated) return ' <span class="wc-tag wc-tag-danger">尾部截断</span>';
+            if (h.trimmedBy === 'hard_truncate' || h.charBudgetTruncated) return ' <span class="wc-tag wc-tag-danger">单条截短</span>';
             if (h.trimmedBy === 'smart_prune' || h.truncatedBy === 'charSmartPrune') return ' <span class="wc-tag wc-tag-warn">智能瘦身</span>';
             return '';
         };

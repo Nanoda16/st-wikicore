@@ -4,22 +4,8 @@ import { sectionReason, povReason } from '../engine/injection-policy.js';
 import { parsePageMarkdown, parseSectionBullets } from '../engine/markdown-ast.js';
 import { normalizePageId } from '../engine/vault-manager.js';
 
-// 快速准确的混合中英文 Token 估算器（无需在前端加载 tiktoken 大词表）
-export function estimateTokens(text) {
-    const s = String(text || '');
-    if (!s) return 0;
-    let cjk = 0;
-    let other = 0;
-    for (let i = 0; i < s.length; i++) {
-        const code = s.charCodeAt(i);
-        if ((code >= 0x4e00 && code <= 0x9fff) || (code >= 0x3400 && code <= 0x4dbf) || (code >= 0x3000 && code <= 0x303f)) {
-            cjk++;
-        } else {
-            other++;
-        }
-    }
-    return Math.ceil(cjk * 0.72 + other * 0.28);
-}
+import { estimateTokens, units, planRecall } from './recall-budget.js';
+export { estimateTokens };
 
 export function truncateByTokens(text, maxTokens) {
     const s = String(text || '');
@@ -91,7 +77,7 @@ export function stripCiteSuffix(bullet) {
 export function normalizeFactDedupKey(bullet) {
     const clean = stripCiteSuffix(bullet).replace(/\s+/g, '').trim();
     if (!clean) return '';
-    return clean.slice(0, 48);
+    return clean;
 }
 
 const QUERY_STOP_GRAMS = new Set([
@@ -182,6 +168,7 @@ export function selectFactsForInjection(bullets, {
     selfNames = [],
     archiveBullets = [],
     excludeFactKeys = null,
+    onReserve = null,
     allowRetrospectiveExpand = true
 } = {}) {
     const isExcluded = (b) => {
@@ -191,8 +178,7 @@ export function selectFactsForInjection(bullets, {
     };
     const rawMain = Array.isArray(bullets) ? bullets : [];
     const rawArc = Array.isArray(archiveBullets) ? archiveBullets : [];
-    const filteredMain = rawMain.filter((b) => !isExcluded(b));
-    const mainList = filteredMain.length > 0 ? filteredMain : rawMain.slice(-Math.min(2, maxFacts));
+    const mainList = rawMain.filter(b => !isExcluded(b));
     const arcList = rawArc.filter((b) => !isExcluded(b));
 
     const normSet = (arr) => new Set((arr || []).map((x) => String(x || '').trim()).filter(Boolean));
@@ -368,6 +354,11 @@ export function selectFactsForInjection(bullets, {
             .slice(0, Math.max(0, mainBudget - reservedSet.size))
     ].sort((a, b) => a.idx - b.idx);
 
+    if (onReserve) {
+        const chosen = new Set(mainPicked.map(x => x.idx));
+        onReserve(() => mainScored.filter(x => !chosen.has(x.idx))
+            .sort((a, b) => b.score - a.score || b.idx - a.idx).map(x => x.b));
+    }
     const seen = new Set();
     const out = [];
     for (const x of [...arcPicked.sort((a, b) => a.idx - b.idx).map((i) => i.b), ...mainPicked.map((i) => i.b)]) {
@@ -378,7 +369,7 @@ export function selectFactsForInjection(bullets, {
 
 function classifyPrunableOrder(heading = '') {
     const h = String(heading || '').trim();
-    // 铁板核心保底小节：仅核心设定与当前状态永不瘦身（合计约 300~450 tok）
+    // 优先保留人物核心资料和当前状态。
     if (/^(?:核心设定|当前状态|状态|基础档案|基本信息)$/.test(h)) {
         return 0;
     }
@@ -394,15 +385,6 @@ function classifyPrunableOrder(heading = '') {
     if (/人际|关系|关联|社交/.test(h)) return 5;
     // 6. 其他一般小节
     return 6;
-}
-
-function minKeepForPrunableOrder(order) {
-    if (order === 1) return 1; // 过往历程 / 非事实记录最少保底 1 条
-    if (order === 2) return 2; // 未兑现约定最少保底 2 条
-    if (order === 3) return 2; // 认知边界 / 秘密最少保底 2 条
-    if (order === 4) return 3; // 已知事实最少保底 3 条
-    if (order === 5) return 3; // 人际关系最少保底 3 条
-    return 1;
 }
 
 function scorePruneBullet(bullet, idx, total, { queryTerms = [], focusNames = [] } = {}) {
@@ -427,17 +409,6 @@ function scorePruneBullet(bullet, idx, total, { queryTerms = [], focusNames = []
         }
     }
     return score;
-}
-
-function renderSectionBlock(block) {
-    const parts = [...block.headerLines];
-    if (Array.isArray(block.bullets)) {
-        if (block.pruneNote) parts.push(block.pruneNote);
-        for (const b of block.bullets) parts.push(`- ${b}`);
-    } else if (block.rawBody) {
-        parts.push(block.rawBody);
-    }
-    return parts.join('\n');
 }
 
 function filterPinned(markdown, category, settings, onFilter) {
@@ -467,7 +438,7 @@ function filterPinned(markdown, category, settings, onFilter) {
     return kept.join('\n\n').trim();
 }
 
-export function renderPageForInjection(markdown, {
+export function preparePageForInjection(markdown, {
     secretMode = 'gm',
     maxFactsPerCharacter = 8,
     characterTiers = null,
@@ -481,8 +452,7 @@ export function renderPageForInjection(markdown, {
     skipHistorySections = false,
     skipRedundantPromises = false,
     tokenBudgetOverride = 0,
-    maxTokenBudget = 0,
-    metaOut = null
+    maxTokenBudget = 0
 } = {}) {
     const parsed = parsePageMarkdown(markdown);
     const fm = parsed.frontmatter;
@@ -516,268 +486,85 @@ export function renderPageForInjection(markdown, {
     if (fm.aliases?.length) metaBadges.push(`别名:${fm.aliases.join('/')}`);
     if (metaBadges.length) headerBits.push(`[${metaBadges.join(' | ')}]`);
 
-    const topHeaderLines = [headerBits.join(' ')];
+    const sections = [];
     const summaryReason = povReason('summary', secretMode) || (isChar && skipHistorySections ? '共存模式跳过人物页摘要' : '');
     if (fm.summary && summaryReason) {
         onFilter?.(summaryReason);
     } else if (fm.summary) {
-        topHeaderLines.push(`> 摘要：${fm.summary}`);
+        sections.push({ heading: '摘要', prefix: '', items: [{ content: '> 摘要：' + fm.summary, priority: 70 }] });
     }
 
-    const sectionBlocks = [];
     const policy = { category: fm.category, secretMode, isPresentInScene, skipHistorySections, skipRedundantPromises };
-    for (const sec of parsed.sections) {
-        const body = (sec.content || '').trim();
+    for (const { heading, content } of parsed.sections) {
+        const body = (content || '').trim();
         if (!body) continue;
-
-        const reason = sectionReason(sec.heading, policy);
+        const reason = sectionReason(heading, policy);
         if (reason) {
             onFilter?.(reason);
             continue;
         }
 
-        // 秘密小节严格遵循 GM 伏笔模式 / 严格 POV 模式（长档多条秘密超预算时可按相关性+最新楼层智能瘦身）
-        if (sec.heading === '秘密') {
-            const secretBullets = parseSectionBullets(body).map((b) => stripCiteSuffix(b));
-            sectionBlocks.push({
-                heading: sec.heading,
-                headerLines: ['#### 秘密', '[叙事层机密：角色本人尚不知情，严禁在台词或心理中直接说破]'],
-                bullets: secretBullets.length >= 2 ? secretBullets : null,
-                origBulletCount: secretBullets.length,
-                rawBody: secretBullets.length >= 2 ? '' : stripCiteSuffix(body),
-                prunableOrder: classifyPrunableOrder('秘密')
-            });
-            continue;
-        }
-
-        // 非事实记录强标注（多条旧梦境/传言超预算时优先瘦身，保留最相关或最新条目）
-        if (sec.heading === '非事实记录') {
-            const nfBullets = parseSectionBullets(body).map((b) => stripCiteSuffix(b));
-            sectionBlocks.push({
-                heading: sec.heading,
-                headerLines: ['#### 非事实记录', '[非客观事实：梦境/臆想/谎言/传言，严禁当作真实发生过的事件引用]'],
-                bullets: nfBullets.length >= 2 ? nfBullets : null,
-                origBulletCount: nfBullets.length,
-                rawBody: nfBullets.length >= 2 ? '' : stripCiteSuffix(body),
-                prunableOrder: classifyPrunableOrder('非事实记录')
-            });
-            continue;
-        }
-
-        // 已知事实按该角色级别上限做「IDF 相关性优先 + 盘点自适应扩容 + 邻楼配对补齐 + 归档古早精准捞取 + 跨页去重 + 最近保底」挑选
-        if (isChar && sec.heading === '已知事实' && effectiveMaxFacts > 0) {
+        const order = classifyPrunableOrder(heading);
+        const core = order === 0;
+        const priority = core ? 100 : order * 10;
+        const facts = isChar && heading === '已知事实';
+        let prefix = '#### ' + heading;
+        let items, reserve, countLabel;
+        if (facts) {
             const bullets = parseSectionBullets(body);
+            const factItem = b => ({ content: '- ' + stripCiteSuffix(b), dedupKey: normalizeFactDedupKey(b), priority });
             const sliced = selectFactsForInjection(bullets, {
-                maxFacts: effectiveMaxFacts,
-                userQuery,
-                factQuery,
-                focusNames,
-                selfNames: [fm.title, ...(fm.aliases || [])],
-                archiveBullets,
-                excludeFactKeys
+                maxFacts: effectiveMaxFacts, userQuery, factQuery, focusNames,
+                selfNames: [fm.title, ...(fm.aliases || [])], archiveBullets, excludeFactKeys,
+                onReserve: load => { reserve = () => load().map(factItem); }
             });
-            if (sliced.length > 0) {
-                const totalPool = bullets.length + archiveBullets.length;
-                const hLines = ['#### 已知事实'];
-                if (totalPool > sliced.length) {
-                    hLines.push(`（全历史共 ${totalPool} 条${archiveBullets.length ? `，含归档 ${archiveBullets.length} 条` : ''}，已按相关性精选 ${sliced.length} 条）`);
-                }
-                const cleanList = [];
-                for (const b of sliced) {
-                    cleanList.push(stripCiteSuffix(b));
-                    if (excludeFactKeys instanceof Set) {
-                        const k = normalizeFactDedupKey(b);
-                        if (k) excludeFactKeys.add(k);
-                    }
-                }
-                sectionBlocks.push({
-                    heading: sec.heading,
-                    headerLines: hLines,
-                    bullets: cleanList,
-                    origBulletCount: cleanList.length,
-                    rawBody: '',
-                    prunableOrder: classifyPrunableOrder('已知事实')
-                });
+            items = sliced.map(factItem);
+            const total = bullets.length + archiveBullets.length;
+            if (total > items.length) {
+                const archive = archiveBullets.length ? '，含归档 ' + archiveBullets.length + ' 条' : '';
+                countLabel = count => '\n（全历史共 ' + total + ' 条' + archive + '，已按相关性精选 ' + count + ' 条）';
             }
-            continue;
-        }
-
-        if (isChar && sec.heading === '未兑现约定') {
-            const promiseBullets = parseSectionBullets(body).map((b) => stripCiteSuffix(b));
-            sectionBlocks.push({
-                heading: sec.heading,
-                headerLines: ['#### 未兑现约定（尚未兑现的承诺与小约定）'],
-                bullets: promiseBullets.length >= 3 ? promiseBullets : null,
-                origBulletCount: promiseBullets.length,
-                rawBody: promiseBullets.length >= 3 ? '' : body,
-                prunableOrder: classifyPrunableOrder('未兑现约定')
-            });
-            continue;
-        }
-
-        const prunableOrder = classifyPrunableOrder(sec.heading);
-        const parsedBullets = prunableOrder > 0 ? parseSectionBullets(body) : [];
-        if (prunableOrder > 0 && parsedBullets.length >= 2) {
-            const cleanBullets = parsedBullets.map((b) => stripCiteSuffix(b));
-            sectionBlocks.push({
-                heading: sec.heading,
-                headerLines: [`#### ${sec.heading}`],
-                bullets: cleanBullets,
-                origBulletCount: cleanBullets.length,
-                rawBody: '',
-                prunableOrder
-            });
         } else {
-            sectionBlocks.push({
-                heading: sec.heading,
-                headerLines: [`#### ${sec.heading}`],
-                bullets: null,
-                rawBody: stripCiteSuffix(body),
-                prunableOrder
-            });
+            // 约束随小节整体计费，不能留下没有警示的秘密或非事实记录。
+            if (heading === '秘密') prefix += '\n[叙事层机密：角色本人尚不知情，严禁在台词或心理中直接说破]';
+            if (heading === '非事实记录') prefix += '\n[非客观事实：梦境/臆想/谎言/传言，严禁当作真实发生过的事件引用]';
+            if (isChar && heading === '未兑现约定') prefix += '（尚未兑现的承诺与小约定）';
+            const bullets = core ? [] : parseSectionBullets(body);
+            const texts = bullets.length >= (heading === '未兑现约定' ? 3 : 2)
+                ? bullets.map(b => '- ' + stripCiteSuffix(b))
+                : stripCiteSuffix(body).split(/\n(?=[-*] )/).filter(Boolean);
+            items = texts.map(content => ({ content, core, priority }));
         }
+        if (items.length) sections.push({ heading, prefix, items, countLabel, reserve });
     }
 
-    const assembleAll = () => [
-        topHeaderLines.join('\n'),
-        ...sectionBlocks.map(renderSectionBlock)
-    ].filter(Boolean).join('\n').trim();
-
-    let rendered = assembleAll();
-    const rawTokens = estimateTokens(rendered);
-    let trimmedBy = 'none';
-    const prunedSections = [];
-
-    // 单页超限时：先按小节优先级智能瘦身最臃肿的历史/关系列表（保住核心设定、当前状态与未兑现约定），万不得已再走硬截断兜底
-    if (effectiveTokenBudget > 0 && rawTokens > effectiveTokenBudget) {
-        const selfSet = new Set([fm.title, ...(fm.aliases || [])].map((x) => String(x || '').trim()).filter(Boolean));
-        const queryTerms = extractWeightedTerms(String(userQuery || factQuery || '').slice(0, 400), {
-            maxTerms: 60,
-            excludeTerms: selfSet
-        });
-        const otherFocus = (focusNames || []).filter((n) => n && !selfSet.has(n));
-
-        const prunableBlocks = sectionBlocks
-            .filter((b) => b.prunableOrder > 0 && Array.isArray(b.bullets) && b.bullets.length > minKeepForPrunableOrder(b.prunableOrder))
-            .sort((a, b) => (a.prunableOrder - b.prunableOrder) || (b.bullets.length - a.bullets.length));
-
-        let currentTokens = rawTokens;
-        for (const blk of prunableBlocks) {
-            if (currentTokens <= effectiveTokenBudget) break;
-            const minKeep = minKeepForPrunableOrder(blk.prunableOrder);
-            const origCount = blk.bullets.length;
-            const scored = blk.bullets.map((text, idx) => ({
-                idx,
-                text,
-                tok: estimateTokens(`- ${text}`) + 1,
-                score: scorePruneBullet(text, idx, origCount, { queryTerms, focusNames: otherFocus })
-            }));
-            // 按得分从低到高依次淘汰，同时保护最新 1 条不被误删
-            const dropOrder = scored
-                .slice()
-                .sort((a, b) => {
-                    const aLatest = a.idx === origCount - 1 ? 1 : 0;
-                    const bLatest = b.idx === origCount - 1 ? 1 : 0;
-                    if (aLatest !== bLatest) return aLatest - bLatest;
-                    return a.score - b.score;
-                });
-
-            const droppedIdx = new Set();
-            let remainingCount = origCount;
-            // 预留约 28 tok 给智能精简提示行，避免加上提示行后微微超线而误入尾部硬截断
-            const targetTokens = Math.max(120, effectiveTokenBudget - 28);
-            for (const item of dropOrder) {
-                if (currentTokens <= targetTokens || remainingCount <= minKeep) break;
-                droppedIdx.add(item.idx);
-                currentTokens -= item.tok;
-                remainingCount--;
-            }
-
-            if (droppedIdx.size > 0) {
-                const applyDrop = () => {
-                    blk.bullets = scored.filter((it) => !droppedIdx.has(it.idx)).map((it) => it.text);
-                    blk.pruneNote = `（单页预算智能精简：保留最相关与最新 ${blk.bullets.length}/${origCount} 条）`;
-                    rendered = assembleAll();
-                    currentTokens = estimateTokens(rendered);
-                };
-                applyDrop();
-                // 精确兜底：若真实重算 token 仍微超单页上限，再顺着最低分多淘汰至满足预算或达到 minKeep
-                for (const item of dropOrder) {
-                    if (currentTokens <= effectiveTokenBudget || blk.bullets.length <= minKeep) break;
-                    if (droppedIdx.has(item.idx)) continue;
-                    droppedIdx.add(item.idx);
-                    applyDrop();
-                }
-                prunedSections.push({ heading: blk.heading, kept: blk.bullets.length, total: origCount });
-            }
-        }
-
-        if (prunedSections.length > 0) {
-            trimmedBy = 'smart_prune';
-        }
-
-        // 二阶段紧凑瘦身：若第一轮常规保底后仍超预算（例如均衡 6k 预算同时召回 5 位超胖角色，每人仅分到 ~1100 tok），
-        // 按优先级先折叠整节低优先次要小节（非事实/过往历程/旧约定/认知边界/秘密），再进一步收紧人际关系与已知事实，
-        // 把有限空间留给核心设定、当前状态与最相关条目，彻底避免落入生硬的尾部硬截断。
-        if (estimateTokens(rendered) > effectiveTokenBudget) {
-            const tightBlocks = sectionBlocks
-                .filter((b) => b.prunableOrder > 0)
-                .sort((a, b) => a.prunableOrder - b.prunableOrder);
-
-            for (const blk of tightBlocks) {
-                if (estimateTokens(rendered) <= effectiveTokenBudget) break;
-                // 梯队 1~3（非事实/过往历程/冗余旧约定/认知边界/秘密）在极紧凑预算下允许整节让位
-                if (blk.prunableOrder <= 3) {
-                    const prevTotal = blk.origBulletCount || (Array.isArray(blk.bullets) ? blk.bullets.length : 1);
-                    blk.bullets = [];
-                    blk.rawBody = '';
-                    blk.headerLines = [];
-                    blk.pruneNote = '';
-                    const existRec = prunedSections.find((p) => p.heading === blk.heading);
-                    if (existRec) existRec.kept = 0;
-                    else prunedSections.push({ heading: blk.heading, kept: 0, total: prevTotal });
-                    rendered = assembleAll();
-                    trimmedBy = 'smart_prune';
-                } else if (Array.isArray(blk.bullets) && blk.bullets.length > 1) {
-                    // 梯队 4~5（已知事实 / 人际关系）在紧凑模式下压至最少 1~2 条最相关条目
-                    const hardMin = blk.heading === '已知事实' ? 2 : 1;
-                    const origCount = blk.origBulletCount || blk.bullets.length;
-                    const scored = blk.bullets.map((text, idx) => ({
-                        idx,
-                        text,
-                        score: scorePruneBullet(text, idx, blk.bullets.length, { queryTerms, focusNames: otherFocus })
-                    }));
-                    const dropOrder = scored.slice().sort((a, b) => a.score - b.score);
-                    const dropped = new Set();
-                    for (const item of dropOrder) {
-                        if (estimateTokens(rendered) <= effectiveTokenBudget || (blk.bullets.length - dropped.size) <= hardMin) break;
-                        dropped.add(item.idx);
-                        blk.bullets = scored.filter((it) => !dropped.has(it.idx)).map((it) => it.text);
-                        blk.pruneNote = `（单页预算智能精简：保留最相关与最新 ${blk.bullets.length}/${origCount} 条）`;
-                        rendered = assembleAll();
-                    }
-                    const existRec = prunedSections.find((p) => p.heading === blk.heading);
-                    if (existRec) existRec.kept = blk.bullets.length;
-                    else prunedSections.push({ heading: blk.heading, kept: blk.bullets.length, total: origCount });
-                    trimmedBy = 'smart_prune';
-                }
-            }
-        }
-
-        if (estimateTokens(rendered) > effectiveTokenBudget) {
-            rendered = truncateByTokens(rendered, effectiveTokenBudget);
-            trimmedBy = 'hard_truncate';
+    // 只有超过份额时才计算相关性。排序只影响选择，输出保持原始小节和条目顺序。
+    function rank(candidates) {
+        const self = new Set([fm.title, ...(fm.aliases || [])].filter(Boolean));
+        const queryTerms = extractWeightedTerms(String(userQuery || factQuery || '').slice(0, 400),
+            { maxTerms: 60, excludeTerms: self });
+        const otherFocus = focusNames.filter(n => n && !self.has(n));
+        for (const item of candidates) {
+            const count = item.group.items.length;
+            if (item.core || count < 2) continue;
+            const score = scorePruneBullet(item.content, item.index, count, { queryTerms, focusNames: otherFocus });
+            item.priority += Math.min(8, score / 3) + (item.index === count - 1 ? 1 : 0);
         }
     }
+    return { header: headerBits.join(' '), sections, limit: effectiveTokenBudget, rank };
+}
 
-    if (metaOut && typeof metaOut === 'object') {
-        metaOut.rawTokens = rawTokens;
-        metaOut.finalTokens = estimateTokens(rendered);
-        metaOut.effectiveTokenBudget = effectiveTokenBudget;
-        metaOut.trimmedBy = trimmedBy;
-        metaOut.prunedSections = prunedSections;
-    }
-    return rendered;
+// 兼容单页预览调用，和真实发送共用同一个预算规划器。
+export function renderPageForInjection(markdown, options = {}) {
+    const page = preparePageForInjection(markdown, options);
+    const { includedEntries } = planRecall([{ page }], Infinity, options.excludeFactKeys || new Set());
+    const entry = includedEntries[0];
+    if (options.metaOut) Object.assign(options.metaOut, {
+        rawTokens: entry?.rawTokens || 0, finalTokens: entry?.tokens || 0,
+        effectiveTokenBudget: page.limit, trimmedBy: entry?.trimmedBy || 'none',
+        prunedSections: entry?.prunedSections || []
+    });
+    return entry?.renderedText || '';
 }
 
 export function assembleInjectionBlocks({
@@ -788,7 +575,7 @@ export function assembleInjectionBlocks({
     onFilter = null
 }) {
     const pinnedBudget = Number(injectionSettings?.pinnedBudget ?? 3500);
-    const recallBudget = Number(injectionSettings?.recallBudget ?? 4000);
+    const recallBudget = Math.max(0, Math.floor(Number(injectionSettings?.recallBudget ?? 6000) || 0));
     const tag = String(injectionSettings?.wrapperTag || 'memory_archive').replace(/[^a-zA-Z0-9_-]/g, '') || 'memory_archive';
     const instruction = String(injectionSettings?.wrapperInstruction || '').trim();
 
@@ -808,60 +595,13 @@ export function assembleInjectionBlocks({
         : '';
     const pinnedTokens = estimateTokens(pinnedText);
 
-    // 2. 动态召回块（按预算截断，并记录被截断/挤掉的条目便于透视镜诊断）
-    const includedEntries = [];
-    const droppedEntries = [];
-    let usedRecallTokens = estimateTokens(instruction) + 24;
-    const recallBodyParts = [];
-
-    for (let i = 0; i < recalledEntries.length; i++) {
-        const entry = recalledEntries[i];
-        const rendered = entry.renderedText;
-        if (!rendered) continue;
-        const tok = estimateTokens(rendered);
-        if (usedRecallTokens + tok > recallBudget) {
-            const remaining = recallBudget - usedRecallTokens;
-            if (remaining >= 120) {
-                const clipped = truncateByTokens(rendered, remaining);
-                recallBodyParts.push(clipped);
-                includedEntries.push({
-                    ...entry,
-                    tokens: estimateTokens(clipped),
-                    truncated: true,
-                    truncatedBy: 'recallBudget'
-                });
-                usedRecallTokens += estimateTokens(clipped);
-            } else {
-                droppedEntries.push({ ...entry, tokens: tok, droppedBy: 'recallBudget' });
-            }
-            for (let j = i + 1; j < recalledEntries.length; j++) {
-                const rest = recalledEntries[j];
-                if (rest?.renderedText) {
-                    droppedEntries.push({ ...rest, tokens: estimateTokens(rest.renderedText), droppedBy: 'recallBudget' });
-                }
-            }
-            break;
-        }
-        recallBodyParts.push(rendered);
-        includedEntries.push({
-            ...entry,
-            tokens: tok,
-            truncated: Boolean(entry.charBudgetTruncated || entry.trimmedBy === 'smart_prune' || entry.trimmedBy === 'hard_truncate'),
-            truncatedBy: entry.charBudgetTruncated
-                ? 'charTokenBudget'
-                : (entry.trimmedBy === 'smart_prune' ? 'charSmartPrune' : (entry.trimmedBy === 'hard_truncate' ? 'charTokenBudget' : ''))
-        });
-        usedRecallTokens += tok;
-    }
-
-    const recallText = recallBodyParts.length > 0
-        ? [
-            `<${tag}>`,
-            instruction ? `[档案使用纪律] ${instruction}` : '',
-            recallBodyParts.join('\n\n'),
-            `</${tag}>`
-        ].filter(Boolean).join('\n')
-        : '';
+    // 包装标签、纪律、换行和内容都使用相同的计费单位。
+    const opening = '<' + tag + '>\n' + (instruction ? '[档案使用纪律] ' + instruction + '\n' : '');
+    const closing = '\n</' + tag + '>';
+    const available = recallBudget * 25 - units(opening) - units(closing);
+    const { includedEntries, droppedEntries } = planRecall(recalledEntries, available);
+    const recallText = includedEntries.length
+        ? opening + includedEntries.map(e => e.renderedText).join('\n\n') + closing : '';
     const recallTokens = estimateTokens(recallText);
 
     return {

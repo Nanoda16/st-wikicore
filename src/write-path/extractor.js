@@ -221,6 +221,7 @@ export function buildExtractionMessages({ rawBatch, batchId, entityIndex, settin
         '楼层标题中的用户输入和模型回复仅表示消息来源。只按正文识别人物及其身份，不把来源标签当作人物，不猜测尚未揭示的设定。',
         '严格返回单个合法 JSON 对象，不输出解释文字或多余围栏；若前置指令触发思考过程，最终 JSON 必须完整放入 <wikicore_json>...</wikicore_json> 标签内。',
         '字段约束：\n1. set_status 只允许 alive / dead / missing / sealed，禁止写入剧情句子。\n2. set_state 的 field 固定选用 状态 / 身体状况 / 所在地 / 目标 / 进度，只记本批结束时仍持续成立的状态，不记一次性瞬时动作。\n3. set_relation 对照实体简表，关系明显深化或改变时更新为本批结束时的真实关系。\n4. 角色定下新承诺发 add_promise，可标 scope 为 immediate（日常短期）/ arc（篇章目标）/ long_term（全书主线）；对照【当前未回收伏笔与本批待核查约定】在 loop_audit 中逐项按原 id 表态：仍有效填 keep，有推进填 progressed，已兑现或已揭晓填 resolved，因剧情转向作废失效填 expired；也可通过 resolve_promise 或 foreshadowing_ops 的 resolve / expire 及时核销。\n5. 角色新隐藏的心事或暗中行动发 add_secret；对照实体简表中「当前秘密」，若旧秘密在本批已被揭穿、当事方主动坦白或公开，必须发 reveal_secret 并在 value 填入该旧秘密的核心关键词，系统会自动将其核销并转入已知事实。\n6. 当人物旧伤痊愈、阵营转变或长期状态被新事实彻底推翻时，可发 supersede_fact 标出被取代的旧事实关键词，避免新旧状态共存冲突。\n7. 不为无名群体或一次性路人建 new_entities。\n8. 所有 floor 填原文标题中的绝对楼层号，禁止填批内相对序号。',
+        '按场景记录可独立核对的人物互动。即使玩家角色缺席，也要把有意义的对话、共同经历和关系转折写成独立事件。共同动作的双方均填 actors，摘要写明双方姓名、动作和结果。只旁观的人填 witnesses。幕摘要中的关键人物互动也需有对应的 events 条目及来源楼层。',
         '底层 JSON Schema 契约：',
         LOCKED_EXTRACTION_SCHEMA
     ].join('\n\n');

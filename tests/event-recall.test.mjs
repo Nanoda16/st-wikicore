@@ -5,6 +5,7 @@ import { MemoryStorageAdapter } from '../src/storage/adapter.js';
 import { MiniVCS } from '../src/storage/mini-vcs.js';
 import { SettingsStore } from '../src/config/settings-store.js';
 import { ReadPipeline } from '../src/read-path/interceptor.js';
+import { mergeChangeset } from '../src/write-path/merger.js';
 import { renderPageForInjection } from '../src/read-path/view-renderer.js';
 
 const person = (name, text, extra = '') =>
@@ -45,6 +46,13 @@ test('短事件描述优先于无关近楼，同条事件的别名能找到未�
     assert.match(hit.recallText, /同行/);
     assert.match(hit.recallText, /铜钟忽然轰鸣/);
     assert.ok(hit.inspection.hits.some(h => h.reasons.some(x => x.includes('F31'))));
+    const short = await run('铜钟砸倒');
+    assert.match(short.recallText, /挡住落石/);
+    assert.ok(short.inspection.hits.some(h => h.title === '白舟'));
+    const objectOnly = await run('铜钟');
+    assert.match(objectOnly.recallText, /正在打球/);
+    const question = await run('江枫和谁一起挡住落石');
+    assert.match(question.recallText, /替阿舟挡住落石/);
     const normal = await run('接着打球');
     assert.match(normal.recallText, /正在打球/);
     await settingsStore.setPath('injection.injectEpisodeSummaries', false);
@@ -63,4 +71,27 @@ test('旧认知、秘密和已取代事实不默认作为现状，专项查询�
     assert.match(render('以前西港报到怎么回事'), /西港报到/);
     assert.match(render('以前的旧日担忧'), /旧日担忧/);
     assert.doesNotMatch(render('以前的旧日担忧', { secretMode: 'pov' }), /旧日担忧/);
+});
+
+test('客观共同事件写入双方人物页，批末在场名单不会产生知情记录', async () => {
+    const summary = '白舟与苏黎在冬至一同乘渡船并交换礼物。';
+    const rawRelPath = 'raw/chats/f0021-0040.md';
+    const result = await mergeChangeset({
+        currentFiles: {}, rawRelPath, floorRange: [21, 40],
+        rawMarkdown: '[F31] ' + summary,
+        changeset: {
+            batch_id: 'F0021-F0040', story_time: {}, locations: [],
+            active_cast: ['旁白角色'], episode_summary: summary,
+            events: [{ floor: 31, reality: 'fact', temporal: 'present',
+                actors: ['白舟', '苏黎'], witnesses: [], summary, importance: 4 }],
+            entity_ops: [], new_entities: [], foreshadowing_ops: [], conflicts: []
+        },
+        settings: {}
+    });
+    for (const name of ['白舟', '苏黎']) {
+        const page = result.nextFiles['wiki/characters/' + name + '.md'];
+        assert.ok(page.includes(summary));
+        assert.match(page, /cite:raw\/chats\/f0021-0040\.md#F0031/);
+    }
+    assert.ok(!result.nextFiles['wiki/characters/旁白角色.md']?.includes(summary));
 });

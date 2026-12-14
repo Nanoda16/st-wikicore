@@ -466,8 +466,8 @@ export async function mergeChangeset({
             }
             flashbackTimelineLines.push(fbLine);
         } else if (reality === 'fact') {
-            // 防全知推导：仅写入当时真正在场的 witnesses；同时当多人在场(>=3人)且有明确 actors 时，
-            // 仅写入核心当事人或摘要中明确提及正名/别名的在场角色，避免无关旁观者页被他人事件填满。
+            // 客观事件的直接当事人和现场见证人都是可知来源。批末在场名单不参与这里的判断。
+            const recipients = new Set([...actors, ...witnesses]);
             const filterBystanders = witnesses.length >= 3 && actors.length > 0;
             const parallelPrefix = temporal === 'parallel'
                 ? (effectiveStoryTime ? `[同步视角·${effectiveStoryTime}] ` : '[同步视角] ')
@@ -475,7 +475,7 @@ export async function mergeChangeset({
             const timelineTimeTag = temporal === 'parallel'
                 ? (effectiveStoryTime ? `[同步视角·${effectiveStoryTime}]` : '[同步视角]')
                 : (effectiveStoryTime ? `[${effectiveStoryTime}]` : '');
-            for (const wName of witnesses) {
+            for (const wName of recipients) {
                 if (filterBystanders && !actorSet.has(wName)) {
                     const pid = normalizePageId(wName);
                     const rp = pageIdToPath.get(pid);

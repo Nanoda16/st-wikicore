@@ -109,6 +109,7 @@ export class ReadPipeline {
         this.lastInspection = null;
         this._stageListener = typeof onStage === 'function' ? onStage : null;
         this._aliasCacheKey = '';
+        this._episodeExcludedCategories = [];
         this._metaCacheKey = '';
         this._metaCache = null;
     }
@@ -138,6 +139,7 @@ export class ReadPipeline {
         }
         const pagesList = main ? main.listPages() : [];
         this.aliasMatcher.rebuild(pagesList, canonicalAliases);
+        this._episodeExcludedCategories = [...new Set(pagesList.map(p => p.category))].filter(category => category && category !== 'episode');
         this._aliasCacheKey = cacheKey;
     }
 
@@ -479,10 +481,13 @@ export class ReadPipeline {
         }
 
         let eventFocus = null;
-        if (injectEpisodeSummaries && userQuery && head?.tree && this.vcs.readTreePaths) {
+        if (injectEpisodeSummaries && directAliasHits.length && head?.tree && this.vcs.readTreePaths) {
             try {
                 eventFocus = await findEventFocus({
-                    hits: initialWasmHits, direct: directAliasHits, main, matcher: this.aliasMatcher,
+                    searchEpisodes: query => main.search(query, 3, {
+                        exclude_categories: this._episodeExcludedCategories
+                    }).hits || [],
+                    direct: directAliasHits, main, matcher: this.aliasMatcher,
                     read: paths => this.vcs.readTreePaths(head.tree, paths),
                     currentFloor: currentFloorEst, retrospective: retrospectiveQuery, query: userQuery
                 });
@@ -490,29 +495,30 @@ export class ReadPipeline {
         }
         if (eventFocus) {
             const reason = '同一历史事件 ' + [...eventFocus.floors].map(f => 'F' + f).join('、');
-            for (const actor of eventFocus.actors) addCandidate(actor.pageId, 1, reason, 0.99);
-            addCandidate(eventFocus.episode, 1, reason, 1);
-            onFilter('本轮命中历史事件，按同条记录关联人物，省略无关近楼内容');
+            for (const actor of eventFocus.actors) addCandidate(actor.pageId, 1, reason, 0.88);
+            addCandidate(eventFocus.episode, 2, reason, 0.9);
+            onFilter('本轮检索到历史事件，已为幕摘要和相关人物补位');
         }
         // 按 4 档优先级阶梯排序并截取 topK：
         // Tier 1 本轮显式目标/决策指名/高分向量 > Tier 2 当前在场/近楼别名/决策改写 > Tier 3 本轮检索补位 > Tier 4 近楼上下文弱补位
         // 同档内以真实相关性分数为主，不再允许非在场 core 角色凭 charTierRank 压死在场 major/minor 角色或精准命中的设定页；
         // 仅在分数接近时以 charTierRank 作为温和决胜。
         this._emitStage(onStage, 'assemble', { candidateCount: candidateMap.size });
-        const sortedAll = Array.from(candidateMap.values())
+        const mentions = new Map(eventFocus?.actors.map(a => [a.pageId, a.mentions]));
+        const ordered = Array.from(candidateMap.values())
+            .filter(c => c.pageId !== eventFocus?.episode)
             .sort((a, b) => {
+                if (eventFocus) {
+                    const direct = Number(directHitIds.has(b.pageId)) - Number(directHitIds.has(a.pageId));
+                    const historical = (mentions.get(b.pageId) || 0) - (mentions.get(a.pageId) || 0);
+                    if (direct || historical) return direct || historical;
+                }
                 if (a.priorityTier !== b.priorityTier) return a.priorityTier - b.priorityTier;
                 if (Math.abs(b.score - a.score) > 0.015) return b.score - a.score;
                 if (a.priorityTier > 1 && a.charTierRank !== b.charTierRank) return a.charTierRank - b.charTierRank;
                 if (b.score !== a.score) return b.score - a.score;
                 return a.pageId.localeCompare(b.pageId);
-            });
-        const mentions = new Map(eventFocus?.actors.map(a => [a.pageId, a.mentions]));
-        const ordered = eventFocus
-            ? sortedAll.filter(c => directHitIds.has(c.pageId) || mentions.has(c.pageId))
-                .sort((a, b) => Number(directHitIds.has(b.pageId)) - Number(directHitIds.has(a.pageId))
-                    || (mentions.get(b.pageId) || 0) - (mentions.get(a.pageId) || 0)).slice(0, topK)
-            : sortedAll.slice(0, topK);
+            }).slice(0, topK);
         if (eventFocus) {
             const episode = candidateMap.get(eventFocus.episode);
             if (episode && !ordered.includes(episode)) ordered.push(episode);
@@ -558,6 +564,8 @@ export class ReadPipeline {
                 : '';
             const archiveMd = archiveRel ? (selectedFiles[archiveRel] || '') : '';
             const isDirectFocus = directHitIds.has(cand.pageId);
+            const pageEvent = cand.pageId === eventFocus?.episode || mentions.has(cand.pageId) || isDirectFocus
+                ? eventFocus : null;
             const baseCharBudget = cand.charTokenBudget || 1600;
             const tokenBudgetOverride = (!characterStateOnly && cand.category === 'character' && isDirectFocus && retrospectiveQuery)
                 ? Math.max(baseCharBudget, Math.min(Math.round(recallBudgetTotal * 0.7), Math.max(baseCharBudget, 4200)))
@@ -568,9 +576,9 @@ export class ReadPipeline {
                 characterTiers: inj.characterTiers,
                 isPresentInScene: presentSet.has(cand.pageId),
                 userQuery,
-                factQuery: eventFocus ? userQuery : combinedQuery,
+                factQuery: pageEvent ? userQuery : combinedQuery,
                 currentFloor: currentFloorEst,
-                eventFocus,
+                eventFocus: pageEvent,
                 focusNames,
                 archiveMarkdown: archiveMd,
                 onFilter,

@@ -55,7 +55,7 @@ export const LOCKED_EXTRACTION_SCHEMA = `{
       "reality": "fact | dream | imagination | lie | rumor",
       "temporal": "present | flashback | parallel",
       "story_time": "可选：故事内时间坐标（如 第3天·夜 / 三年前·冬），与本批主时间一致可留空",
-      "actors": ["行动者正名"],
+      "actors": ["直接参与事件的当事人正名，共同行动须列出各方"],
       "witnesses": ["当时真正在场见证该事件的角色正名"],
       "summary": "简明客观的事件描述",
       "importance": 4
@@ -188,7 +188,7 @@ export const DEFAULT_PROMPTS = {
         '- 将原文中的“昨晚、次日、三天后”等相对时间尽量锚定换算为本批次的具体剧情时间刻度。',
         '- reality 管真假：客观发生填 fact，梦境填 dream，心理臆想填 imagination，谎言填 lie，传闻填 rumor。',
         '- temporal 管时间性：当下主线推进填 present；提及真实发生过的过往回忆/前史填 flashback（并尽量在 story_time 填明如“三年前”）；与先前剧情同一时间段同步发生的另一视角填 parallel（并在 story_time 沿用同一时间坐标以便自动聚拢）。',
-        '- actors 填事件核心当事人，witnesses 只填当时在场且能感知该事件的角色，严禁填入不在场角色。',
+        '- actors 填直接参与事件的当事人，witnesses 填当时在场且能感知该事件的旁观者。不得把事后听说的角色列为当事人或见证人。',
         '- 只为核心人物、一级主地点、核心势力与重要物品建页；房间、走廊、教室等子区域归入一级主地点，不单独建页。',
         '- 已有实体严格沿用【已有实体简表】中的正名。',
         '- 对照【已有实体简表】中角色的秘密与【当前未回收伏笔与本批待核查约定】：秘密在本批已被揭穿、坦白或公开时必须发 reveal_secret 核销；约定或伏笔在本批推进、兑现或失效时必须在 loop_audit 中按原 id 表态。',

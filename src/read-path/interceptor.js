@@ -1,3 +1,4 @@
+import { findEventFocus } from './event-focus.js';
 import { excludedCategories, povReason } from '../engine/injection-policy.js';
 // 前台只读检索管线与阶梯式原文窗口裁剪拦截器（零修改原始 chat，最大化 Prompt Cache 命中）
 
@@ -477,6 +478,22 @@ export class ReadPipeline {
             }
         }
 
+        let eventFocus = null;
+        if (injectEpisodeSummaries && userQuery && head?.tree && this.vcs.readTreePaths) {
+            try {
+                eventFocus = await findEventFocus({
+                    hits: initialWasmHits, direct: directAliasHits, main, matcher: this.aliasMatcher,
+                    read: paths => this.vcs.readTreePaths(head.tree, paths),
+                    currentFloor: currentFloorEst, retrospective: retrospectiveQuery, query: userQuery
+                });
+            } catch { onFilter('历史事件索引不可用，保留常规召回'); }
+        }
+        if (eventFocus) {
+            const reason = '同一历史事件 ' + [...eventFocus.floors].map(f => 'F' + f).join('、');
+            for (const actor of eventFocus.actors) addCandidate(actor.pageId, 1, reason, 0.99);
+            addCandidate(eventFocus.episode, 1, reason, 1);
+            onFilter('本轮命中历史事件，按同条记录关联人物，省略无关近楼内容');
+        }
         // 按 4 档优先级阶梯排序并截取 topK：
         // Tier 1 本轮显式目标/决策指名/高分向量 > Tier 2 当前在场/近楼别名/决策改写 > Tier 3 本轮检索补位 > Tier 4 近楼上下文弱补位
         // 同档内以真实相关性分数为主，不再允许非在场 core 角色凭 charTierRank 压死在场 major/minor 角色或精准命中的设定页；
@@ -490,9 +507,18 @@ export class ReadPipeline {
                 if (b.score !== a.score) return b.score - a.score;
                 return a.pageId.localeCompare(b.pageId);
             });
-        const ordered = sortedAll.slice(0, topK);
+        const mentions = new Map(eventFocus?.actors.map(a => [a.pageId, a.mentions]));
+        const ordered = eventFocus
+            ? sortedAll.filter(c => directHitIds.has(c.pageId) || mentions.has(c.pageId))
+                .sort((a, b) => Number(directHitIds.has(b.pageId)) - Number(directHitIds.has(a.pageId))
+                    || (mentions.get(b.pageId) || 0) - (mentions.get(a.pageId) || 0)).slice(0, topK)
+            : sortedAll.slice(0, topK);
+        if (eventFocus) {
+            const episode = candidateMap.get(eventFocus.episode);
+            if (episode && !ordered.includes(episode)) ordered.push(episode);
+        }
         // 回忆过往或高置信语义命中幕摘要时，为最高分 episode 保留 1 个不挤占核心角色的专属补位槽
-        if (bestRetroEpisodeId && !ordered.some((c) => c.pageId === bestRetroEpisodeId)) {
+        if (!eventFocus && bestRetroEpisodeId && !ordered.some((c) => c.pageId === bestRetroEpisodeId)) {
             const epCand = candidateMap.get(bestRetroEpisodeId);
             if (epCand) {
                 epCand.reasons.push(`回忆幕摘要补位(${bestRetroEpisodeSim.toFixed(2)})`);
@@ -501,7 +527,7 @@ export class ReadPipeline {
         }
 
         // 焦点人物集合：若本轮用户已直接点名特定角色，则以本轮点名对象为主（避免上一楼离场角色把无关旧事顶上高分）
-        const focusNames = directAliasHits.length > 0
+        const focusNames = eventFocus ? eventFocus.names : directAliasHits.length > 0
             ? directAliasHits.map((h) => h.canonicalTitle || h.pageId).filter(Boolean)
             : [
                 ...aliasHits.map((h) => h.canonicalTitle || h.pageId),
@@ -542,7 +568,9 @@ export class ReadPipeline {
                 characterTiers: inj.characterTiers,
                 isPresentInScene: presentSet.has(cand.pageId),
                 userQuery,
-                factQuery: combinedQuery,
+                factQuery: eventFocus ? userQuery : combinedQuery,
+                currentFloor: currentFloorEst,
+                eventFocus,
                 focusNames,
                 archiveMarkdown: archiveMd,
                 onFilter,

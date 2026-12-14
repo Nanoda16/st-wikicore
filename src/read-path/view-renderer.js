@@ -1,7 +1,8 @@
+import { selectEventSummary } from './event-focus.js';
 import { sectionReason, povReason } from '../engine/injection-policy.js';
 // 视角化精简视图渲染器：Token 估算、GM/POV 秘密隔离、非事实强标注与 <memory_archive> 组装
 
-import { parsePageMarkdown, parseSectionBullets } from '../engine/markdown-ast.js';
+import { extractBulletFloor, parsePageMarkdown, parseSectionBullets } from '../engine/markdown-ast.js';
 import { normalizePageId } from '../engine/vault-manager.js';
 
 import { estimateTokens, units, planRecall } from './recall-budget.js';
@@ -438,6 +439,43 @@ function filterPinned(markdown, category, settings, onFilter) {
     return kept.join('\n\n').trim();
 }
 
+// 年龄仅控制默认注入。点名相关旧事时仍可查阅，不更改库中的事实和秘密状态。
+const RECENT_CONTEXT_FLOORS = 80;
+const CONTEXT_SECTIONS = new Set(['过往历程', '认知边界', '秘密', '人际关系']);
+const EVENT_SECTIONS = new Set([...CONTEXT_SECTIONS, '已知事实', '非事实记录', '未兑现约定']);
+
+function pageRelevance(fm, eventFocus, focusNames, userQuery, currentFloor) {
+    const selfNames = new Set([fm.title, ...(fm.aliases || [])]);
+    const peers = (eventFocus?.names || focusNames).filter(n => n && !selfNames.has(n));
+    let topicTerms = eventFocus?.topics;
+    function topicHit(line) {
+        topicTerms ??= extractWeightedTerms(userQuery, { maxTerms: 48, excludeTerms: selfNames }).map(t => t.term);
+        return topicTerms.some(t => t.length >= 2 && line.includes(t));
+    }
+    const inEvent = line => {
+        const text = stripCiteSuffix(line);
+        return eventFocus.records.includes(text) || topicHit(text);
+    };
+    function keepLine(heading, line) {
+        if (/^\[已被F\d+取代\]/.test(line)) return false;
+        if (heading === '人际关系' && (eventFocus || (currentFloor && peers.length))) {
+            const target = line.match(/^\[\[([^\]|]+)/)?.[1];
+            if (target && peers.includes(target)) return true;
+            if (eventFocus) return !target && peers.some(n => line.startsWith(n));
+            const floor = extractBulletFloor(line);
+            return !floor || currentFloor - floor <= RECENT_CONTEXT_FLOORS || topicHit(stripCiteSuffix(line));
+        }
+        if (heading === '秘密' || heading === '认知边界') {
+            const floor = extractBulletFloor(line);
+            if (eventFocus) return inEvent(line);
+            if (floor && currentFloor - floor > RECENT_CONTEXT_FLOORS) return topicHit(stripCiteSuffix(line));
+        }
+        if (eventFocus && ['已知事实', '过往历程', '非事实记录', '未兑现约定'].includes(heading)) return inEvent(line);
+        return true;
+    }
+    return { topicHit, inEvent, keepLine };
+}
+
 export function preparePageForInjection(markdown, {
     secretMode = 'gm',
     maxFactsPerCharacter = 8,
@@ -449,6 +487,8 @@ export function preparePageForInjection(markdown, {
     archiveMarkdown = '',
     excludeFactKeys = null,
     onFilter = null,
+    currentFloor = 0,
+    eventFocus = null,
     skipHistorySections = false,
     skipRedundantPromises = false,
     tokenBudgetOverride = 0,
@@ -486,17 +526,19 @@ export function preparePageForInjection(markdown, {
     if (fm.aliases?.length) metaBadges.push(`别名:${fm.aliases.join('/')}`);
     if (metaBadges.length) headerBits.push(`[${metaBadges.join(' | ')}]`);
 
+    const { topicHit, inEvent, keepLine } = pageRelevance(fm, eventFocus, focusNames, userQuery, currentFloor);
+    if (eventFocus) archiveBullets = archiveBullets.filter(inEvent);
     const sections = [];
     const summaryReason = povReason('summary', secretMode) || (isChar && skipHistorySections ? '共存模式跳过人物页摘要' : '');
     if (fm.summary && summaryReason) {
         onFilter?.(summaryReason);
-    } else if (fm.summary) {
+    } else if (fm.summary && (!eventFocus || (fm.category !== 'episode' && (!isChar || topicHit(fm.summary))))) {
         sections.push({ heading: '摘要', prefix: '', items: [{ content: '> 摘要：' + fm.summary, priority: 70 }] });
     }
 
     const policy = { category: fm.category, secretMode, isPresentInScene, skipHistorySections, skipRedundantPromises };
     for (const { heading, content } of parsed.sections) {
-        const body = (content || '').trim();
+        let body = (content || '').trim();
         if (!body) continue;
         const reason = sectionReason(heading, policy);
         if (reason) {
@@ -504,6 +546,23 @@ export function preparePageForInjection(markdown, {
             continue;
         }
 
+        if (eventFocus && fm.category === 'episode') {
+            if (heading === '关键事件索引') {
+                body = [...eventFocus.lines].join('\n');
+            } else if (heading === '客观剧情摘要') {
+                body = selectEventSummary(body, eventFocus);
+                if (!body) continue;
+            } else continue;
+        }
+        if (isChar && (eventFocus ? EVENT_SECTIONS : CONTEXT_SECTIONS).has(heading)) {
+            const original = parseSectionBullets(body);
+            const selected = original.filter(line => keepLine(heading, line));
+            if (selected.length < original.length) {
+                onFilter?.(heading + '：已按主题、记录楼层或取代标记筛选');
+                body = selected.map(line => '- ' + line).join('\n');
+            }
+            if (!body && !(heading === '已知事实' && archiveBullets.length)) continue;
+        }
         const order = classifyPrunableOrder(heading);
         const core = order === 0;
         const priority = core ? 100 : order * 10;
@@ -533,7 +592,8 @@ export function preparePageForInjection(markdown, {
             const texts = bullets.length >= (heading === '未兑现约定' ? 3 : 2)
                 ? bullets.map(b => '- ' + stripCiteSuffix(b))
                 : stripCiteSuffix(body).split(/\n(?=[-*] )/).filter(Boolean);
-            items = texts.map(content => ({ content, core, priority }));
+            items = texts.map(content => ({ content, core, priority,
+                dedupKey: heading === '关键事件索引' ? normalizeFactDedupKey(content.replace(/^- /, '')) : '' }));
         }
         if (items.length) sections.push({ heading, prefix, items, countLabel, reserve });
     }

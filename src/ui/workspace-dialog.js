@@ -37,6 +37,9 @@ export function showToast(message, tone = 'default') {
     // 关键：挂载到当前最顶层处于 Top Layer 的 <dialog open> 内部，防止被主工作台或二级详情弹窗遮挡！
     const openDialogs = Array.from(document.querySelectorAll('dialog[open]'));
     const host = openDialogs[openDialogs.length - 1] || document.body;
+    const inheritedTheme = host?.getAttribute?.('data-wc-theme')
+        || document.querySelector('dialog.wc-workspace')?.getAttribute?.('data-wc-theme');
+    if (inheritedTheme) el.setAttribute('data-wc-theme', inheritedTheme);
     host.appendChild(el);
     setTimeout(() => el.remove(), 3200);
 }
@@ -242,7 +245,7 @@ export class WorkspaceDialog {
     applyTheme(theme) {
         const t = theme || 'auto';
         this.dialog.setAttribute('data-wc-theme', t);
-        document.querySelectorAll('.wc-root').forEach((el) => el.setAttribute('data-wc-theme', t));
+        document.querySelectorAll('.wc-root, .wc-send-status').forEach((el) => el.setAttribute('data-wc-theme', t));
         this._syncThemeLabel();
     }
 

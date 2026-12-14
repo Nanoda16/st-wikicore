@@ -1,6 +1,7 @@
 /* ST-WikiCore UI 样式：Apple 黑白简约 × Linear 暗黑精密结构
- * 严格遵循 ui-redesign 规范：
- * - 原生 light-dark() 色彩体系，无 .dark 重复规则，无渐变/霓虹阴影
+ * 兼容策略：
+ * - 默认提供静态实色变量与 prefers-color-scheme / data-wc-theme 降级，兼容 iOS 17.4 及以下与旧版 WebView
+ * - 现代浏览器通过 @supports (color: light-dark(...)) 自动增强为原生 light-dark() 色彩体系
  * - 原生 <dialog closedby="any"> + 手机底部抽屉 / 桌面双栏工作台
  * - 无障碍 Tabs：不在 [role="tabpanel"] 自身写 padding/border/bg，由 .wc-panel-inner 承载
  * - @container 响应式表格，390px 竖屏零横向溢出，输入框字号 >= 16px，热区 >= 42px
@@ -10,25 +11,26 @@
 .wc-send-status,
 dialog.wc-workspace {
     color-scheme: light dark;
-    --wc-bg: light-dark(#ffffff, #0a0a0c);
-    --wc-surface: light-dark(#f5f5f7, #141518);
-    --wc-surface-alt: light-dark(#f0f0f3, #191a20);
-    --wc-surface-elevated: light-dark(#ffffff, #1c1d22);
+    /* 静态浅色兜底，防止旧版 iOS Safari / WKWebView 与旧版安卓 WebView 不支持 light-dark() 导致弹窗全透明 */
+    --wc-bg: #ffffff;
+    --wc-surface: #f5f5f7;
+    --wc-surface-alt: #f0f0f3;
+    --wc-surface-elevated: #ffffff;
     --wc-radius-sm: 8px;
-    --wc-border: light-dark(rgba(0, 0, 0, 0.09), rgba(255, 255, 255, 0.1));
-    --wc-border-strong: light-dark(rgba(0, 0, 0, 0.18), rgba(255, 255, 255, 0.2));
-    --wc-ink: light-dark(#1d1d1f, #f5f5f7);
-    --wc-ink-muted: light-dark(#6e6e73, #8a8f98);
-    --wc-btn-bg: light-dark(#1d1d1f, #f5f5f7);
-    --wc-btn-ink: light-dark(#ffffff, #1d1d1f);
-    --wc-accent: light-dark(#1d1d1f, #e5e5ea);
-    --wc-hover: light-dark(rgba(0, 0, 0, 0.045), rgba(255, 255, 255, 0.06));
-    --wc-ok: light-dark(#15803d, #4ade80);
-    --wc-ok-bg: light-dark(rgba(21, 128, 61, 0.09), rgba(74, 222, 128, 0.12));
-    --wc-warn: light-dark(#b45309, #fbbf24);
-    --wc-warn-bg: light-dark(rgba(180, 83, 9, 0.09), rgba(251, 191, 36, 0.12));
-    --wc-danger: light-dark(#b91c1c, #f87171);
-    --wc-danger-bg: light-dark(rgba(185, 28, 28, 0.09), rgba(248, 113, 113, 0.13));
+    --wc-border: rgba(0, 0, 0, 0.09);
+    --wc-border-strong: rgba(0, 0, 0, 0.18);
+    --wc-ink: #1d1d1f;
+    --wc-ink-muted: #6e6e73;
+    --wc-btn-bg: #1d1d1f;
+    --wc-btn-ink: #ffffff;
+    --wc-accent: #1d1d1f;
+    --wc-hover: rgba(0, 0, 0, 0.045);
+    --wc-ok: #15803d;
+    --wc-ok-bg: rgba(21, 128, 61, 0.09);
+    --wc-warn: #b45309;
+    --wc-warn-bg: rgba(180, 83, 9, 0.09);
+    --wc-danger: #b91c1c;
+    --wc-danger-bg: rgba(185, 28, 28, 0.09);
     --wc-ease: cubic-bezier(0.22, 1, 0.36, 1);
     --wc-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
     --wc-mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Consolas, monospace;
@@ -37,6 +39,31 @@ dialog.wc-workspace {
     color: var(--wc-ink);
     box-sizing: border-box;
     -webkit-font-smoothing: antialiased;
+}
+
+@media (prefers-color-scheme: dark) {
+    .wc-root,
+    .wc-send-status,
+    dialog.wc-workspace {
+        --wc-bg: #0a0a0c;
+        --wc-surface: #141518;
+        --wc-surface-alt: #191a20;
+        --wc-surface-elevated: #1c1d22;
+        --wc-border: rgba(255, 255, 255, 0.1);
+        --wc-border-strong: rgba(255, 255, 255, 0.2);
+        --wc-ink: #f5f5f7;
+        --wc-ink-muted: #8a8f98;
+        --wc-btn-bg: #f5f5f7;
+        --wc-btn-ink: #1d1d1f;
+        --wc-accent: #e5e5ea;
+        --wc-hover: rgba(255, 255, 255, 0.06);
+        --wc-ok: #4ade80;
+        --wc-ok-bg: rgba(74, 222, 128, 0.12);
+        --wc-warn: #fbbf24;
+        --wc-warn-bg: rgba(251, 191, 36, 0.12);
+        --wc-danger: #f87171;
+        --wc-danger-bg: rgba(248, 113, 113, 0.13);
+    }
 }
 
 .wc-root *,
@@ -51,16 +78,83 @@ dialog.wc-workspace *::after {
     box-sizing: border-box;
 }
 
-[data-wc-theme="light"] {
+[data-wc-theme="light"],
+.wc-root[data-wc-theme="light"],
+.wc-send-status[data-wc-theme="light"],
+dialog.wc-workspace[data-wc-theme="light"] {
     color-scheme: light !important;
+    --wc-bg: #ffffff;
+    --wc-surface: #f5f5f7;
+    --wc-surface-alt: #f0f0f3;
+    --wc-surface-elevated: #ffffff;
+    --wc-border: rgba(0, 0, 0, 0.09);
+    --wc-border-strong: rgba(0, 0, 0, 0.18);
+    --wc-ink: #1d1d1f;
+    --wc-ink-muted: #6e6e73;
+    --wc-btn-bg: #1d1d1f;
+    --wc-btn-ink: #ffffff;
+    --wc-accent: #1d1d1f;
+    --wc-hover: rgba(0, 0, 0, 0.045);
+    --wc-ok: #15803d;
+    --wc-ok-bg: rgba(21, 128, 61, 0.09);
+    --wc-warn: #b45309;
+    --wc-warn-bg: rgba(180, 83, 9, 0.09);
+    --wc-danger: #b91c1c;
+    --wc-danger-bg: rgba(185, 28, 28, 0.09);
 }
 
-[data-wc-theme="dark"] {
+[data-wc-theme="dark"],
+.wc-root[data-wc-theme="dark"],
+.wc-send-status[data-wc-theme="dark"],
+dialog.wc-workspace[data-wc-theme="dark"] {
     color-scheme: dark !important;
+    --wc-bg: #0a0a0c;
+    --wc-surface: #141518;
+    --wc-surface-alt: #191a20;
+    --wc-surface-elevated: #1c1d22;
+    --wc-border: rgba(255, 255, 255, 0.1);
+    --wc-border-strong: rgba(255, 255, 255, 0.2);
+    --wc-ink: #f5f5f7;
+    --wc-ink-muted: #8a8f98;
+    --wc-btn-bg: #f5f5f7;
+    --wc-btn-ink: #1d1d1f;
+    --wc-accent: #e5e5ea;
+    --wc-hover: rgba(255, 255, 255, 0.06);
+    --wc-ok: #4ade80;
+    --wc-ok-bg: rgba(74, 222, 128, 0.12);
+    --wc-warn: #fbbf24;
+    --wc-warn-bg: rgba(251, 191, 36, 0.12);
+    --wc-danger: #f87171;
+    --wc-danger-bg: rgba(248, 113, 113, 0.13);
 }
 
 [data-wc-theme="auto"] {
     color-scheme: light dark;
+}
+
+@supports (color: light-dark(#ffffff, #000000)) {
+    .wc-root,
+    .wc-send-status,
+    dialog.wc-workspace {
+        --wc-bg: light-dark(#ffffff, #0a0a0c);
+        --wc-surface: light-dark(#f5f5f7, #141518);
+        --wc-surface-alt: light-dark(#f0f0f3, #191a20);
+        --wc-surface-elevated: light-dark(#ffffff, #1c1d22);
+        --wc-border: light-dark(rgba(0, 0, 0, 0.09), rgba(255, 255, 255, 0.1));
+        --wc-border-strong: light-dark(rgba(0, 0, 0, 0.18), rgba(255, 255, 255, 0.2));
+        --wc-ink: light-dark(#1d1d1f, #f5f5f7);
+        --wc-ink-muted: light-dark(#6e6e73, #8a8f98);
+        --wc-btn-bg: light-dark(#1d1d1f, #f5f5f7);
+        --wc-btn-ink: light-dark(#ffffff, #1d1d1f);
+        --wc-accent: light-dark(#1d1d1f, #e5e5ea);
+        --wc-hover: light-dark(rgba(0, 0, 0, 0.045), rgba(255, 255, 255, 0.06));
+        --wc-ok: light-dark(#15803d, #4ade80);
+        --wc-ok-bg: light-dark(rgba(21, 128, 61, 0.09), rgba(74, 222, 128, 0.12));
+        --wc-warn: light-dark(#b45309, #fbbf24);
+        --wc-warn-bg: light-dark(rgba(180, 83, 9, 0.09), rgba(251, 191, 36, 0.12));
+        --wc-danger: light-dark(#b91c1c, #f87171);
+        --wc-danger-bg: light-dark(rgba(185, 28, 28, 0.09), rgba(248, 113, 113, 0.13));
+    }
 }
 
 /* ===========================

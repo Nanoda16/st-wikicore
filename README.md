@@ -1,6 +1,6 @@
 # ST-WikiCore
 
-面向 SillyTavern 与手机端 TauriTavern 超长线角色扮演的纯前端 LLM Wiki 长期记忆扩展，当前测试版 `v1.5.0-beta.6.3`。
+面向 SillyTavern 与手机端 TauriTavern 超长线角色扮演的纯前端 LLM Wiki 长期记忆扩展，当前正式版 `v1.5.0`。
 
 无需部署外部后台服务，也无需命令行构建。仓库内置单线程 C++20 WebAssembly 检索引擎 `vendor/wikicore.wasm`，安装后配好 OpenAI 兼容副模型 API 即可使用。底层引擎源码见 [Nanoda16/wikicore](https://github.com/Nanoda16/wikicore)。
 
@@ -18,7 +18,7 @@
 
 ### 2. 统一待办账本与认知隔离写路径
 - **统一待办与伏笔账本**：以 `wiki/_meta/loops.json` 统一管理未兑现约定与未回收伏笔，自动迁移旧档并去重。支持后台每批局部复核、新增已作废状态、日常约定与阶段目标按楼数自动休眠、主线与置顶项豁免衰减，以及近期已完结反向记忆防重提。
-- **防全知、回忆正交分流与老档回填**：客观事实只写入核心当事人与真正在场见证人，事件按真实性与时间性拆分，真实回忆独立归入人物「过往历程」与编年史前史区，不再混入梦境传言所在的「非事实记录」；同时间坐标的平行视角自动紧邻聚拢。维护区支持以轻量索引方式回填老档年表并同步写回对应人物页，正文与溯源一字不改。
+- **防全知、事件身份索引与原子事务写入**：客观事实只写入核心当事人与真正在场见证人，事件按真实性与时间性拆分，真实回忆独立归入人物「过往历程」与编年史前史区，不再混入梦境传言所在的「非事实记录」；同时间坐标的平行视角自动紧邻聚拢。通过 `wiki/_meta/event-links.json` 维护事件稳定 ID 与正文指纹，时间线回写严守单页双向唯一映射与句首主语匹配；统一事务提交器支持小节级与元数据三方语义合并、跨小节原子保护与整页/小节锁穿透防护，发生并发写冲突时自动保留用户版本并转入待审队列。
 - **长聊搬家续写与两级删楼对齐**：支持将旧聊天导出的 `.zip` 备份导入新聊天，自动识别搬家继承模式，前史封存为 `F1–F<N>`，新聊天从 `F<N+1>` 自动顺延编号且不误报删楼；删楼或切分支时优先几毫秒回滚快照并恢复隐藏楼层，旧快照已清理时按楼层区间精准摘除残留事实。
 
 ### 3. 全库体检、升级版维护助手与时光机
@@ -29,7 +29,7 @@
 
 ### 4. 极简渐进披露界面与交互式教程
 - **8 大等宽页签与内建指南**：顶栏统一 4 字等宽设计，低频高级选项收纳进带状态摘要的折叠面板，末位新增「使用教程」交互式大白话指南页，内置实时配置自检与一键跳页。
-- **输入栏进度条与双端适配**：紧贴输入栏上方显示实时阶段进度、等待秒数与首字延迟，采用原生 `<dialog>` 与 `light-dark()` 黑白简约配色，不占用酒馆顶栏，适配桌面与手机竖屏。
+- **输入栏进度条与全端适配**：紧贴输入栏上方显示实时阶段进度、等待秒数与首字延迟，采用原生 `<dialog>`、黑白简约配色与静态实色兜底增强方案，兼容现代浏览器、旧版 iOS 17.4 及以下与各类手机 WebView，不占用酒馆顶栏。
 
 ---
 
@@ -92,7 +92,11 @@ node tests/engine-wasm.test.mjs
 node tests/pipeline.test.mjs
 
 # 运行长程回放与原话证据离线评测
-node tests/replay-eval.mjs
+node tests/replay-eval.mjs --benchmark
+
+# 运行 6 套专项回归与核心写入安全性质回归
+node --test tests/injection-policy.test.mjs tests/dialogue-init.test.mjs tests/recall-budget.test.mjs tests/retrieval-and-meta.test.mjs tests/event-links-and-lifecycle.test.mjs tests/deep-recall-and-tx.test.mjs
+node tests/known-defects.mjs
 ```
 
 如需在浏览器内联调界面，使用能正确返回 `.mjs` 与 `.wasm` MIME 类型的静态服务打开 `tests/ui-playground.html`。

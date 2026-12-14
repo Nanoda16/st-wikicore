@@ -8,31 +8,43 @@ import { LOOPS_LEDGER_PATH, reconcileLedgerWithMarkdownDiff, threeWayMergeLedger
 import { isPageLocked, parsePageMarkdown, serializePageMarkdown } from '../engine/markdown-ast.js';
 
 // 待审与并发合入时的类型感知三方合并（按文件类型分派：loops.json 走结构化账本合并，.md 走 Markdown AST 行级并集合并）：
-// - current 与 base 相同（没人动过）-> 直接用 incoming
+// - current 与 base 相同 -> 接受 incoming 中允许写入的修改
 // - current 已等于 incoming -> 跳过
 // - 两边都改过同一页 -> 按类型合并，杜绝把 JSON 喂给 Markdown 解析器静默吞变更或拼坏语法。
-export function threeWayMergeFile(base, current, incoming, relPath = '') {
+export function threeWayMergeFile(base, current, incoming, relPath = '', { respectWriteLocks = true } = {}) {
     if (incoming === undefined) return current;
     if (current === incoming) return current;
-    if (current === base || current === undefined) return incoming;
+    if (current === undefined) return incoming;
+    const fastForward = current === base;
     const isLedgerJson = relPath === LOOPS_LEDGER_PATH
         || (!relPath && typeof incoming === 'string' && incoming.trim().startsWith('{') && incoming.includes('"items"') && incoming.includes('"updatedThrough"'));
     if (isLedgerJson) {
-        return threeWayMergeLedgerJson(base, current, incoming);
+        return fastForward ? incoming : threeWayMergeLedgerJson(base, current, incoming);
     }
     const isEventLinksJson = relPath === EVENT_LINKS_PATH
         || (!relPath && typeof incoming === 'string' && incoming.trim().startsWith('{') && incoming.includes('"events"') && incoming.includes('"updatedThrough"'));
     if (isEventLinksJson) {
-        return threeWayMergeEventLinksJson(base, current, incoming);
+        return fastForward ? incoming : threeWayMergeEventLinksJson(base, current, incoming);
+    }
+    if (fastForward && (!respectWriteLocks || (relPath && !relPath.endsWith('.md')))) {
+        return incoming;
     }
     try {
-        const basePage = parsePageMarkdown(base || '');
         const curPage = parsePageMarkdown(current);
+        if (respectWriteLocks && isPageLocked(curPage)) return current;
+        if (fastForward) {
+            if (!curPage.sections.some((sec) => sec.locked)) return incoming;
+            if (incoming === null) return current;
+            const inPage = parsePageMarkdown(incoming);
+            return restoreLockedSections(curPage, inPage, curPage).size ? serializePageMarkdown(inPage) : incoming;
+        }
         const inPage = parsePageMarkdown(incoming);
+        const basePage = parsePageMarkdown(base || '');
         const baseSecs = new Map(basePage.sections.map((s) => [s.heading, s.content || '']));
         let changed = false;
         for (const inSec of inPage.sections) {
             const curSec = curPage.sections.find((s) => s.heading === inSec.heading);
+            if (respectWriteLocks && curSec?.locked) continue;
             const baseLines = new Set((baseSecs.get(inSec.heading) || '').split('\n').map((l) => l.trim()));
             const addedLines = (inSec.content || '').split('\n').filter((l) => l.trim() && !baseLines.has(l.trim()));
             if (!curSec) {
@@ -83,13 +95,67 @@ function disposeStagingSafe(stagingVault) {
     }
 }
 
-function restoreLockedPages(referenceFiles, files, protectedPaths, restoreFrom = referenceFiles) {
+function isWikiMarkdownPath(relPath) {
+    return relPath.startsWith('wiki/') && relPath.endsWith('.md');
+}
+
+function restoreLockedSections(referencePage, draftPage, restorePage) {
+    const restored = new Set();
+    const occurrences = new Map();
+    const draftSections = [...draftPage.sections];
+    for (const sec of referencePage.sections) {
+        const { heading } = sec;
+        const occurrence = occurrences.get(heading) || 0;
+        occurrences.set(heading, occurrence + 1);
+        if (!sec.locked) continue;
+
+        const saved = restorePage?.sections.filter((s) => s.heading === heading)[occurrence];
+        const draft = draftSections.filter((s) => s.heading === heading)[occurrence];
+        if (draft?.content === saved?.content && draft?.locked === saved?.locked) continue;
+        if (draft && saved) {
+            Object.assign(draft, saved);
+        } else if (saved) {
+            draftPage.sections.splice(restorePage.sections.indexOf(saved), 0, { ...saved });
+        } else {
+            draftPage.sections.splice(draftPage.sections.indexOf(draft), 1);
+            if (!draftPage.sections.some((s) => s.heading === heading && s.locked)) {
+                draftPage.frontmatter.locked_sections = draftPage.frontmatter.locked_sections.filter((h) => h !== heading);
+            }
+        }
+        restored.add(heading);
+    }
+    return restored;
+}
+
+function enforceWriteLocks(referenceFiles, files, protectedPaths, protectedSections, restoreFrom = referenceFiles) {
     for (const [relPath, content] of Object.entries(referenceFiles || {})) {
-        if (!relPath.startsWith('wiki/') || !relPath.endsWith('.md') || files[relPath] === restoreFrom[relPath]) continue;
-        if (typeof content !== 'string' || !isPageLocked(parsePageMarkdown(content))) continue;
-        if (restoreFrom[relPath] === undefined) delete files[relPath];
-        else files[relPath] = restoreFrom[relPath];
-        protectedPaths.add(relPath);
+        const saved = restoreFrom?.[relPath];
+        const draft = files[relPath];
+        if (!isWikiMarkdownPath(relPath) || draft === saved || typeof content !== 'string') continue;
+        const referencePage = parsePageMarkdown(content);
+        if (isPageLocked(referencePage)) {
+            if (saved === undefined) delete files[relPath];
+            else files[relPath] = saved;
+            protectedPaths.add(relPath);
+            continue;
+        }
+        const lockedSections = referencePage.sections.filter((sec) => sec.locked);
+        if (!lockedSections.length) continue;
+        if (draft === undefined) {
+            files[relPath] = saved;
+            protectedPaths.add(relPath);
+            for (const sec of lockedSections) protectedSections.add(`${relPath}##${sec.heading}`);
+            continue;
+        }
+
+        const draftPage = parsePageMarkdown(draft);
+        const restorePage = saved === content ? referencePage : saved && parsePageMarkdown(saved);
+        const restored = restoreLockedSections(referencePage, draftPage, restorePage);
+        if (restored.size) {
+            files[relPath] = serializePageMarkdown(draftPage);
+            protectedPaths.add(relPath);
+            for (const heading of restored) protectedSections.add(`${relPath}##${heading}`);
+        }
     }
 }
 
@@ -125,7 +191,8 @@ export async function commitVaultTransaction({
             finalFiles: null,
             rebased: false,
             ledgerCorruptProtected: false,
-            lockedProtectedPaths: []
+            lockedProtectedPaths: [],
+            lockedProtectedSections: []
         };
     }
 
@@ -170,13 +237,16 @@ export async function commitVaultTransaction({
     let ledgerCorruptProtected = false;
     let ledgerWarning = '';
     const lockedPaths = new Set();
-    const restoreBeforeMerge = () => {
-        if (commitMeta.source === 'manual-edit') return;
-        restoreLockedPages(baseline, finalFiles, lockedPaths);
-        // 先撤销本次事务对并发侧新锁页面的改动，再按基准协调账本。
-        if (liveFiles) restoreLockedPages(liveFiles, finalFiles, lockedPaths, baseline);
+    const lockedSections = new Set();
+    const respectWriteLocks = commitMeta.source !== 'manual-edit';
+    const enforceBeforeMerge = () => {
+        if (!respectWriteLocks) return;
+        enforceWriteLocks(baseline, finalFiles, lockedPaths, lockedSections);
+        // 先按基准撤销本次事务对并发侧新锁内容的改动，再协调账本。
+        if (liveFiles) enforceWriteLocks(liveFiles, finalFiles, lockedPaths, lockedSections, baseline);
+        if (lockedPaths.size) discardStaging();
     };
-    restoreBeforeMerge();
+    enforceBeforeMerge();
 
     if (reconcileLedger?.enabled) {
         const rec = reconcileLedgerWithMarkdownDiff(baseline || {}, finalFiles, {
@@ -187,7 +257,7 @@ export async function commitVaultTransaction({
             onCorrupt: reconcileLedger.onCorrupt || 'preserve'
         });
         finalFiles = rec.filesMap;
-        restoreBeforeMerge();
+        enforceBeforeMerge();
         if (rec.corruptProtected) {
             ledgerCorruptProtected = true;
             ledgerWarning = rec.warning || '';
@@ -208,7 +278,9 @@ export async function commitVaultTransaction({
                 if (liveFiles[k] === baseline[k]) delete reconciled[k];
                 continue;
             }
-            const mergedVal = mergeFile(baseline[k], liveFiles[k], finalFiles[k], k);
+            const mergedVal = mergeFile === threeWayMergeFile
+                ? mergeFile(baseline[k], liveFiles[k], finalFiles[k], k, { respectWriteLocks })
+                : mergeFile(baseline[k], liveFiles[k], finalFiles[k], k);
             if (mergedVal === undefined || mergedVal === null) {
                 delete reconciled[k];
             } else {
@@ -216,13 +288,18 @@ export async function commitVaultTransaction({
             }
         }
         finalFiles = reconciled;
+        if (respectWriteLocks) {
+            // 合并后以并发侧原文为恢复来源，保留用户在新 HEAD 上的手工修改。
+            enforceWriteLocks(baseline, finalFiles, lockedPaths, lockedSections, liveFiles);
+            enforceWriteLocks(liveFiles, finalFiles, lockedPaths, lockedSections);
+        }
         effectiveParentId = liveHead.commitId;
         discardStaging();
         if (typeof onRebased === 'function') onRebased({ liveHead, baseHead });
     }
 
     const lockedProtectedPaths = [...lockedPaths].sort();
-    if (lockedProtectedPaths.length) discardStaging();
+    const lockedProtectedSections = [...lockedSections].sort();
     if (!checkCtx()) {
         discardStaging();
         return {
@@ -233,7 +310,8 @@ export async function commitVaultTransaction({
             rebased,
             ledgerCorruptProtected,
             ledgerWarning,
-            lockedProtectedPaths
+            lockedProtectedPaths,
+            lockedProtectedSections
         };
     }
 
@@ -274,6 +352,7 @@ export async function commitVaultTransaction({
         rebased,
         ledgerCorruptProtected,
         ledgerWarning,
-        lockedProtectedPaths
+        lockedProtectedPaths,
+        lockedProtectedSections
     };
 }

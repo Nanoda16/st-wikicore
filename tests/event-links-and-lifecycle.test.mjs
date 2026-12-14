@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { EVENT_LINKS_PATH, inspectEventLinks } from '../src/engine/event-links.js';
+import { EVENT_LINKS_PATH, computeEventFingerprint, inspectEventLinks } from '../src/engine/event-links.js';
 import { parsePageMarkdown, parseSectionBullets } from '../src/engine/markdown-ast.js';
 import { syncTimelineAnnotationsToCharacters } from '../src/write-path/arc-compiler.js';
 import { buildEntityBriefTable, parseAndValidateChangeset } from '../src/write-path/extractor.js';
 import { threeWayMergeFile } from '../src/write-path/job-queue.js';
-import { mergeChangeset, mergeEntityPages, purgeFloorRangeFromFiles, renameEntityPage } from '../src/write-path/merger.js';
+import {
+    findBestMatchingBulletIndex, mergeChangeset, mergeEntityPages, purgeFloorRangeFromFiles, renameEntityPage, revealSecretInPage
+} from '../src/write-path/merger.js';
 import { renderPageForInjection } from '../src/read-path/view-renderer.js';
 
 test('正向回归（原 known-defects）：同楼层无关回忆与平行视角绝不误移或误标现实事实', () => {
@@ -347,6 +349,153 @@ test('秘密生命周期遇到高分并列保留原样，调换顺序也不会�
     assert.doesNotMatch(view, /渡鸦布偶/);
 });
 
+const safetyCharacter = '砚禾';
+const safetyPath = `wiki/characters/${safetyCharacter}.md`;
+const safetyFact = '[F8] 砚禾在集市买了一盏灯。';
+const safetySecret = '[F10] 私下保管北站仓库钥匙。 cite:raw/chats/f0001-0010.md#F0010';
+
+function makeSafetyPage({ lockedSection, pageLocked = false, secret = safetySecret } = {}) {
+    const heading = (name) => `## ${name}${name === lockedSection ? ' <!-- locked -->' : ''}`;
+    return [
+        '---', `title: ${safetyCharacter}`, 'category: character', ...(pageLocked ? ['locked: true'] : []), '---',
+        heading('已知事实'), `- ${safetyFact}`,
+        heading('秘密'), `- ${secret}`,
+        heading('过往历程'), '- [F4] 从南港返乡。'
+    ].join('\n');
+}
+
+function runSafetyOperation(md, op, target, fields = {}) {
+    return mergeChangeset({
+        currentFiles: { [safetyPath]: md },
+        rawRelPath: 'raw/chats/f0021-0030.md',
+        rawMarkdown: '[F25] 市集闭门。',
+        floorRange: [21, 30],
+        changeset: {
+            batch_id: 'F0021-F0030',
+            entity_ops: [{ entity: safetyCharacter, category: 'character', floor: 25, op, target, ...fields }]
+        },
+        settings: {}
+    });
+}
+
+test('写入安全：秘密生命周期仅采用确定匹配并保持严格 POV 隔离', async () => {
+    const fixtures = [
+        { old: safetySecret, similar: '私下保管东站仓库钥匙', exact: '北站仓库钥匙' },
+        { old: '[F10] 隐瞒红塔仪器遗失始末。', similar: '隐瞒白塔仪器遗失始末', exact: '红塔仪器遗失' }
+    ];
+    for (const { old, similar, exact } of fixtures) {
+        const md = makeSafetyPage({ secret: old });
+        assert.equal(findBestMatchingBulletIndex([old], similar), 0, '夹具应通过默认模糊匹配');
+        assert.equal(findBestMatchingBulletIndex([old], similar, { allowFuzzy: false }), -1);
+
+        for (const op of ['reveal_secret', 'evolve_secret', 'retire_secret']) {
+            const fields = op === 'evolve_secret' ? { value: '决定把证物交给信使。' } : {};
+            const refused = await runSafetyOperation(md, op, similar, fields);
+            const refusedMd = refused.nextFiles[safetyPath];
+            assert.deepEqual(parsePageMarkdown(refusedMd).sections, parsePageMarkdown(md).sections, op);
+            assert.ok(!refused.changeLog.some((entry) => entry.type === op), op);
+            const view = renderPageForInjection(refusedMd, { secretMode: 'pov', isPresentInScene: true, userQuery: exact });
+            assert.match(view, /在集市买了一盏灯/);
+            assert.ok(!view.includes(exact), op);
+
+            const accepted = await runSafetyOperation(md, op, exact, fields);
+            assert.ok(accepted.changeLog.some((entry) => entry.type === op), op);
+            const sections = parsePageMarkdown(accepted.nextFiles[safetyPath]).sections;
+            assert.ok(!sections.find((sec) => sec.heading === '秘密').content.includes(exact), op);
+            if (op === 'reveal_secret') {
+                const exposed = renderPageForInjection(accepted.nextFiles[safetyPath], { secretMode: 'pov', isPresentInScene: true });
+                assert.ok(exposed.includes('[秘密已曝光]') && exposed.includes(exact));
+            } else if (op === 'retire_secret') {
+                assert.ok(sections.find((sec) => sec.heading === '过往历程').content.includes(exact));
+            } else {
+                assert.match(sections.find((sec) => sec.heading === '秘密').content, /交给信使/);
+            }
+        }
+    }
+
+    const eventId = 'evt_0010_key';
+    const eventIndex = { events: [{ id: eventId, targets: [{ relPath: safetyPath, fingerprint: computeEventFingerprint(safetySecret) }] }] };
+    const page = parsePageMarkdown(makeSafetyPage());
+    assert.equal(revealSecretInPage(page, { eventId, eventIndex, relPath: safetyPath }).revealedCount, 1);
+});
+
+test('写入安全：跨小节转换遇到任一锁时保留来源和目标', async () => {
+    for (const [op, target, source, destination] of [
+        ['reveal_secret', '北站仓库钥匙', '秘密', '已知事实'],
+        ['retire_secret', '北站仓库钥匙', '秘密', '过往历程'],
+        ['supersede_fact', '集市买了一盏灯', '已知事实', '过往历程']
+    ]) {
+        for (const lockedSection of [source, destination, null]) {
+            const md = makeSafetyPage({ lockedSection, pageLocked: lockedSection === null });
+            const result = await runSafetyOperation(md, op, target);
+            assert.deepEqual(parsePageMarkdown(result.nextFiles[safetyPath]).sections, parsePageMarkdown(md).sections);
+            assert.ok(!result.changeLog.some((entry) => entry.type === op));
+            assert.ok(result.protectedLogs.some((log) => lockedSection
+                ? log.includes('小节已锁定') && log.includes(`##${lockedSection}`)
+                : log.includes(`整页已锁定，跳过指令 ${op}`)));
+
+            if (op === 'reveal_secret') {
+                const page = parsePageMarkdown(md);
+                assert.deepEqual(revealSecretInPage(page, { bulletIndex: 0, floor: 25 }), {
+                    revealedCount: 0, locked: true, lockedSection
+                });
+                assert.deepEqual(page, parsePageMarkdown(md));
+            }
+        }
+    }
+});
+
+test('写入安全：时间线回写双向唯一且与注解和事实排列无关', () => {
+    const fact = '[F12] 砚禾在潮汐桥拾到银扣。';
+    const peer = '[F12] 砚禾用竹片修好纸鸢。';
+    const makeFiles = (...facts) => ({
+        [safetyPath]: ['---', `title: ${safetyCharacter}`, 'category: character', '---',
+            '## 已知事实', ...facts.map((line) => `- ${line}`)].join('\n')
+    });
+    const flashback = { floor: 12, kind: 'flashback', time: '往年', sourceLine: fact };
+    const parallel = { floor: 12, kind: 'event', parallel: true, time: '清晨', sourceLine: '[F12] 在潮汐桥拾到银扣。' };
+    const linked = {
+        id: 'evt_silver_button', floor: 12, summary: '砚禾在潮汐桥拾到银扣。',
+        targets: [{ relPath: safetyPath, fingerprint: computeEventFingerprint(fact) }]
+    };
+    const index = { [EVENT_LINKS_PATH]: JSON.stringify({ events: [linked] }) };
+    const blocked = {
+        updatedFiles: {}, updatedCharacters: 0, taggedFacts: 0, movedFlashbacks: 0,
+        skippedAmbiguous: 1, skippedConflict: 0
+    };
+    for (const facts of [[fact, peer], [peer, fact]]) {
+        for (const [files, first] of [
+            [makeFiles(...facts), flashback],
+            [{ ...makeFiles(...facts), ...index }, { ...flashback, eventId: linked.id }]
+        ]) {
+            assert.deepEqual(syncTimelineAnnotationsToCharacters(files, [first, parallel]), blocked);
+            assert.deepEqual(syncTimelineAnnotationsToCharacters(files, [parallel, first]), blocked);
+        }
+    }
+
+    const duplicateFact = `${fact} cite:raw/chats/f0011-0020.md#F0012`;
+    assert.deepEqual(syncTimelineAnnotationsToCharacters(makeFiles(fact, duplicateFact), [flashback]), blocked);
+    assert.deepEqual(syncTimelineAnnotationsToCharacters({ ...makeFiles(duplicateFact, fact), ...index }, [flashback]), blocked);
+    const otherPath = 'wiki/characters/岬枝.md';
+    const otherPage = makeFiles(fact)[safetyPath].replace('title: 砚禾', 'title: 岬枝');
+    const sharedSync = syncTimelineAnnotationsToCharacters({ ...makeFiles(fact), [otherPath]: otherPage }, [flashback]);
+    assert.equal(sharedSync.updatedCharacters, 2, '同一事件的共同当事人/见证人页各自页内唯一命中时，应同步回写到全部相关人物页');
+    assert.equal(sharedSync.movedFlashbacks, 2);
+    assert.equal(sharedSync.skippedAmbiguous, 0);
+    assert.deepEqual(
+        syncTimelineAnnotationsToCharacters({ [otherPath]: otherPage, ...makeFiles(fact) }, [flashback]),
+        sharedSync,
+        '跨多人物页共同事件回写也应满足输入顺序无关性'
+    );
+
+    const equivalent = { ...flashback, sourceLine: parallel.sourceLine };
+    const third = '[F12] 砚禾在栈桥晾晒风帆。';
+    const normalized = syncTimelineAnnotationsToCharacters(makeFiles(fact, third, peer), [flashback, equivalent]);
+    assert.equal(normalized.movedFlashbacks, 1);
+    assert.equal(normalized.skippedAmbiguous, 0);
+    assert.deepEqual(syncTimelineAnnotationsToCharacters(makeFiles(peer, fact, third), [equivalent, flashback]), normalized);
+});
+
 test('删楼清理、实体合页/重命名与三方合并同步维护 event-links.json', async () => {
     const r = await mergeChangeset({
         currentFiles: {},
@@ -463,4 +612,32 @@ test('认知边界歧义更新与核销保守跳过，不凭空追加重复条�
         }
     }
 });
+
+test('时间线整理：双人共同参与同一回忆事件应同时精确回写到两个人物页，不跨页误判歧义', () => {
+    const files = {
+        'wiki/characters/林川.md': [
+            '---', 'title: 林川', 'category: character', '---',
+            '## 已知事实',
+            '- [F12] 与沈岚在北站旧钟楼避雨。'
+        ].join('\n'),
+        'wiki/characters/沈岚.md': [
+            '---', 'title: 沈岚', 'category: character', '---',
+            '## 已知事实',
+            '- [F12] 与沈岚在北站旧钟楼避雨。'
+        ].join('\n')
+    };
+    const sync = syncTimelineAnnotationsToCharacters(files, [{
+        floor: 12,
+        kind: 'flashback',
+        time: '三年前雨夜',
+        parallel: false,
+        sourceLine: '[F12] 与沈岚在北站旧钟楼避雨。'
+    }]);
+    assert.equal(sync.updatedCharacters, 2, '同一事件的多个当事人物页应全部精确回写，不得跨页互相判歧义');
+    assert.equal(sync.movedFlashbacks, 2);
+    assert.equal(sync.skippedAmbiguous, 0);
+    assert.match(sync.updatedFiles['wiki/characters/林川.md'], /## 过往历程[\s\S]*三年前雨夜[\s\S]*北站旧钟楼避雨/);
+    assert.match(sync.updatedFiles['wiki/characters/沈岚.md'], /## 过往历程[\s\S]*三年前雨夜[\s\S]*北站旧钟楼避雨/);
+});
+
 

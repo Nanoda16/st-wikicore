@@ -1,6 +1,6 @@
 # ST-WikiCore
 
-面向 SillyTavern 与手机端 TauriTavern 超长线角色扮演的纯前端 LLM Wiki 长期记忆扩展，当前测试版 `v1.5.0-beta.6`。
+面向 SillyTavern 与手机端 TauriTavern 超长线角色扮演的纯前端 LLM Wiki 长期记忆扩展，当前测试版 `v1.5.0-beta.6.1`。
 
 无需部署外部后台服务，也无需命令行构建。仓库内置单线程 C++20 WebAssembly 检索引擎 `vendor/wikicore.wasm`，安装后配好 OpenAI 兼容副模型 API 即可使用。底层引擎源码见 [Nanoda16/wikicore](https://github.com/Nanoda16/wikicore)。
 

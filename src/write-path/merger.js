@@ -150,17 +150,18 @@ function strictBigrams(normText) {
  * 单条指令最多匹配 1 条，杜绝模糊关键词一次扫射整页历史。
  */
 export function findBestMatchingBulletIndex(bullets = [], queryText = '', options = {}) {
-    return locateMatchingBullet(bullets, queryText, options) ?? -1;
+    return locateMatchingBullet(bullets, queryText, options).index;
 }
 
-// null 表示存在竞争候选，-1 表示没有候选。
 function locateMatchingBullet(bullets, queryText, {
     selfNames = [],
     eventIndex = null,
     relPath = '',
-    eventId = ''
+    eventId = '',
+    allowFuzzy = true
 }) {
-    if (!Array.isArray(bullets) || bullets.length === 0) return -1;
+    const none = { status: 'none', index: -1, matchType: 'none' };
+    if (!Array.isArray(bullets) || bullets.length === 0) return none;
 
     // 1. 优先按稳定事件 ID 精确命中
     if (eventId && eventIndex?.events?.length) {
@@ -168,13 +169,18 @@ function locateMatchingBullet(bullets, queryText, {
         const target = ev?.targets?.find((t) => !relPath || t.relPath === relPath);
         const fp = target?.fingerprint || ev?.fingerprint || '';
         if (fp) {
-            const hitIdx = bullets.findIndex((b) => computeEventFingerprint(b) === fp);
-            if (hitIdx >= 0) return hitIdx;
+            const index = bullets.findIndex((b) => computeEventFingerprint(b) === fp);
+            if (index >= 0) {
+                if (bullets.slice(index + 1).some((b) => computeEventFingerprint(b) === fp)) {
+                    return { status: 'ambiguous', index: -1, matchType: 'event_id' };
+                }
+                return { status: 'matched', index, matchType: 'event_id' };
+            }
         }
     }
 
     const rawQuery = String(queryText || '').trim();
-    if (!rawQuery) return -1;
+    if (!rawQuery) return none;
 
     // 若查询中自带显式楼层号 [Fxxx]，优先限定该楼层
     const explicitFloorMatch = rawQuery.match(/\[?F0*(\d+)\]?/i);
@@ -182,9 +188,8 @@ function locateMatchingBullet(bullets, queryText, {
 
     const cleanQueryBody = normalizeEventBody(rawQuery);
     const queryFp = computeEventFingerprint(cleanQueryBody);
-    const normQuery = normalizeStrictSegment(rawQuery, selfNames);
     const compactQuery = cleanQueryBody.replace(/[\s「」『』“”"《》()（）\[\]【】,，。！？!?、:：;；·\-—]/g, '').toLowerCase();
-    const qGrams = strictBigrams(normQuery);
+    const qGrams = allowFuzzy ? strictBigrams(normalizeStrictSegment(rawQuery, selfNames)) : null;
 
     const scored = [];
     for (let i = 0; i < bullets.length; i++) {
@@ -195,16 +200,16 @@ function locateMatchingBullet(bullets, queryText, {
         }
         const lineFp = computeEventFingerprint(line);
         if (queryFp && lineFp === queryFp) {
-            scored.push({ idx: i, score: 100 });
+            scored.push({ index: i, score: 100, matchType: 'exact_fp' });
             continue;
         }
         const compactLine = normalizeEventBody(line).replace(/[\s「」『』“”"《》()（）\[\]【】,，。！？!?、:：;；·\-—]/g, '').toLowerCase();
         // 要求有效子串长度 >= 4（避免“将棋”“学习”这种 2 字泛词扫射整页）
         if (compactQuery.length >= 4 && compactLine.includes(compactQuery)) {
-            scored.push({ idx: i, score: 80 + Math.min(15, compactQuery.length / 2) });
+            scored.push({ index: i, score: 80 + Math.min(15, compactQuery.length / 2), matchType: 'substring' });
             continue;
         }
-        if (qGrams.size === 0) continue;
+        if (!qGrams?.size) continue;
         const lGrams = strictBigrams(normalizeStrictSegment(line, selfNames));
         if (lGrams.size === 0) continue;
         let hits = 0;
@@ -212,46 +217,62 @@ function locateMatchingBullet(bullets, queryText, {
         const queryCoverage = hits / qGrams.size;
         const minHits = qGrams.size <= 2 ? qGrams.size : Math.max(3, Math.ceil(qGrams.size * 0.65));
         if (hits >= minHits && queryCoverage >= 0.65) {
-            scored.push({ idx: i, score: 40 + queryCoverage * 30 + Math.min(10, hits) });
+            scored.push({ index: i, score: 40 + queryCoverage * 30 + Math.min(10, hits), matchType: 'fuzzy' });
         }
     }
 
-    if (scored.length === 0) return -1;
+    if (scored.length === 0) return none;
     scored.sort((a, b) => b.score - a.score);
     const [best, runnerUp] = scored;
     if (runnerUp && (best.score === 100 ? runnerUp.score === 100 : best.score - runnerUp.score < 6)) {
-        return null;
+        return { status: 'ambiguous', index: -1, matchType: best.matchType };
     }
-    return best.idx;
+    return { status: 'matched', index: best.index, matchType: best.matchType };
+}
+
+function checkTransitionLocks(page, sourceSection, targetSection) {
+    if (!page || isPageLocked(page)) return { locked: true, lockedSection: null };
+    const lockedSection = [sourceSection, targetSection].find((heading) => isSectionLocked(page, heading));
+    return lockedSection ? { locked: true, lockedSection } : null;
+}
+
+function describeTransitionLock(entry, op, { lockedSection }) {
+    if (!lockedSection) return `整页已锁定，跳过指令 ${op}：${entry.name}`;
+    const action = {
+        reveal_secret: '秘密核销',
+        evolve_secret: '秘密状态演变',
+        retire_secret: '秘密状态演变',
+        supersede_fact: '过时事实归档'
+    }[op];
+    return `小节已锁定，跳过${action} [${entry.name}##${lockedSection}]`;
 }
 
 /**
  * 将角色页「秘密」小节中匹配项核销并转入「已知事实」标注 [秘密已曝光]：
  * 同时支持写路径按关键词匹配（queryText）与编辑器按精确条目下标操作（bulletIndex）。
  */
-export function revealSecretInPage(page, { queryText = '', bulletIndex = -1, floor = 0, cite = '' } = {}) {
-    if (!page || isPageLocked(page) || isSectionLocked(page, '秘密')) {
-        return { revealedCount: 0, locked: true };
-    }
+export function revealSecretInPage(page, {
+    queryText = '', bulletIndex = -1, floor = 0, cite = '', eventIndex = null, relPath = '', eventId = ''
+} = {}) {
+    const lock = checkTransitionLocks(page, '秘密', '已知事实');
+    if (lock) return { revealedCount: 0, ...lock };
     const secretSec = page.sections.find((s) => s.heading === '秘密');
     if (!secretSec) return { revealedCount: 0, locked: false };
     const prevSecrets = parseSectionBullets(secretSec.content);
     const hitIdx = bulletIndex >= 0 ? bulletIndex : findBestMatchingBulletIndex(prevSecrets, queryText, {
-        selfNames: [page.frontmatter?.title, ...(page.frontmatter?.aliases || [])]
+        allowFuzzy: false, eventIndex, relPath, eventId
     });
     if (!Number.isInteger(hitIdx) || hitIdx < 0 || hitIdx >= prevSecrets.length) {
         return { revealedCount: 0, locked: false };
     }
     const [oldSecret] = prevSecrets.splice(hitIdx, 1);
     secretSec.content = formatSectionBullets(prevSecrets);
-    if (!isSectionLocked(page, '已知事实')) {
-        const factSec = ensureSection(page, '已知事实');
-        const flPrefix = floor > 0 ? `[F${floor}]` : '';
-        const oldCite = extractBulletCite(oldSecret);
-        const effectiveCite = cite || (oldCite ? ` ${oldCite}` : '');
-        const cleanBody = stripWikiCite(oldSecret).replace(/^\[F\d+\]\s*/i, '').trim();
-        appendUniqueBullet(factSec, `${flPrefix}[秘密已曝光] ${cleanBody}${effectiveCite}`);
-    }
+    const factSec = ensureSection(page, '已知事实');
+    const flPrefix = floor > 0 ? `[F${floor}]` : '';
+    const oldCite = extractBulletCite(oldSecret);
+    const effectiveCite = cite || (oldCite ? ` ${oldCite}` : '');
+    const cleanBody = stripWikiCite(oldSecret).replace(/^\[F\d+\]\s*/i, '').trim();
+    appendUniqueBullet(factSec, `${flPrefix}[秘密已曝光] ${cleanBody}${effectiveCite}`);
     return { revealedCount: 1, locked: false };
 }
 
@@ -763,8 +784,8 @@ export async function mergeChangeset({
             const prevItems = parseSectionBullets(sec.content);
             const selfNames = [entry.name, ...(entry.page.frontmatter?.aliases || [])];
             const matchQuery = op.target || op.value;
-            const hitIdx = locateMatchingBullet(prevItems, matchQuery, { selfNames });
-            if (hitIdx === null) continue;
+            const { status, index: hitIdx } = locateMatchingBullet(prevItems, matchQuery, { selfNames });
+            if (status === 'ambiguous') continue;
             const fromTag = op.from ? `[转述自:${resolveName(op.from)}] ` : '';
             if (op.op === 'retire_hearsay' || !op.value) {
                 if (hitIdx >= 0) {
@@ -799,28 +820,27 @@ export async function mergeChangeset({
                 });
             }
         } else if (op.op === 'evolve_secret' || op.op === 'retire_secret') {
-            if (isSectionLocked(entry.page, '秘密')) {
-                protectedLogs.push(`小节已锁定，跳过秘密状态演变 [${entry.name}##秘密]`);
+            const retiring = op.op === 'retire_secret' || !op.value;
+            const lock = checkTransitionLocks(entry.page, '秘密', retiring ? '过往历程' : '秘密');
+            if (lock) {
+                protectedLogs.push(describeTransitionLock(entry, op.op, lock));
                 continue;
             }
             const secretSec = entry.page.sections.find((s) => s.heading === '秘密');
             const prevSecrets = secretSec ? parseSectionBullets(secretSec.content) : [];
-            const selfNames = [entry.name, ...(entry.page.frontmatter?.aliases || [])];
             const matchQuery = op.target || op.value;
-            const hitIdx = locateMatchingBullet(prevSecrets, matchQuery, { selfNames });
-            if (hitIdx === null) continue;
-            if (op.op === 'retire_secret' || !op.value) {
-                if (hitIdx >= 0) {
-                    const [removedSecret] = prevSecrets.splice(hitIdx, 1);
-                    secretSec.content = formatSectionBullets(prevSecrets);
-                    if (!isSectionLocked(entry.page, '过往历程')) {
-                        const histSec = ensureSection(entry.page, '过往历程');
-                        const cleanOld = removedSecret.replace(/^\[已消解(?:·F\d+)?\]\s*/, '').trim();
-                        appendUniqueBullet(histSec, `[已消解·F${fl}] ${cleanOld}`);
-                    }
-                    changeLog.push({ type: 'retire_secret', entity: entry.name, detail: matchQuery, floor: fl });
-                }
-            } else if (hitIdx >= 0) {
+            const hitIdx = findBestMatchingBulletIndex(prevSecrets, matchQuery, {
+                allowFuzzy: false, eventIndex, relPath: entry.relPath, eventId: op.event_id || ''
+            });
+            if (hitIdx < 0) continue;
+            if (retiring) {
+                const [removedSecret] = prevSecrets.splice(hitIdx, 1);
+                secretSec.content = formatSectionBullets(prevSecrets);
+                const histSec = ensureSection(entry.page, '过往历程');
+                const cleanOld = removedSecret.replace(/^\[已消解(?:·F\d+)?\]\s*/, '').trim();
+                appendUniqueBullet(histSec, `[已消解·F${fl}] ${cleanOld}`);
+                changeLog.push({ type: 'retire_secret', entity: entry.name, detail: matchQuery || op.event_id, floor: fl });
+            } else {
                 prevSecrets[hitIdx] = `[F${fl}] ${op.value}${cite}`;
                 secretSec.content = formatSectionBullets(prevSecrets);
                 changeLog.push({ type: 'evolve_secret', entity: entry.name, detail: op.value, floor: fl });
@@ -829,27 +849,25 @@ export async function mergeChangeset({
                     entity: entry.name,
                     detail: `${entry.name} 核心秘密阶段更新：${op.value.slice(0, 140)}`
                 });
-            } else {
-                const sec = ensureSection(entry.page, '秘密');
-                appendUniqueBullet(sec, `[F${fl}] ${op.value}${cite}`);
-                changeLog.push({ type: 'evolve_secret', entity: entry.name, detail: op.value, floor: fl });
             }
         } else if (op.op === 'reveal_secret') {
             const query = op.value || op.target;
-            if (!query) continue;
-            if (isSectionLocked(entry.page, '秘密')) {
-                protectedLogs.push(`小节已锁定，跳过秘密核销 [${entry.name}##秘密]`);
+            if (!query && !op.event_id) continue;
+            const revRes = revealSecretInPage(entry.page, {
+                queryText: query, floor: fl, cite, eventIndex, relPath: entry.relPath, eventId: op.event_id || ''
+            });
+            if (revRes.locked) {
+                protectedLogs.push(describeTransitionLock(entry, op.op, revRes));
                 continue;
             }
-            const revRes = revealSecretInPage(entry.page, { queryText: query, floor: fl, cite });
-            if (revRes.revealedCount > 0) {
-                changeLog.push({ type: 'reveal_secret', entity: entry.name, removedCount: revRes.revealedCount, detail: query, floor: fl });
-                riskSignals.push({
-                    kind: 'secretChanged',
-                    entity: entry.name,
-                    detail: `${entry.name} 秘密已曝光核销：${query.slice(0, 140)}`
-                });
-            }
+            if (!revRes.revealedCount) continue;
+            const detail = query || op.event_id;
+            changeLog.push({ type: 'reveal_secret', entity: entry.name, removedCount: revRes.revealedCount, detail, floor: fl });
+            riskSignals.push({
+                kind: 'secretChanged',
+                entity: entry.name,
+                detail: `${entry.name} 秘密已曝光核销：${detail.slice(0, 140)}`
+            });
         } else if (op.op === 'add_promise') {
             if (!op.value) continue;
             if (isSectionLocked(entry.page, '未兑现约定')) {
@@ -898,8 +916,9 @@ export async function mergeChangeset({
         } else if (op.op === 'supersede_fact') {
             const query = op.value || op.target;
             if (!query && !op.event_id) continue;
-            if (isSectionLocked(entry.page, '已知事实')) {
-                protectedLogs.push(`小节已锁定，跳过过时事实归档 [${entry.name}##已知事实]`);
+            const lock = checkTransitionLocks(entry.page, '已知事实', '过往历程');
+            if (lock) {
+                protectedLogs.push(describeTransitionLock(entry, op.op, lock));
                 continue;
             }
             const factSec = entry.page.sections.find((s) => s.heading === '已知事实');
@@ -915,11 +934,9 @@ export async function mergeChangeset({
                 if (hitIdx >= 0) {
                     const [oldLine] = prevFacts.splice(hitIdx, 1);
                     factSec.content = formatSectionBullets(prevFacts);
-                    if (!isSectionLocked(entry.page, '过往历程')) {
-                        const histSec = ensureSection(entry.page, '过往历程');
-                        const cleanOld = oldLine.replace(/^\[已被F\d+取代\]\s*/, '').trim();
-                        appendUniqueBullet(histSec, `[已被F${fl}取代] ${cleanOld}`);
-                    }
+                    const histSec = ensureSection(entry.page, '过往历程');
+                    const cleanOld = oldLine.replace(/^\[已被F\d+取代\]\s*/, '').trim();
+                    appendUniqueBullet(histSec, `[已被F${fl}取代] ${cleanOld}`);
                     if (eventLinksWritable && eventIndex) {
                         const oldFp = computeEventFingerprint(oldLine);
                         const linkedEv = (op.event_id && eventIndex.events.find((e) => e.id === op.event_id))
@@ -1175,6 +1192,7 @@ export async function mergeChangeset({
     // 不排序的话页面里就会出现 1-80、100-620、80-100 这种乱序（按楼层 cite 排，无标记行保持原相对顺序置后）
     const floorKeyOf = (line) => extractBulletFloor(line, Number.MAX_SAFE_INTEGER);
     const sortSectionByFloor = (page, heading) => {
+        if (isSectionLocked(page, heading)) return;
         const sec = page.sections.find((s) => s.heading === heading);
         if (!sec) return;
         const bullets = parseSectionBullets(sec.content || '');
@@ -1186,7 +1204,7 @@ export async function mergeChangeset({
     for (const [relPath, page] of parsedCache.entries()) {
         sortSectionByFloor(page, '已知事实');
         const tlSec = page.sections.find((s) => s.heading === '事件年表');
-        if (tlSec) {
+        if (tlSec && !isSectionLocked(page, tlSec.heading)) {
             const bullets = parseSectionBullets(tlSec.content || '');
             if (bullets.length >= 2) {
                 tlSec.content = formatSectionBullets(organizeTimelineBullets(bullets));
@@ -1243,7 +1261,19 @@ export async function mergeChangeset({
         if (!relPath.startsWith('wiki/') || !relPath.endsWith('.md')) continue;
         const before = nextFiles[relPath];
         if (!before.includes('[[')) continue;
-        nextFiles[relPath] = normalizeInlineLinks(before);
+        const normalized = normalizeInlineLinks(before);
+        if (normalized === before) continue;
+        const page = parsePageMarkdown(before);
+        if (isPageLocked(page)) continue;
+        if (!page.sections.some((sec) => sec.locked)) {
+            nextFiles[relPath] = normalized;
+            continue;
+        }
+        page.intro = normalizeInlineLinks(page.intro);
+        for (const sec of page.sections) {
+            if (!sec.locked) sec.content = normalizeInlineLinks(sec.content);
+        }
+        nextFiles[relPath] = serializePageMarkdown(page);
     }
 
     // 6.6 在内联双链归一完成后统一落盘轻量事件索引，确保索引正文、指纹与 Markdown 页面严格同源

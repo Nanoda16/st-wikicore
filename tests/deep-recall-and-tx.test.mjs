@@ -10,6 +10,7 @@ import {
     togglePinLoopInFiles
 } from '../src/engine/loop-ledger.js';
 import { VaultManager } from '../src/engine/vault-manager.js';
+import { parsePageMarkdown } from '../src/engine/markdown-ast.js';
 import { DecisionRouter } from '../src/read-path/decision-router.js';
 import { ReadPipeline } from '../src/read-path/interceptor.js';
 import { estimateTokens, inspectCharacterFactsForRerank } from '../src/read-path/view-renderer.js';
@@ -17,7 +18,7 @@ import { MemoryStorageAdapter } from '../src/storage/adapter.js';
 import { MiniVCS } from '../src/storage/mini-vcs.js';
 import { callGeminiDecisions, callGeminiDecisionsBatched } from '../src/write-path/api-client.js';
 import { mergeChangeset, mergeEntityPages, purgeFloorRangeFromFiles, renameEntityPage } from '../src/write-path/merger.js';
-import { commitVaultTransaction } from '../src/write-path/vault-transaction.js';
+import { commitVaultTransaction, threeWayMergeFile } from '../src/write-path/vault-transaction.js';
 import { extractJsonObjectSlice, parseJsonObjectFromLlm, stripReasoningTags, unwrapCodeFence } from '../src/engine/llm-output.js';
 import {
     detectDecisionsVendor,
@@ -674,6 +675,101 @@ test('提交器从基准树复核整页锁，后台改写和删除均保留原�
     });
     assert.deepEqual(saved.lockedProtectedPaths, []);
     assert.equal((await vcs.readTreeFiles(saved.commit.tree))[lockedPath], nextFiles[lockedPath]);
+});
+
+test('写入安全：基准小节锁抵御删节和删页并允许手动编辑', async (t) => {
+    const modified = 'wiki/characters/岬枝.md';
+    const deleted = 'wiki/items/旧风铃.md';
+    const files = {
+        [modified]: [
+            '---', 'title: 岬枝', 'category: character', 'locked_sections: ["已知事实"]', '---',
+            '## 已知事实', '- [F4] 用杉木制帆桁。', '', '## 过往历程', '- [F2] 学习编绳。'
+        ].join('\n'),
+        [deleted]: '---\ntitle: 旧风铃\ncategory: item\n---\n## 概述 <!-- locked -->\n系着三枚陶片。'
+    };
+    const { vcs, commit: baseHead } = await setupVaultWithFiles(files, t);
+    const incoming = '---\ntitle: 岬枝\ncategory: character\n---\n## 过往历程\n- [F2] 学习编绳。\n- [F9] 完成新风帆。';
+    let disposedOnFailure = false;
+    await assert.rejects(commitVaultTransaction({
+        vcs, baseHead,
+        nextFiles: { ...files, [modified]: incoming, [LOOPS_LEDGER_PATH]: '{invalid json' },
+        reconcileLedger: { enabled: true, onCorrupt: 'throw' },
+        commitMeta: { source: 'auto', stagingVault: { dispose: () => { disposedOnFailure = true; } } }
+    }), /损坏/);
+    assert.equal(disposedOnFailure, true);
+    assert.equal((await vcs.getHeadCommit()).commitId, baseHead.commitId);
+
+    let disposed = 0;
+    const guarded = await commitVaultTransaction({
+        vcs, baseHead, nextFiles: { [modified]: incoming, [deleted]: null },
+        reconcileLedger: { enabled: true },
+        commitMeta: { source: 'auto', stagingVault: { dispose: () => { disposed += 1; } } }
+    });
+    assert.equal(guarded.rebased, false);
+    assert.equal(disposed, 1);
+    assert.deepEqual(guarded.lockedProtectedPaths, [modified, deleted]);
+    assert.deepEqual(guarded.lockedProtectedSections, [`${modified}##已知事实`, `${deleted}##概述`]);
+    assert.equal(guarded.finalFiles[deleted], files[deleted]);
+    assert.deepEqual(await vcs.readTreeFiles(guarded.commit.tree), guarded.finalFiles);
+    const sections = parsePageMarkdown(guarded.finalFiles[modified]).sections;
+    assert.deepEqual(sections.find((sec) => sec.heading === '已知事实'), parsePageMarkdown(files[modified]).sections[0]);
+    assert.deepEqual(sections.find((sec) => sec.heading === '过往历程'), parsePageMarkdown(incoming).sections[0]);
+
+    const manual = await commitVaultTransaction({
+        vcs, baseHead: guarded.commit, nextFiles: { [modified]: incoming }, commitMeta: { source: 'manual-edit' }
+    });
+    assert.deepEqual(manual.lockedProtectedPaths, []);
+    assert.deepEqual(manual.lockedProtectedSections, []);
+    assert.deepEqual(await vcs.readTreeFiles(manual.commit.tree), { [modified]: incoming });
+});
+
+test('写入安全：并发新小节锁贯穿三方合并且保留合法变更', async (t) => {
+    const relPath = 'wiki/characters/桐岫.md';
+    const base = [
+        '---', 'title: 桐岫', 'category: character', '---',
+        '## 已知事实', '- [F4] 清点了四只纸灯。', '', '## 过往历程', '- [F2] 学习绘图。'
+    ].join('\n');
+    const live = base.replace('## 已知事实', '## 已知事实 <!-- locked -->').replace('四只', '五只');
+    const incoming = base.replace('四只纸灯。', '四只纸灯。\n- [F81] 自动追加纸灯数量。')
+        .replace('学习绘图。', '学习绘图。\n- [F81] 修好铜制罗盘。');
+    const knownSection = (md) => parsePageMarkdown(md).sections.find((sec) => sec.heading === '已知事实');
+
+    for (const ancestor of [base, live]) {
+        const merged = threeWayMergeFile(ancestor, live, incoming, relPath);
+        assert.deepEqual(knownSection(merged), knownSection(live));
+        assert.match(merged, /修好铜制罗盘/);
+    }
+
+    const { vcs, commit: baseHead } = await setupVaultWithFiles({ [relPath]: base }, t);
+    const manual = await commitVaultTransaction({
+        vcs, baseHead, nextFiles: { [relPath]: live }, commitMeta: { source: 'manual-edit' }
+    });
+    let disposed = 0;
+    const tx = await commitVaultTransaction({
+        vcs, baseHead, nextFiles: { [relPath]: incoming },
+        reconcileLedger: { enabled: true },
+        commitMeta: { source: 'auto', stagingVault: { dispose: () => { disposed += 1; } } }
+    });
+    assert.equal(tx.rebased, true);
+    assert.equal(tx.commit.parentId, manual.commit.commitId);
+    assert.equal(disposed, 1);
+    assert.deepEqual(tx.lockedProtectedPaths, [relPath]);
+    assert.deepEqual(tx.lockedProtectedSections, [`${relPath}##已知事实`]);
+    assert.deepEqual(knownSection(tx.finalFiles[relPath]), knownSection(live));
+    assert.match(tx.finalFiles[relPath], /修好铜制罗盘/);
+    assert.deepEqual(await vcs.readTreeFiles(tx.commit.tree), tx.finalFiles);
+
+    const fromMerge = await commitVaultTransaction({
+        vcs, baseHead,
+        nextFiles: { [relPath]: base.replace('学习绘图。', '学习绘图。\n- [F82] 画完河口地形图。') },
+        threeWayMergeFile: (previous, current, pending, path) =>
+            threeWayMergeFile(previous, current, pending, path).replace('五只纸灯。', '六只纸灯。'),
+        commitMeta: { source: 'auto' }
+    });
+    assert.deepEqual(fromMerge.lockedProtectedPaths, [relPath]);
+    assert.deepEqual(fromMerge.lockedProtectedSections, [`${relPath}##已知事实`]);
+    assert.deepEqual(knownSection(fromMerge.finalFiles[relPath]), knownSection(live));
+    assert.match(fromMerge.finalFiles[relPath], /画完河口地形图/);
 });
 
 test('公共组件单一事实源：llm-output 清洗抽取、profile-protocol 识别规范化、dom-utils 转义与体积格式化', () => {

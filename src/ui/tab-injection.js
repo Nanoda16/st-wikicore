@@ -82,7 +82,7 @@ export function createInjectionTab(app) {
     let openBudgetPanel = false;
     let openWeightsPanel = false;
 
-    const bindNumField = (root, inputId, path, { min = 0, isFloat = false } = {}) => {
+    const bindNumField = (root, inputId, path, { min = 0, max = Infinity, isFloat = false } = {}) => {
         const input = root.querySelector(`#${inputId}`);
         if (!input) return;
         const syncActiveChips = (curVal) => {
@@ -94,7 +94,7 @@ export function createInjectionTab(app) {
         const commit = async (rawVal) => {
             const parsed = isFloat ? parseFloat(rawVal) : Math.floor(Number(rawVal));
             if (!Number.isFinite(parsed)) return;
-            const safeVal = Math.max(min, parsed);
+            const safeVal = Math.min(max, Math.max(min, parsed));
             input.value = String(safeVal);
             syncActiveChips(safeVal);
             await app.settingsStore.setPath(path, safeVal);
@@ -111,10 +111,11 @@ export function createInjectionTab(app) {
         const viewInspect = activeInspect || app.readPipeline.lastInspection;
         const decCfg = {
             mode: 'off',
-            timeoutMs: 2800,
+            timeoutMs: 4500,
             skipEmbeddingWhenTriggered: true,
             ...(inj.decision || {})
         };
+        const embTimeoutMs = Math.max(800, Math.min(30000, Number(inj.embeddingTimeoutMs ?? 5000) || 5000));
         const decisionProfileId = settings?.api?.activeProfiles?.decision || '';
         const decisionProfile = decisionProfileId
             ? ((settings.api.profiles || []).find((p) => p.id === decisionProfileId) || null)
@@ -468,15 +469,16 @@ export function createInjectionTab(app) {
         weightSec.innerHTML = `
             <details class="wc-disclosure" id="wc-weight-details" ${openWeightsPanel ? 'open' : ''}>
                 <summary>
-                    <span>高级：检索权重、决策超时与包裹指令</span>
-                    <span class="wc-tag" style="margin-left:auto;">超时 ${decCfg.timeoutMs}ms</span>
+                    <span>高级：检索权重、超时上限与包裹指令</span>
+                    <span class="wc-tag" style="margin-left:auto;">向量 ${embTimeoutMs}ms · 决策 ${decCfg.timeoutMs}ms</span>
                 </summary>
                 <div class="wc-disclosure-body">
                     <div class="wc-grid-2">
                         ${renderNumberWithRefs({ id: 'wc-num-bm25', label: 'BM25 关键词权重', value: inj.bm25Weight, min: 0, step: 0.1, refs: [0.5, 1.0, 1.5, 2.0] })}
                         ${renderNumberWithRefs({ id: 'wc-num-vecw', label: '语义向量权重', value: inj.vectorWeight ?? 0.6, min: 0, step: 0.1, refs: [0.3, 0.6, 1.0, 1.5] })}
                         ${renderNumberWithRefs({ id: 'wc-num-gboost', label: '双链图一跳加权', value: inj.graphNeighborBoost, min: 0, step: 0.05, refs: [0, 0.1, 0.2, 0.4] })}
-                        ${renderNumberWithRefs({ id: 'wc-num-dec-timeout', label: '决策模型硬超时上限', unit: 'ms', value: decCfg.timeoutMs, min: 800, step: 200, refs: [1800, 2800, 3500, 5000] })}
+                        ${renderNumberWithRefs({ id: 'wc-num-emb-timeout', label: '前台向量检索超时上限', unit: 'ms', value: embTimeoutMs, min: 800, max: 30000, step: 500, refs: [2500, 5000, 10000, 20000] })}
+                        ${renderNumberWithRefs({ id: 'wc-num-dec-timeout', label: '决策模型硬超时上限', unit: 'ms', value: decCfg.timeoutMs, min: 800, max: 30000, step: 500, refs: [3000, 5000, 10000, 20000] })}
                     </div>
                     <label class="wc-check-row">
                         <input type="checkbox" id="wc-dec-skip-emb" ${decCfg.skipEmbeddingWhenTriggered ? 'checked' : ''} />
@@ -500,7 +502,8 @@ export function createInjectionTab(app) {
         bindNumField(weightSec, 'wc-num-bm25', 'injection.bm25Weight', { min: 0, isFloat: true });
         bindNumField(weightSec, 'wc-num-vecw', 'injection.vectorWeight', { min: 0, isFloat: true });
         bindNumField(weightSec, 'wc-num-gboost', 'injection.graphNeighborBoost', { min: 0, isFloat: true });
-        bindNumField(weightSec, 'wc-num-dec-timeout', 'injection.decision.timeoutMs', { min: 800 });
+        bindNumField(weightSec, 'wc-num-emb-timeout', 'injection.embeddingTimeoutMs', { min: 800, max: 30000 });
+        bindNumField(weightSec, 'wc-num-dec-timeout', 'injection.decision.timeoutMs', { min: 800, max: 30000 });
         weightSec.querySelector('#wc-dec-skip-emb')?.addEventListener('change', (e) => {
             app.settingsStore.setPath('injection.decision.skipEmbeddingWhenTriggered', e.target.checked);
         });

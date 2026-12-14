@@ -527,12 +527,14 @@ export class ReadPipeline {
         let bestRetroEpisodeSim = 0;
         if (!skipEmbForDecision && this.embeddingIndex?.isEnabled() && combinedQuery && head?.vaultId) {
             const vecWeight = Math.max(0.1, Number(inj.vectorWeight ?? 0.6));
+            const embTimeoutMs = Math.max(800, Math.min(30000, Number(inj.embeddingTimeoutMs ?? 5000) || 5000));
             const embRes = await this.embeddingIndex.searchByQuery({
                 vaultId: head.vaultId,
                 treeHashes: head.tree || {},
                 secretMode: inj.secretMode || 'gm',
                 queryText: userQuery || combinedQuery,
-                topK: characterStateOnly ? Math.max(topK * 3, 16) : (topK * 2)
+                topK: characterStateOnly ? Math.max(topK * 3, 16) : (topK * 2),
+                timeoutMs: embTimeoutMs
             });
             embeddingInfo = {
                 active: Boolean(embRes.active),
@@ -754,7 +756,7 @@ export class ReadPipeline {
                     recentMessages: recentMessages.length ? recentMessages : allMessages.slice(-2),
                     lastStableMessage: stablePrevMsg,
                     secretMode: inj.secretMode || 'gm',
-                    timeoutOverrideMs: Math.max(1200, Number(decisionCfg.timeoutMs || 2800))
+                    timeoutOverrideMs: Math.max(1200, Math.min(30000, Number(decisionCfg.timeoutMs || 4500)))
                 });
                 decisionInfo = {
                     ...decisionInfo,

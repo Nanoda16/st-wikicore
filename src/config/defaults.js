@@ -325,6 +325,7 @@ export function createDefaultSettings() {
             wrapperInstruction: '以下是客观记忆档案与当前状态参考，请严格遵守认知边界与非事实标记，切勿在角色台词中直接复述档案标签或剧透角色不知情的机密。',
             bm25Weight: 1.0,
             vectorWeight: 0.6,
+            embeddingTimeoutMs: 5000,
             graphNeighborBoost: 0.20,
             maxFactsPerCharacter: 8,
             foldTokenThreshold: 3500,

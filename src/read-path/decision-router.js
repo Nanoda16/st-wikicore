@@ -600,7 +600,7 @@ export class DecisionRouter {
             mode,
             profile,
             protocol,
-            timeoutMs: Math.max(800, Math.min(8000, Number(dec.timeoutMs ?? 2800))),
+            timeoutMs: Math.max(800, Math.min(30000, Number(dec.timeoutMs ?? 4500))),
             skipEmbeddingWhenTriggered: dec.skipEmbeddingWhenTriggered !== false,
             connectionMode: settings?.api?.connectionMode || 'direct',
             useStProxy: Boolean(settings?.api?.useStProxy),

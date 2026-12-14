@@ -310,7 +310,7 @@ export class EmbeddingIndex {
         };
     }
 
-    /** 前台发消息时的语义向量检索：纯查已缓存向量绝不阻塞补算，2.5s 短超时容错静默降级。 */
+    /** 前台发消息时的语义向量检索：纯查已缓存向量绝不阻塞补算，超时自动容错静默降级。 */
     async searchByQuery({
         vaultId,
         filesMap = null,
@@ -318,9 +318,10 @@ export class EmbeddingIndex {
         secretMode = null,
         queryText = '',
         topK = 6,
-        timeoutMs = 2500,
+        timeoutMs = 5000,
         signal = null
     } = {}) {
+        const effTimeoutMs = Math.max(800, Math.min(30000, Number(timeoutMs ?? 5000) || 5000));
         const cfg = this.getActiveEmbeddingConfig();
         const mode = this._resolveSecretMode(secretMode);
         const cleanQuery = String(queryText || '').trim().slice(0, MAX_QUERY_CHARS);
@@ -380,7 +381,7 @@ export class EmbeddingIndex {
                 apiKey,
                 input: cleanQuery,
                 useStProxy: cfg.useStProxy,
-                timeoutMs,
+                timeoutMs: effTimeoutMs,
                 signal,
                 fetchImpl: this.fetchImpl
             });

@@ -202,9 +202,7 @@ export function loadOrBootstrapLedger(filesMap = {}) {
                     const idMatch = line.match(/^\[(fs-[^\]]+|lp-[^\]]+)\]/i);
                     const id = idMatch ? idMatch[1] : nextLoopId(ledger, 'fs');
                     const isExpired = /\[已作废\]|\[作废于F\d+\]/i.test(line);
-                    const floor = extractFloorFromLine(line);
-                    const cite = extractCiteFromLine(line);
-                    const text = cleanDisplayText(line);
+                    const { floorNum: floor, cite, cleanBody: text } = parseWikiBullet(line);
                     if (!text) continue;
                     ledger.items.push(normalizeItem({
                         id,
@@ -595,7 +593,7 @@ export function selectLoopsForAudit(ledger, {
     return out;
 }
 
-function normalizeAuditDecisionStatus(raw) {
+export function normalizeAuditDecisionStatus(raw) {
     const s = String(raw || '').trim().toLowerCase();
     if (!s) return '';
     if (/^(keep|open|active|unchanged|保持|继续|仍有效|未变)$/.test(s)) return 'keep';

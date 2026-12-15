@@ -189,6 +189,11 @@ export function createApiTab(app) {
                                 <input class="wc-input" id="wc-chat-conc" type="number" min="1" max="3" value="${chatProfile.concurrency ?? 1}" />
                             </label>
                         </div>
+                        <label class="wc-check-row">
+                            <input id="wc-chat-disable-response-format-json" type="checkbox" ${chatProfile.disableResponseFormatJson ? 'checked' : ''} />
+                            <span>关闭强制 <code>response_format: json_object</code></span>
+                        </label>
+                        <div class="wc-muted">通过提示词与 <code>&lt;wikicore_json&gt;</code> 协议返回 JSON，兼容不支持该参数的网关及拦截 <code>fetch</code> 的酒馆扩展。</div>
                     </div>
                 </details>
             ` : '<div class="wc-muted">暂无对话接口，请点击上方「新建接口」。</div>'}
@@ -205,10 +210,11 @@ export function createApiTab(app) {
             const timeoutMs = Math.max(5000, Number(mainSec.querySelector('#wc-chat-timeout')?.value ?? chatProfile.timeoutMs ?? 90000));
             const retries = Math.max(0, Number(mainSec.querySelector('#wc-chat-retries')?.value ?? chatProfile.retries ?? 2));
             const concurrency = Math.max(1, Number(mainSec.querySelector('#wc-chat-conc')?.value ?? chatProfile.concurrency ?? 1));
+            const disableResponseFormatJson = Boolean(mainSec.querySelector('#wc-chat-disable-response-format-json')?.checked ?? chatProfile.disableResponseFormatJson ?? false);
             await app.settingsStore.update((draft) => {
                 const target = draft.api.profiles.find((p) => p.id === chatProfile.id);
                 if (target) {
-                    Object.assign(target, { kind: 'chat', name, baseUrl, model, temperature, maxTokens, timeoutMs, retries, concurrency });
+                    Object.assign(target, { kind: 'chat', name, baseUrl, model, temperature, maxTokens, timeoutMs, retries, concurrency, disableResponseFormatJson });
                 }
                 return draft;
             });
@@ -237,6 +243,7 @@ export function createApiTab(app) {
                     baseUrl: 'https://api.openai.com/v1',
                     model: '',
                     cachedModels: [],
+                    disableResponseFormatJson: false,
                     temperature: 0.2,
                     maxTokens: 8192,
                     timeoutMs: 90000,

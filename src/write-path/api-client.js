@@ -5,7 +5,7 @@ import {
     getDefaultDecisionModel,
     normalizeDecisionsUrl
 } from '../config/profile-protocol.js';
-import { parseJsonObjectFromLlm } from '../engine/llm-output.js';
+import { getContentRefusalError, hasModelError, parseJsonObjectFromLlm } from '../engine/llm-output.js';
 
 export { detectDecisionsVendor, normalizeDecisionsUrl };
 export const normalizeGeminiDecisionsUrl = normalizeDecisionsUrl;
@@ -52,7 +52,7 @@ async function fetchWithTimeout(fetchImpl, url, init, timeoutMs = 60000, externa
     }
 }
 
-async function dispatchHttp({ url, method = 'GET', headers = {}, body = undefined, useStProxy = false, timeoutMs = 60000, fetchImpl = globalThis.fetch, signal = null }) {
+async function dispatchHttp({ url, method = 'GET', headers = {}, body = undefined, useStProxy = false, timeoutMs = 60000, fetchImpl = globalThis.fetch, signal = null, checkContentRefusal = false }) {
     if (typeof fetchImpl !== 'function') {
         throw new Error('当前环境缺少 fetch 实现');
     }
@@ -89,6 +89,8 @@ async function dispatchHttp({ url, method = 'GET', headers = {}, body = undefine
     }
 
     if (!res.ok) {
+        const refusal = checkContentRefusal && getContentRefusalError(text, json);
+        if (refusal) throw refusal;
         const detail = json?.error?.message || json?.message || text.slice(0, 240) || `HTTP ${res.status}`;
         const err = new Error(`API 请求失败 (${res.status}): ${detail}`);
         err.status = res.status;
@@ -188,6 +190,24 @@ export function supportsNativeTools(profile = null, connectionMode = 'direct') {
     return true;
 }
 
+function checkCompletionEnvelope(text, response) {
+    const refusal = getContentRefusalError(text, response);
+    if (refusal) throw refusal;
+    if (hasModelError(response)) {
+        throw Object.assign(new Error('接口返回上游错误信封'), { code: 'INVALID_MODEL_JSON' });
+    }
+}
+
+function readHostCompletion(response, model) {
+    if (response && typeof response === 'object') checkCompletionEnvelope(JSON.stringify(response), response);
+    const choice = response?.choices?.[0];
+    const content = typeof response === 'string'
+        ? response
+        : response?.content || choice?.message?.content || response?.message?.content || '';
+    const finishReason = choice?.finish_reason || response?.finish_reason || 'stop';
+    return { content: String(content), toolCalls: [], usedNativeTools: false, finishReason, model };
+}
+
 export async function chatCompletionTurn({
     profile,
     apiKey = '',
@@ -203,7 +223,7 @@ export async function chatCompletionTurn({
     minTimeoutMs = 10000,
     minMaxTokens = 512
 }) {
-    // 模式 2 / 3：复用酒馆主 API 或酒馆 Connection Profile（宿主通道仅返回纯文本）
+    // 模式 2 / 3：复用酒馆主 API 或酒馆 Connection Profile
     if (connectionMode === 'st_main' || connectionMode === 'st_profile') {
         const ctx = stContext || (typeof window !== 'undefined' ? window.SillyTavern?.getContext?.() : null);
         if (connectionMode === 'st_profile' && ctx?.ConnectionManagerRequestService?.sendRequest) {
@@ -212,13 +232,12 @@ export async function chatCompletionTurn({
                 messages,
                 profile?.maxTokens || 4096
             );
-            const content = typeof resp === 'string' ? resp : (resp?.content || resp?.choices?.[0]?.message?.content || '');
-            return { content: String(content || ''), toolCalls: [], usedNativeTools: false, finishReason: 'stop', model: profile?.model || '' };
+            return readHostCompletion(resp, profile?.model || '');
         }
         if (typeof ctx?.generateQuietPrompt === 'function') {
             const flatPrompt = messages.map((m) => `[${m.role}]\n${m.content}`).join('\n\n');
             const out = await ctx.generateQuietPrompt(flatPrompt, false, false);
-            return { content: String(out || ''), toolCalls: [], usedNativeTools: false, finishReason: 'stop', model: profile?.model || '' };
+            return readHostCompletion(out, profile?.model || '');
         }
         throw new Error('当前宿主未暴露 SillyTavern 生成接口，请切换为“自定义 OpenAI 兼容直连”模式');
     }
@@ -244,7 +263,7 @@ export async function chatCompletionTurn({
     // 推理模型（如 deepseek-reasoner）不支持部分采样参数与 json_object 约束，自动跳过以防空回/400
     if (!isReasoner) {
         payload.temperature = Number(profile.temperature ?? 0.2);
-        if (responseFormatJson) {
+        if (responseFormatJson && !profile?.disableResponseFormatJson) {
             payload.response_format = { type: 'json_object' };
         }
         if (Array.isArray(tools) && tools.length > 0) {
@@ -266,10 +285,12 @@ export async function chatCompletionTurn({
                 useStProxy,
                 timeoutMs,
                 fetchImpl,
-                signal
+                signal,
+                checkContentRefusal: true
             });
+            checkCompletionEnvelope(text, json);
             const choice = json?.choices?.[0];
-            const finishReason = choice?.finish_reason || '';
+            const finishReason = choice?.finish_reason || choice?.finishReason || '';
             const rawToolCalls = Array.isArray(choice?.message?.tool_calls) ? choice.message.tool_calls : [];
             const toolCalls = [];
             for (let i = 0; i < rawToolCalls.length; i++) {
@@ -313,10 +334,14 @@ export async function chatCompletionTurn({
             if (typeof content !== 'string' || !content.trim()) {
                 const hasReasoning = Boolean(choice?.message?.reasoning_content);
                 if (hasReasoning && finishReason === 'length') {
-                    throw new Error('推理模型思考链耗尽了 Max Tokens 导致正文为空：请将 Max Tokens 调大至 8192+ 或改用 deepseek-chat');
+                    throw Object.assign(new Error('推理模型思考链耗尽了 Max Tokens 导致正文为空：请将 Max Tokens 调大至 8192+ 或改用 deepseek-chat'), {
+                        code: 'REASONING_TRUNCATED'
+                    });
                 }
                 const preview = (text || '').slice(0, 160);
-                throw new Error(`接口返回空正文（finish_reason=${finishReason || 'unknown'}，原始片段：${preview || '空响应'}）`);
+                throw Object.assign(new Error(`接口返回空正文（finish_reason=${finishReason || 'unknown'}，原始片段：${preview || '空响应'}）`), {
+                    code: 'EMPTY_MODEL_RESPONSE'
+                });
             }
             return {
                 content,
@@ -344,9 +369,7 @@ export async function chatCompletionTurn({
             if (/MALFORMED_FUNCTION_CALL|function_call_filter/i.test(String(err?.message || ''))) {
                 throw err;
             }
-            if (!payload.response_format && /prohibited|prohibited_content|content_filter|block_reason|finish_reason=SAFETY/i.test(String(err?.message || ''))) {
-                throw err;
-            }
+            if (err.code === 'CONTENT_REFUSAL') throw err;
             if (signal?.aborted || attempt >= maxRetries) {
                 throw err;
             }

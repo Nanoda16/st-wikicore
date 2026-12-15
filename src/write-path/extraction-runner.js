@@ -2,19 +2,42 @@
 // 将错误分类、恢复策略规划与递归对半拆分执行解耦，消除深层嵌套 try/catch 与重复切分逻辑。
 
 import { makeBatchId } from './extractor.js';
+import { getContentRefusalError } from '../engine/llm-output.js';
 
-const CONTENT_REFUSAL_RE = /prohibited|prohibited_content|recitation|block_reason|content_filter|safety|policy|blocked|refus|拒绝|审查|拦截/i;
-const FORMAT_OR_EMPTY_RE = /JSON|为空|截断|不完整|格式不合法/i;
+const FORMAT_OR_EMPTY_RE = /JSON|空正文|为空|截断|不完整|格式不合法/i;
+const ERROR_SUMMARIES = {
+    CONTENT_REFUSAL: '上游触发内容安全拦截',
+    INVALID_MODEL_JSON: '副模型返回的 JSON 不完整或格式不合法',
+    EMPTY_MODEL_RESPONSE: '副模型返回空正文',
+    REASONING_TRUNCATED: '推理模型耗尽输出额度'
+};
 
 /** 将抽取阶段抛出的异常分类为明确的策略枚举。 */
 export function classifyExtractionError(err, signal = null) {
     if (signal?.aborted) return 'aborted';
+    if (err?.code === 'CONTENT_REFUSAL') return 'content_refusal';
+    if (err?.code === 'INVALID_MODEL_JSON' || err?.code === 'EMPTY_MODEL_RESPONSE') return 'format_or_truncated';
+    if (err?.code === 'REASONING_TRUNCATED') return 'other';
     const status = Number(err?.status || 0);
     if (status === 401 || status === 403 || status === 404) return 'fatal_auth';
-    const msg = String(err?.message || err || '');
-    if (CONTENT_REFUSAL_RE.test(msg)) return 'content_refusal';
+    if (err?.code) return 'other';
+    const msg = stripErrorDetails(err);
+    if (getContentRefusalError(msg)) return 'content_refusal';
     if (FORMAT_OR_EMPTY_RE.test(msg)) return 'format_or_truncated';
     return 'other';
+}
+
+function stripErrorDetails(err) {
+    return String(err?.message || err || '').split(/(?:返回|原始)片段\s*[:：]/, 1)[0].trim();
+}
+
+function summarizeExtractionError(err, kind) {
+    if (Object.hasOwn(ERROR_SUMMARIES, err?.code)) return ERROR_SUMMARIES[err.code];
+    const first = stripErrorDetails(err)
+        .split(/[（()）\[\]【】{}「」『』“”"《》‘’<>。！？；\r\n]|(?<=[.!?])\s/, 1)[0]
+        .replace(/[：:，,\s]+$/, '');
+    if (first && first.length <= 100) return first;
+    return kind === 'content_refusal' ? ERROR_SUMMARIES.CONTENT_REFUSAL : ERROR_SUMMARIES.INVALID_MODEL_JSON;
 }
 
 /** 合并对半切分后的前后两段结构化变更集。 */
@@ -167,7 +190,7 @@ export async function runBatchExtractionPipeline({
             throw firstErr;
         }
 
-        const errPreview = String(firstErr?.message || firstErr || '').slice(0, 60);
+        const errPreview = summarizeExtractionError(firstErr, errorKind);
         for (const step of plan) {
             const effSettings = buildEffectiveSettings(settings, step.useStPreset);
             const mid = Math.floor((startFloor + endFloor) / 2);

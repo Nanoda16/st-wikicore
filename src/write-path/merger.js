@@ -7,10 +7,12 @@ import {
     ensureSection,
     extractBulletCite,
     extractBulletFloor,
-    extractBulletFloorRefs,
+    extractBulletOwnerFloorRefs,
     formatSectionBullets,
     isPageLocked,
     isSectionLocked,
+    normalizeFrontmatterList,
+    parseBulletFloorPrefix,
     parsePageMarkdown,
     parseSectionBullets,
     serializePageMarkdown,
@@ -20,7 +22,12 @@ import { normalizePageId } from '../engine/vault-manager.js';
 import {
     EVENT_LINKS_PATH,
     computeEventFingerprint,
+    computeLegacyEventFingerprint,
+    extractEventTimeTag,
+    findBulletIndexByFingerprint,
+    findEventLinkByTimelineLine,
     inspectEventLinks,
+    matchIndexedEventBullet,
     normalizeEventBody,
     purgeEventLinksFloorRange,
     remapEventLinksEntity,
@@ -100,14 +107,28 @@ function makeCiteTag(rawRelPath, floor) {
     return floor > 0 ? ` cite:${rawRelPath}#F${padFloor(floor)}` : ` cite:${rawRelPath}`;
 }
 
-function appendUniqueBullet(sec, bulletText) {
+function appendUniqueBullet(sec, bulletText, alreadyRecorded = (line, text) => line === text) {
     const items = parseSectionBullets(sec.content);
     const norm = bulletText.trim();
     if (!norm) return false;
-    if (items.some((x) => x === norm)) return false;
+    if (items.some((line) => alreadyRecorded(line, norm))) return false;
     items.push(norm);
     sec.content = formatSectionBullets(items);
     return true;
+}
+
+function normalizeEventBulletForDedup(rawLine = '') {
+    return stripWikiCite(String(rawLine || ''))
+        .replace(/^[-*]\s+/, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+function appendEventBullet(sec, bullet) {
+    const normBullet = normalizeEventBulletForDedup(bullet);
+    return appendUniqueBullet(sec, bullet, (line, text) => line === text || (
+        Boolean(normBullet) && normalizeEventBulletForDedup(line) === normBullet
+    ));
 }
 
 /** 判定一条「未兑现约定 / 未回收伏笔 / 秘密」是否与目标核销描述指向同一事项（统一委托给待办账本同源匹配器）。 */
@@ -164,27 +185,25 @@ function locateMatchingBullet(bullets, queryText, {
     if (!Array.isArray(bullets) || bullets.length === 0) return none;
 
     // 1. 优先按稳定事件 ID 精确命中
-    if (eventId && eventIndex?.events?.length) {
-        const ev = eventIndex.events.find((e) => e.id === eventId);
-        const target = ev?.targets?.find((t) => !relPath || t.relPath === relPath);
-        const fp = target?.fingerprint || ev?.fingerprint || '';
-        if (fp) {
-            const index = bullets.findIndex((b) => computeEventFingerprint(b) === fp);
-            if (index >= 0) {
-                if (bullets.slice(index + 1).some((b) => computeEventFingerprint(b) === fp)) {
-                    return { status: 'ambiguous', index: -1, matchType: 'event_id' };
-                }
-                return { status: 'matched', index, matchType: 'event_id' };
-            }
-        }
+    const ev = eventId && eventIndex?.events?.find((item) => item.id === eventId);
+    if (eventId && !ev) return { status: 'conflict', index: -1, matchType: 'event_id' };
+    if (ev) {
+        const target = ev.targets?.find((t) => !relPath || t.relPath === relPath);
+        const match = matchIndexedEventBullet(bullets, ev, {
+            fingerprint: target?.fingerprint || ev.fingerprint,
+            sourceText: queryText,
+            names: selfNames,
+            sameFloor: eventIndex.events.filter((item) => item.floor === ev.floor),
+            floor: extractBulletFloor(queryText, 0)
+        });
+        return { ...match, matchType: 'event_id' };
     }
 
     const rawQuery = String(queryText || '').trim();
     if (!rawQuery) return none;
 
     // 若查询中自带显式楼层号 [Fxxx]，优先限定该楼层
-    const explicitFloorMatch = rawQuery.match(/\[?F0*(\d+)\]?/i);
-    const explicitFloor = explicitFloorMatch ? Number(explicitFloorMatch[1]) : 0;
+    const explicitFloor = extractBulletFloor(rawQuery, 0);
 
     const cleanQueryBody = normalizeEventBody(rawQuery);
     const queryFp = computeEventFingerprint(cleanQueryBody);
@@ -355,7 +374,7 @@ function normalizeStoryTimeLabel(raw = '') {
 
 /** 从时间线条目提取归一化后的剧情时间坐标键（如 [F315][同步视角·第3天·夜] -> 第3天夜），用于确定性聚拢平行视角。 */
 export function extractTimelineStoryTimeKey(line = '') {
-    const m = String(line || '').match(/^\[F\d+\]\[([^\]]+)\]/);
+    const m = parseBulletFloorPrefix(line)?.rest.match(/^\[(?!\[)([^\[\]]+)\]/);
     if (!m) return '';
     let tag = m[1].trim();
     if (!tag || TIMELINE_NON_TIME_TAGS.has(tag.toLowerCase())) return '';
@@ -464,6 +483,43 @@ export async function mergeChangeset({
         return clean;
     };
 
+    // 内联双链与实体正名共用别名表。
+    const normalizeInlineLinks = (text) => {
+        const s = String(text || '');
+        if (!s.includes('[[')) return s;
+        return s.replace(/\[\[([^\]|]+)(\|[^\]]*)?\]\]/g, (m, rawName, pipe) => {
+            const canonical = aliasToCanonicalTitle.get(rawName.trim().toLowerCase());
+            return canonical ? `[[${canonical}${pipe || ''}]]` : m;
+        });
+    };
+
+    const normalizeWikiLinks = (relPath, cached, onSectionChanged) => {
+        const before = nextFiles[relPath];
+        if (!before.includes('[[')) return;
+        const normalized = normalizeInlineLinks(before);
+        if (normalized === before) return;
+        const page = cached || parsePageMarkdown(before);
+        if (isPageLocked(page)) return;
+        page.intro = normalizeInlineLinks(page.intro);
+        for (const sec of page.sections) {
+            if (isSectionLocked(page, sec.heading)) continue;
+            const content = normalizeInlineLinks(sec.content);
+            if (content === sec.content) continue;
+            onSectionChanged?.(sec.heading, sec.content);
+            sec.content = content;
+        }
+        if (!cached) {
+            nextFiles[relPath] = page.sections.some((sec) => sec.locked) ? serializePageMarkdown(page) : normalized;
+        }
+    };
+
+    const registerAliases = (title, aliases) => {
+        for (const alias of normalizeFrontmatterList(aliases)) {
+            const key = alias.toLowerCase();
+            if (!aliasToCanonicalTitle.has(key)) aliasToCanonicalTitle.set(key, title);
+        }
+    };
+
     const isBlacklisted = (name) => blacklist.has(String(name || '').trim().toLowerCase());
 
     const protectedLogs = [];
@@ -509,9 +565,7 @@ export async function mergeChangeset({
             nextFiles[relPath] = md;
             pageIdToPath.set(pid, relPath);
             aliasToCanonicalTitle.set(name.toLowerCase(), name);
-            for (const a of meta.aliases || []) {
-                aliasToCanonicalTitle.set(a.toLowerCase(), name);
-            }
+            registerAliases(name, meta.aliases || []);
             changeLog.push({ type: 'create_entity', entity: name, relPath, category });
         }
 
@@ -554,12 +608,9 @@ export async function mergeChangeset({
             protectedLogs.push(`整页已锁定，跳过新实体元数据合并：${entry.name}`);
             continue;
         }
-        const aliasSet = new Set(entry.page.frontmatter.aliases || []);
-        if (ne.name !== entry.name) aliasSet.add(ne.name);
-        for (const a of ne.aliases || []) {
-            if (a && a !== entry.name) aliasSet.add(a);
-        }
-        entry.page.frontmatter.aliases = Array.from(aliasSet);
+        const aliases = normalizeFrontmatterList([...entry.page.frontmatter.aliases, ne.name, ...(ne.aliases || [])]);
+        entry.page.frontmatter.aliases = Array.from(new Set(aliases.filter((alias) => alias !== entry.name)));
+        registerAliases(entry.name, entry.page.frontmatter.aliases);
         if (!entry.page.frontmatter.summary && ne.summary) {
             entry.page.frontmatter.summary = ne.summary;
         }
@@ -575,10 +626,80 @@ export async function mergeChangeset({
     }
     let eventLinksTouched = false;
 
+    // 先正名存量事实，再建立本批事件身份；重试时可以命中同一个事实和 ID。
+    const targetPaths = new Set(eventIndex?.events.flatMap((ev) => ev.targets.map((t) => t.relPath)));
+    const refreshedTargets = new Map();
+    const targetKey = (relPath, section, floor, fingerprint) => JSON.stringify([relPath, section, floor, fingerprint]);
+    for (const relPath of Object.keys(nextFiles)) {
+        if (!relPath.startsWith('wiki/') || !relPath.endsWith('.md')) continue;
+        normalizeWikiLinks(relPath, parsedCache.get(relPath), targetPaths.has(relPath) ? (section, before) => {
+            for (const bullet of parseSectionBullets(before)) {
+                const floor = extractBulletFloor(bullet, 0);
+                const normalized = normalizeInlineLinks(bullet);
+                const fp = computeEventFingerprint(normalized);
+                for (const previous of new Set([computeEventFingerprint(bullet), computeLegacyEventFingerprint(bullet)])) {
+                    const key = targetKey(relPath, section, floor, previous);
+                    refreshedTargets.set(key, refreshedTargets.has(key) ? '' : normalized === bullet ? previous : fp);
+                }
+            }
+        } : undefined);
+    }
+    for (const ev of eventIndex?.events || []) {
+        const previousFp = ev.fingerprint;
+        const summary = normalizeInlineLinks(ev.summary);
+        if (summary !== ev.summary) {
+            ev.summary = summary;
+            ev.fingerprint = computeEventFingerprint(summary);
+            eventLinksTouched = true;
+        }
+        for (const field of ['actors', 'witnesses']) {
+            const names = [...new Set(ev[field].map((name) => resolveName(name)))];
+            if (names.length !== ev[field].length || names.some((name, i) => name !== ev[field][i])) {
+                ev[field] = names;
+                eventLinksTouched = true;
+            }
+        }
+        for (const target of ev.targets) {
+            let fp = refreshedTargets.get(targetKey(target.relPath, target.section, ev.floor, target.fingerprint));
+            if (fp === undefined && target.fingerprint === previousFp && ev.fingerprint !== previousFp) {
+                // 兼容已经正名 Markdown、索引仍保留旧指纹的历史写入。
+                const page = parsedCache.get(target.relPath) || nextFiles[target.relPath];
+                if (findBulletIndexByFingerprint(page, target.section, ev.fingerprint, ev.floor, ev.summary) >= 0) {
+                    fp = ev.fingerprint;
+                }
+            }
+            if (fp && fp !== target.fingerprint) {
+                target.fingerprint = fp;
+                eventLinksTouched = true;
+            }
+        }
+    }
+
     const timelineLines = [];
     const flashbackTimelineLines = [];
     const normalizedEvents = [];
     const batchDefaultTime = normalizeStoryTimeLabel(changeset.story_time?.start || changeset.story_time?.end || '');
+    // 预统计同楼层同正文下是否出现多个不同剧情时间，用于人物页事实保留时间标签避免合并冲突
+    const storyTimesByFloorFp = new Map();
+    for (const ev of changeset.events || []) {
+        const fl = normalizeBatchFloor(ev.floor, floorRange);
+        let reality = String(ev.reality || 'fact').trim().toLowerCase();
+        let temporal = String(ev.temporal || 'present').trim().toLowerCase();
+        if (reality === 'flashback') { reality = 'fact'; temporal = 'flashback'; }
+        if (reality !== 'fact' || temporal === 'flashback') continue;
+        const summaryNorm = normalizeInlineLinks(String(ev.summary || ''));
+        const fp = computeEventFingerprint(summaryNorm);
+        const evTime = normalizeStoryTimeLabel(ev.story_time || ev.storyTime || '') || (temporal === 'present' ? batchDefaultTime : '');
+        if (!fp || !evTime) continue;
+        const key = `${fl}:${fp}`;
+        if (!storyTimesByFloorFp.has(key)) storyTimesByFloorFp.set(key, new Set());
+        storyTimesByFloorFp.get(key).add(evTime);
+    }
+    for (const ev of eventIndex?.events || []) {
+        if (ev.reality !== 'fact' || ev.temporal === 'flashback' || !ev.storyTime || !ev.fingerprint) continue;
+        const key = `${ev.floor}:${ev.fingerprint}`;
+        if (storyTimesByFloorFp.has(key)) storyTimesByFloorFp.get(key).add(ev.storyTime);
+    }
     for (const ev of changeset.events || []) {
         const fl = normalizeBatchFloor(ev.floor, floorRange);
         const cite = makeCiteTag(rawRelPath, fl);
@@ -592,16 +713,16 @@ export async function mergeChangeset({
         }
         const evStoryTime = normalizeStoryTimeLabel(ev.story_time || ev.storyTime || '');
         const effectiveStoryTime = evStoryTime || (temporal === 'present' ? batchDefaultTime : '');
-        normalizedEvents.push({ ...ev, floor: fl, reality, temporal, story_time: effectiveStoryTime, actors, witnesses });
+        const summaryStr = normalizeInlineLinks(ev.summary);
+        normalizedEvents.push({ ...ev, summary: summaryStr, floor: fl, reality, temporal, story_time: effectiveStoryTime, actors, witnesses });
         const actorSet = new Set(actors);
-        const summaryStr = String(ev.summary || '');
         const evTargets = [];
 
         if (reality === 'fact' && temporal === 'flashback') {
             // 真实发生过的过往回忆/前史：不混入梦境/谎言非事实区，也不污染当下主时间线，
             // 写入相关角色「过往历程」与 timeline.md 的「过往回忆与前史补完」独立分区。
             const fbTag = evStoryTime ? `[过往回忆·${evStoryTime}]` : '[过往回忆]';
-            const fbLine = `[F${fl}]${fbTag} ${ev.summary}${cite}`;
+            const fbLine = `[F${fl}]${fbTag} ${summaryStr}${cite}`;
             const targetNames = actors.length > 0 ? actors : witnesses;
             for (const tName of targetNames) {
                 const entry = loadOrCreateEntity(tName, 'character', { first_floor: fl });
@@ -611,7 +732,7 @@ export async function mergeChangeset({
                     continue;
                 }
                 const sec = ensureSection(entry.page, '过往历程');
-                appendUniqueBullet(sec, fbLine);
+                appendEventBullet(sec, fbLine);
                 evTargets.push({ relPath: entry.relPath, section: '过往历程', fingerprint: computeEventFingerprint(fbLine) });
                 entry.page.frontmatter.updated_through = Math.max(Number(entry.page.frontmatter.updated_through || 0), fl);
                 addSourceIfMissing(entry.page, rawRelPath);
@@ -627,13 +748,22 @@ export async function mergeChangeset({
             const timelineTimeTag = temporal === 'parallel'
                 ? (effectiveStoryTime ? `[同步视角·${effectiveStoryTime}]` : '[同步视角]')
                 : (effectiveStoryTime ? `[${effectiveStoryTime}]` : '');
-            const factLine = `[F${fl}] ${parallelPrefix}${ev.summary}${cite}`;
+            const evFp = computeEventFingerprint(summaryStr);
+            const hasMultiTimeOnFloor = Boolean(effectiveStoryTime && evFp && (storyTimesByFloorFp.get(`${fl}:${evFp}`)?.size || 0) > 1);
+            // 显式指定事件时间坐标（或同楼层同正文存在多时间事件）时，人物页事实直接保留 [时间] 标签，保证同批、分批与并发合并全链路一致
+            const factTimeTag = temporal !== 'parallel' && (evStoryTime || (hasMultiTimeOnFloor ? effectiveStoryTime : ''))
+                ? `[${evStoryTime || effectiveStoryTime}]`
+                : '';
+            const factLine = factTimeTag
+                ? `[F${fl}]${factTimeTag} ${summaryStr}${cite}`
+                : `[F${fl}] ${parallelPrefix}${summaryStr}${cite}`;
             for (const wName of recipients) {
                 if (filterBystanders && !actorSet.has(wName)) {
                     const pid = normalizePageId(wName);
                     const rp = pageIdToPath.get(pid);
-                    const existAliases = rp && nextFiles[rp] ? (parsePageMarkdown(nextFiles[rp]).frontmatter.aliases || []) : [];
-                    const mentioned = summaryStr.includes(wName) || existAliases.some((a) => a && summaryStr.includes(a));
+                    const page = parsedCache.get(rp) || (nextFiles[rp] && parsePageMarkdown(nextFiles[rp]));
+                    const existAliases = normalizeFrontmatterList(page?.frontmatter.aliases);
+                    const mentioned = summaryStr.includes(wName) || existAliases.some((alias) => summaryStr.includes(alias));
                     if (!mentioned) continue;
                 }
                 const entry = loadOrCreateEntity(wName, 'character', { first_floor: fl });
@@ -643,16 +773,34 @@ export async function mergeChangeset({
                     continue;
                 }
                 const sec = ensureSection(entry.page, '已知事实');
-                appendUniqueBullet(sec, factLine);
+                // 兼容历史无时间标签事实：若人物页该楼层存在同正文无时间标签旧事实且在事件索引中唯一对应另一时间，原地补标避免失配
+                if (factTimeTag && eventIndex) {
+                    const bullets = parseSectionBullets(sec.content);
+                    const untaggedIdx = bullets.findIndex((b) => extractBulletFloor(b, 0) === fl
+                        && !extractEventTimeTag(b)
+                        && computeEventFingerprint(b) === evFp);
+                    if (untaggedIdx >= 0) {
+                        const existingDated = eventIndex.events.filter((e) => e.floor === fl
+                            && e.fingerprint === evFp
+                            && e.storyTime
+                            && e.storyTime !== (evStoryTime || effectiveStoryTime)
+                            && e.targets.some((t) => t.relPath === entry.relPath));
+                        if (existingDated.length === 1) {
+                            bullets[untaggedIdx] = bullets[untaggedIdx].replace(/^(\[F0*\d+\])\s+/, `$1[${existingDated[0].storyTime}] `);
+                            sec.content = formatSectionBullets(bullets);
+                        }
+                    }
+                }
+                appendEventBullet(sec, factLine);
                 evTargets.push({ relPath: entry.relPath, section: '已知事实', fingerprint: computeEventFingerprint(factLine) });
                 entry.page.frontmatter.updated_through = Math.max(Number(entry.page.frontmatter.updated_through || 0), fl);
                 addSourceIfMissing(entry.page, rawRelPath);
             }
-            timelineLines.push(`[F${fl}]${timelineTimeTag} ${ev.summary}${cite}`);
+            timelineLines.push(`[F${fl}]${timelineTimeTag} ${summaryStr}${cite}`);
         } else {
             // dream / imagination / lie / rumor 强制隔离至「## 非事实记录」，绝不混入事实区！
             const targetNames = actors.length > 0 ? actors : witnesses;
-            const nonFactLine = `[F${fl}][${reality}] ${ev.summary}${cite}`;
+            const nonFactLine = `[F${fl}][${reality}] ${summaryStr}${cite}`;
             for (const tName of targetNames) {
                 const entry = loadOrCreateEntity(tName, 'character', { first_floor: fl });
                 if (!entry) continue;
@@ -684,7 +832,12 @@ export async function mergeChangeset({
 
     // 3. 处理 entity_ops（精准定位到指定小节并受 🔒 锁保护）
     const riskSignals = [];
+    const isValidOpScalar = (v) => (typeof v === 'string' && v.trim().length > 0) || (typeof v === 'number' && Number.isFinite(v));
+    const isValidOptScalar = (v) => v === undefined || v === null || typeof v === 'string' || (typeof v === 'number' && Number.isFinite(v));
     for (const op of changeset.entity_ops || []) {
+        if ((op.op === 'set_state' || op.op === 'set_status' || op.op === 'set_core') && !isValidOpScalar(op.value)) continue;
+        if (op.op === 'set_state' && !isValidOptScalar(op.field)) continue;
+        if (op.op === 'set_relation' && (!isValidOpScalar(op.target) || !isValidOpScalar(op.value))) continue;
         const canonical = resolveName(op.entity, op.category || '');
         if (!canonical || isBlacklisted(canonical)) continue;
         const entry = loadOrCreateEntity(canonical, op.category || 'character', { first_floor: op.floor || floorRange[1] });
@@ -784,8 +937,10 @@ export async function mergeChangeset({
             const prevItems = parseSectionBullets(sec.content);
             const selfNames = [entry.name, ...(entry.page.frontmatter?.aliases || [])];
             const matchQuery = op.target || op.value;
-            const { status, index: hitIdx } = locateMatchingBullet(prevItems, matchQuery, { selfNames });
-            if (status === 'ambiguous') continue;
+            const { status, index: hitIdx } = locateMatchingBullet(prevItems, matchQuery, {
+                selfNames, eventIndex, relPath: entry.relPath, eventId: op.event_id
+            });
+            if (status === 'ambiguous' || status === 'conflict') continue;
             const fromTag = op.from ? `[转述自:${resolveName(op.from)}] ` : '';
             if (op.op === 'retire_hearsay' || !op.value) {
                 if (hitIdx >= 0) {
@@ -828,7 +983,7 @@ export async function mergeChangeset({
             }
             const secretSec = entry.page.sections.find((s) => s.heading === '秘密');
             const prevSecrets = secretSec ? parseSectionBullets(secretSec.content) : [];
-            const matchQuery = op.target || op.value;
+            const matchQuery = op.target || (op.event_id && op.op === 'evolve_secret' ? '' : op.value);
             const hitIdx = findBestMatchingBulletIndex(prevSecrets, matchQuery, {
                 allowFuzzy: false, eventIndex, relPath: entry.relPath, eventId: op.event_id || ''
             });
@@ -893,12 +1048,16 @@ export async function mergeChangeset({
             ledgerTouched = true;
         } else if (op.op === 'resolve_promise') {
             const query = op.value || op.target;
-            if (!query) continue;
+            const requestedId = String(op.event_id || '').trim().toLowerCase();
+            const promise = !query && requestedId && ledger.items.find((item) =>
+                item.kind === 'promise' && item.id.toLowerCase() === requestedId && item.owners.includes(entry.name));
+            if (!query && !promise) continue;
             if (isSectionLocked(entry.page, '未兑现约定')) {
                 protectedLogs.push(`小节已锁定，跳过核销 [${entry.name}##未兑现约定]`);
                 continue;
             }
             const closed = closeLoopItems(ledger, {
+                id: promise?.id,
                 queryText: query,
                 owner: entry.name,
                 status: 'resolved',
@@ -907,14 +1066,14 @@ export async function mergeChangeset({
             });
             if (closed.length > 0) {
                 ledgerTouched = true;
-                changeLog.push({ type: 'resolve_promise', entity: entry.name, removedCount: closed.length, detail: query, floor: fl });
+                changeLog.push({ type: 'resolve_promise', entity: entry.name, removedCount: closed.length, detail: query || promise.id, floor: fl });
                 const fsLinked = loadExistingMeta('wiki/_meta/foreshadowing.md', '伏笔与未解悬念追踪');
                 if (fsLinked && !isPageLocked(fsLinked)) {
                     fsLinked.frontmatter.updated_through = Math.max(Number(fsLinked.frontmatter.updated_through || 0), fl);
                 }
             }
         } else if (op.op === 'supersede_fact') {
-            const query = op.value || op.target;
+            const query = normalizeInlineLinks(op.value || op.target);
             if (!query && !op.event_id) continue;
             const lock = checkTransitionLocks(entry.page, '已知事实', '过往历程');
             if (lock) {
@@ -931,6 +1090,7 @@ export async function mergeChangeset({
                     relPath: entry.relPath,
                     eventId: op.event_id || ''
                 });
+                if (hitIdx < 0 && op.event_id) continue;
                 if (hitIdx >= 0) {
                     const [oldLine] = prevFacts.splice(hitIdx, 1);
                     factSec.content = formatSectionBullets(prevFacts);
@@ -938,11 +1098,17 @@ export async function mergeChangeset({
                     const cleanOld = oldLine.replace(/^\[已被F\d+取代\]\s*/, '').trim();
                     appendUniqueBullet(histSec, `[已被F${fl}取代] ${cleanOld}`);
                     if (eventLinksWritable && eventIndex) {
-                        const oldFp = computeEventFingerprint(oldLine);
+                        const knownTargets = eventIndex.events.filter((e) => e.targets.some((t) => t.relPath === entry.relPath));
                         const linkedEv = (op.event_id && eventIndex.events.find((e) => e.id === op.event_id))
-                            || eventIndex.events.find((e) => e.fingerprint === oldFp && e.targets.some((t) => t.relPath === entry.relPath));
+                            || findEventLinkByTimelineLine({ events: knownTargets }, extractBulletFloor(oldLine, 0), oldLine);
                         if (linkedEv) {
-                            linkedEv.supersededByFloor = fl;
+                            const fingerprint = computeEventFingerprint(oldLine);
+                            const migratedSummary = computeLegacyEventFingerprint(oldLine) === linkedEv.fingerprint
+                                && fingerprint !== linkedEv.fingerprint ? normalizeEventBody(oldLine) : linkedEv.summary;
+                            upsertEventLink(eventIndex, {
+                                ...linkedEv, summary: migratedSummary, supersededByFloor: fl,
+                                targets: [{ relPath: entry.relPath, section: '过往历程', fingerprint }]
+                            });
                             eventLinksTouched = true;
                         }
                     }
@@ -993,13 +1159,13 @@ export async function mergeChangeset({
         if (flashbackTimelineLines.length > 0) {
             const fbSec = ensureSection(timelinePage, '过往回忆与前史补完');
             if (!isSectionLocked(timelinePage, '过往回忆与前史补完')) {
-                for (const line of flashbackTimelineLines) appendUniqueBullet(fbSec, line);
+                for (const line of flashbackTimelineLines) appendEventBullet(fbSec, line);
             }
         }
         if (timelineLines.length > 0) {
             const sec = ensureSection(timelinePage, '事件年表');
             if (!isSectionLocked(timelinePage, '事件年表')) {
-                for (const line of timelineLines) appendUniqueBullet(sec, line);
+                for (const line of timelineLines) appendEventBullet(sec, line);
             }
         }
         timelinePage.frontmatter.updated_through = floorRange[1];
@@ -1249,48 +1415,13 @@ export async function mergeChangeset({
     // 副模型常在事实正文里写 [[小雪]] / [[半枚残玉]] 这类别名双链，若不归一，
     // WASM wiki_lint 只按页标题精确匹配，会把它们全报成 BROKEN_LINK。
     // 只改写能被别名表（页标题 / frontmatter aliases / 强制正名表）确定的链接，未知链接原样保留。
-    const normalizeInlineLinks = (text) => {
-        const s = String(text || '');
-        if (!s.includes('[[')) return s;
-        return s.replace(/\[\[([^\]|]+)(\|[^\]]*)?\]\]/g, (m, rawName, pipe) => {
-            const canonical = aliasToCanonicalTitle.get(String(rawName).trim().toLowerCase());
-            return canonical ? `[[${canonical}${pipe || ''}]]` : m;
-        });
-    };
     for (const relPath of Object.keys(nextFiles)) {
         if (!relPath.startsWith('wiki/') || !relPath.endsWith('.md')) continue;
-        const before = nextFiles[relPath];
-        if (!before.includes('[[')) continue;
-        const normalized = normalizeInlineLinks(before);
-        if (normalized === before) continue;
-        const page = parsePageMarkdown(before);
-        if (isPageLocked(page)) continue;
-        if (!page.sections.some((sec) => sec.locked)) {
-            nextFiles[relPath] = normalized;
-            continue;
-        }
-        page.intro = normalizeInlineLinks(page.intro);
-        for (const sec of page.sections) {
-            if (!sec.locked) sec.content = normalizeInlineLinks(sec.content);
-        }
-        nextFiles[relPath] = serializePageMarkdown(page);
+        normalizeWikiLinks(relPath);
     }
 
     // 6.6 在内联双链归一完成后统一落盘轻量事件索引，确保索引正文、指纹与 Markdown 页面严格同源
     if (eventLinksWritable && eventIndex && eventLinksTouched) {
-        for (const ev of eventIndex.events) {
-            if (ev.summary && ev.summary.includes('[[')) {
-                const normalizedSum = normalizeInlineLinks(ev.summary);
-                if (normalizedSum !== ev.summary) {
-                    ev.summary = normalizedSum;
-                    const newFp = computeEventFingerprint(normalizedSum);
-                    if (newFp) {
-                        ev.fingerprint = newFp;
-                        for (const t of ev.targets || []) t.fingerprint = newFp;
-                    }
-                }
-            }
-        }
         eventIndex.updatedThrough = Math.max(Number(eventIndex.updatedThrough || 0), Number(floorRange[1] || 0));
         nextFiles[EVENT_LINKS_PATH] = serializeEventLinks(eventIndex);
     }
@@ -1342,7 +1473,7 @@ export function purgeFloorRangeFromFiles(files, startFloor, endFloor, { preserve
     let removed = 0;
     const inRange = (n) => n >= startFloor && n <= endFloor;
 
-    const lineFloorRefs = (line) => extractBulletFloorRefs(line);
+    const lineFloorRefs = (line) => extractBulletOwnerFloorRefs(line);
 
     for (const relPath of Object.keys(out)) {
         // 本幕摘要页：文件名区间与重编区间重叠的整页删除（将由新批次重建）

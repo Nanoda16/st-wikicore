@@ -3,8 +3,10 @@
 import { DEFAULT_PROMPTS, DEFAULT_STRIP_TAGS, LOCKED_EXTRACTION_SCHEMA, resolveExtractDetailPreset } from '../config/defaults.js';
 import { hash8 } from '../storage/mini-vcs.js';
 import { createFloorSpace, isCompilableMessage } from '../engine/floors.js';
-import { extractJsonObjectSlice } from '../engine/llm-output.js';
-import { loadOrBootstrapLedger, selectLoopsForAudit } from '../engine/loop-ledger.js';
+import {
+    extractTaggedBlock, getContentRefusalError, hasChangesetStructure, hasModelError, stripReasoningTags, unwrapCodeFence
+} from '../engine/llm-output.js';
+import { loadOrBootstrapLedger, normalizeAuditDecisionStatus, selectLoopsForAudit } from '../engine/loop-ledger.js';
 import { parsePageMarkdown, parseSectionBullets } from '../engine/markdown-ast.js';
 import { composeMessagesWithStPreset } from './st-preset-bridge.js';
 
@@ -337,141 +339,174 @@ export function buildExtractionMessages({ rawBatch, batchId, entityIndex, settin
 }
 
 function extractJsonObjectText(rawText) {
-    return extractJsonObjectSlice(rawText, {
-        tagName: 'wikicore_json',
-        includeExtendedThink: false,
-        allowTruncated: true
-    });
+    const clean = unwrapCodeFence(stripReasoningTags(extractTaggedBlock(rawText)));
+    if (/^[{\["]/.test(clean)) return clean;
+    const first = clean.indexOf('{');
+    return first < 0 ? clean : clean.slice(first);
 }
 
-// 截断 JSON 自动闭合修复器：救回因模型输出触及 max_tokens 而在末尾截断的合法前缀
-export function repairTruncatedJson(rawText) {
-    let s = extractJsonObjectText(rawText);
-    if (!s) throw new Error('模型返回内容为空（请检查 API Key、模型 ID 及 Max Tokens 设置）');
+function invalidModelJson(rawText) {
+    const sample = String(rawText || '').slice(0, 180).replace(/\s+/g, ' ');
+    return Object.assign(new Error(
+        `副模型返回的 JSON 不完整或格式不合法（常见原因：单批楼层原文过长导致输出触及 Max Tokens 截断）。返回片段：${sample}`
+    ), { code: 'INVALID_MODEL_JSON' });
+}
 
-    // 先尝试直接解析（含去除尾逗号的小容错）
+function tryParseJson(text) {
     try {
-        return JSON.parse(s);
+        return JSON.parse(text);
     } catch {
-        // 如果末尾多出了非 JSON 尾部文字，截到最后一个 } 再试
-        const lastBrace = s.lastIndexOf('}');
-        if (lastBrace > 0) {
-            try {
-                return JSON.parse(s.slice(0, lastBrace + 1));
-            } catch {
-                // 继续走截断修复
-            }
-        }
+        return undefined;
     }
+}
 
-    // 扫描字符串与嵌套栈，记录最后一个安全的边界位置并自动补全缺失的闭合括号
-    let inStr = false;
-    let escaped = false;
-    const stack = [];
+function checkModelJson(rawText, parsed) {
+    const refusal = getContentRefusalError(rawText, parsed);
+    if (refusal) throw refusal;
+    return parsed;
+}
+
+const CHANGESET_LIST_KEY_SET = new Set([
+    'events', 'entity_ops', 'new_entities', 'foreshadowing_ops',
+    'loop_audit', 'conflicts', 'active_cast', 'locations'
+]);
+const BLOCKED_OR_ERROR_ROOT_KEYS = new Set([
+    'error', 'message', 'detail', 'description', 'code', 'type', 'status', 'ok',
+    'refusal', 'finish_reason', 'finishReason', 'blockReason', 'block_reason',
+    'promptFeedback', 'choices', 'candidates'
+]);
+
+/** 只补齐根对象和数组。未闭合的子对象按最后一个完整边界舍弃。 */
+export function repairTruncatedJson(rawText, { allowLossy = true } = {}) {
+    const original = tryParseJson(rawText);
+    if (original !== undefined) return checkModelJson(rawText, original);
+    const s = extractJsonObjectText(rawText);
+    if (!s) {
+        throw getContentRefusalError(rawText) || Object.assign(new Error('副模型返回空正文'), {
+            code: 'EMPTY_MODEL_RESPONSE'
+        });
+    }
+    const parsed = tryParseJson(s);
+    if (parsed !== undefined) return checkModelJson(rawText, parsed);
+    if (!s.startsWith('{')) throw getContentRefusalError(s) || invalidModelJson(rawText);
+
+    const closers = [];
+    let boundary = null;
+    let stringStart = -1;
+    let expectingKey = true;
+    let rootKey = '';
+    let hasErrorKey = false;
     for (let i = 0; i < s.length; i++) {
         const ch = s[i];
-        if (inStr) {
-            if (escaped) {
-                escaped = false;
-            } else if (ch === '\\') {
-                escaped = true;
-            } else if (ch === '"') {
-                inStr = false;
+        if (stringStart >= 0) {
+            if (ch === '\\') i++;
+            else if (ch === '"') {
+                if (closers.length === 1 && expectingKey) {
+                    rootKey = tryParseJson(s.slice(stringStart, i + 1));
+                    hasErrorKey ||= rootKey === 'error';
+                    expectingKey = false;
+                }
+                stringStart = -1;
             }
             continue;
         }
         if (ch === '"') {
-            inStr = true;
+            stringStart = i;
         } else if (ch === '{' || ch === '[') {
-            stack.push(ch);
-        } else if (ch === '}' && stack[stack.length - 1] === '{') {
-            stack.pop();
-        } else if (ch === ']' && stack[stack.length - 1] === '[') {
-            stack.pop();
-        }
-    }
-
-    // 优先回退到完整对象结尾 `},`，避免保留缺字段的残缺尾对象；次选 `],` / `",`，最后保底补全半句
-    const candidates = [];
-    let cutObj = s;
-    for (let tries = 0; tries < 4; tries++) {
-        const idx = cutObj.lastIndexOf('},');
-        if (idx <= 0) break;
-        cutObj = cutObj.slice(0, idx + 1);
-        candidates.push(cutObj);
-    }
-    let cutAny = s;
-    for (let tries = 0; tries < 4; tries++) {
-        const idx = Math.max(cutAny.lastIndexOf('],'), cutAny.lastIndexOf('",'));
-        if (idx <= 0) break;
-        cutAny = cutAny.slice(0, idx + 1);
-        candidates.push(cutAny);
-    }
-    let trimmed = s;
-    if (inStr) {
-        trimmed = trimmed.replace(/\\+$/, '') + '"';
-    }
-    candidates.push(trimmed);
-
-    for (const cand of candidates) {
-        // 重新计算该候选串的未闭合栈并闭合
-        let cInStr = false;
-        let cEsc = false;
-        const cStack = [];
-        for (let i = 0; i < cand.length; i++) {
-            const ch = cand[i];
-            if (cInStr) {
-                if (cEsc) cEsc = false;
-                else if (ch === '\\') cEsc = true;
-                else if (ch === '"') cInStr = false;
-                continue;
+            closers.push(ch === '{' ? '}' : ']');
+            if (ch === '[' && closers.length === 2) boundary = { end: i + 1, suffix: ']}' };
+        } else if (ch === '}' || ch === ']') {
+            if (ch !== closers.at(-1)) throw invalidModelJson(rawText);
+            closers.pop();
+            if (closers.length === 0) {
+                const complete = tryParseJson(s.slice(0, i + 1));
+                if (complete !== undefined) return checkModelJson(rawText, complete);
+                throw invalidModelJson(rawText);
             }
-            if (ch === '"') cInStr = true;
-            else if (ch === '{' || ch === '[') cStack.push(ch);
-            else if (ch === '}' && cStack[cStack.length - 1] === '{') cStack.pop();
-            else if (ch === ']' && cStack[cStack.length - 1] === '[') cStack.pop();
-        }
-        let fixed = cand.trim().replace(/,\s*$/, '');
-        if (cInStr) fixed = fixed.replace(/\\+$/, '') + '"';
-        // 清理结尾悬挂的 "key": 残片
-        fixed = fixed.replace(/,\s*"[^"]*"\s*:\s*$/, '');
-        fixed = fixed.replace(/,\s*$/, '');
-        for (let j = cStack.length - 1; j >= 0; j--) {
-            fixed += cStack[j] === '{' ? '}' : ']';
-        }
-        try {
-            const parsed = JSON.parse(fixed);
-            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-                return parsed;
+        } else if (ch === ',') {
+            if (closers.length === 1) {
+                boundary = { end: i, suffix: '}' };
+                expectingKey = true;
+                rootKey = '';
+            } else if (closers.length === 2 && closers[1] === ']') {
+                boundary = { end: i, suffix: ']}' };
             }
-        } catch {
-            // 试下一个更早的安全截断点
         }
     }
 
-    const sample = String(rawText || '').slice(0, 180).replace(/\s+/g, ' ');
-    throw new Error(
-        `副模型返回的 JSON 不完整或格式不合法（常见原因：单批楼层原文过长导致输出触及 Max Tokens 截断，建议将单批跨度设为 5–10 楼或将 Max Tokens 调至 8192）。返回片段：${sample}`
-    );
+    const truncatedRootKeyName = closers.length === 1 && expectingKey && stringStart >= 0;
+    const openBlockedContainer = Boolean(rootKey && BLOCKED_OR_ERROR_ROOT_KEYS.has(rootKey) && closers.length > 1);
+    const canClose = stringStart < 0 && closers.slice(1).every((ch) => ch === ']');
+    const openRootArray = closers[1] === ']';
+    const closed = canClose ? tryParseJson(s + closers.reverse().join('')) : undefined;
+    const lossyTruncated = closed === undefined;
+    const discardedField = lossyTruncated ? rootKey : '';
+    const discardedBlockedKey = Boolean(discardedField && BLOCKED_OR_ERROR_ROOT_KEYS.has(discardedField));
+    const repaired = closed ?? (boundary && tryParseJson(s.slice(0, boundary.end) + boundary.suffix));
+    checkModelJson(rawText, repaired);
+    const truncatedListKey = CHANGESET_LIST_KEY_SET.has(discardedField)
+        ? discardedField
+        : (openRootArray && CHANGESET_LIST_KEY_SET.has(rootKey) ? rootKey : '');
+    const lostTruncatedList = Boolean(truncatedListKey && (!Array.isArray(repaired?.[truncatedListKey]) || repaired[truncatedListKey].length === 0));
+    if (!repaired || !Object.keys(repaired).length || hasErrorKey || discardedBlockedKey || openBlockedContainer || truncatedRootKeyName || lostTruncatedList || (lossyTruncated && !allowLossy)) {
+        throw invalidModelJson(rawText);
+    }
+    return repaired;
 }
 
-export function parseAndValidateChangeset(rawText, fallbackBatchId = '') {
+function hasRequiredEntityOpFields({ entity, op, value, target, event_id }) {
+    if (!entity) return false;
+    switch (op) {
+        case 'set_state':
+        case 'set_status':
+        case 'set_core':
+        case 'add_hearsay':
+        case 'add_secret':
+        case 'add_promise':
+        case 'supersede_fact':
+            return Boolean(value);
+        case 'set_relation':
+            return Boolean(target && value);
+        case 'evolve_secret':
+            return Boolean(value && (target || event_id));
+        case 'reveal_secret':
+        case 'retire_secret':
+        case 'retire_hearsay':
+        case 'resolve_promise':
+            return Boolean(value || target || event_id);
+        case 'update_hearsay':
+            return Boolean(value || target);
+        default:
+            return false;
+    }
+}
+
+export function parseAndValidateChangeset(rawText, fallbackBatchId = '', { allowLossy = true } = {}) {
     const obj = typeof rawText === 'string'
-        ? repairTruncatedJson(rawText)
+        ? repairTruncatedJson(rawText, { allowLossy })
         : rawText;
 
-    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
-        throw new Error('副模型返回结果不是合法 JSON 对象');
+    if (typeof rawText !== 'string') checkModelJson('', obj);
+    const raw = typeof rawText === 'string' ? rawText : '';
+    if (!hasChangesetStructure(obj) || hasModelError(obj)) {
+        throw invalidModelJson(raw);
+    }
+    for (const key of CHANGESET_LIST_KEY_SET) {
+        if (Object.hasOwn(obj, key) && obj[key] !== undefined && !Array.isArray(obj[key])) {
+            throw invalidModelJson(raw);
+        }
     }
 
-    const toStrArr = (v) => (Array.isArray(v) ? v.map((x) => String(x || '').trim()).filter(Boolean) : []);
+    const isValidOptionalScalar = (v) => v === undefined || v === null || typeof v === 'string' || (typeof v === 'number' && Number.isFinite(v));
+    const asText = (v) => (typeof v === 'string' ? v.trim() : (typeof v === 'number' && Number.isFinite(v) ? String(v) : ''));
+    const toStrArr = (v) => (Array.isArray(v) ? v.map((x) => asText(x)).filter(Boolean) : []);
 
     const events = Array.isArray(obj.events)
         ? obj.events
-            .filter((e) => e && typeof e === 'object' && e.summary)
+            .filter((e) => e && typeof e === 'object' && typeof e.summary === 'string' && e.summary.trim())
             .map((e) => {
-                const rawReality = String(e.reality || 'fact').trim().toLowerCase();
-                const rawTemporal = String(e.temporal || '').trim().toLowerCase();
+                const rawReality = asText(e.reality || 'fact').toLowerCase();
+                const rawTemporal = asText(e.temporal).toLowerCase();
                 // 兼容旧模型把回忆写在 reality="flashback"：真实性与时间性正交拆分，非虚构回忆归为 fact + flashback
                 let reality = VALID_REALITIES.has(rawReality) ? rawReality : 'rumor';
                 let temporal = VALID_TEMPORALS.has(rawTemporal) ? rawTemporal : 'present';
@@ -479,7 +514,7 @@ export function parseAndValidateChangeset(rawText, fallbackBatchId = '') {
                     reality = 'fact';
                     temporal = 'flashback';
                 }
-                const storyTime = String(e.story_time || e.storyTime || '').trim().replace(/[\r\n\[\]]+/g, ' ').slice(0, 40);
+                const storyTime = asText(e.story_time ?? e.storyTime).replace(/[\r\n\[\]]+/g, ' ').slice(0, 40);
                 return {
                     floor: Number(e.floor) || 0,
                     // 任何未知 reality 严禁当作 fact，降级为 rumor 守住防幻觉底线
@@ -488,14 +523,14 @@ export function parseAndValidateChangeset(rawText, fallbackBatchId = '') {
                     story_time: storyTime,
                     actors: toStrArr(e.actors),
                     witnesses: toStrArr(e.witnesses),
-                    summary: String(e.summary || '').trim(),
+                    summary: e.summary.trim(),
                     importance: Math.min(5, Math.max(1, Number(e.importance) || 3))
                 };
             })
         : [];
 
-    const normEntityOp = (raw) => {
-        const op = String(raw || '').trim().toLowerCase();
+    const normEntityOp = (rawOp) => {
+        const op = asText(rawOp).toLowerCase();
         if (op === 'reveal_secret' || op === 'resolve_secret' || op === 'remove_secret' || op === 'expose_secret' || op === 'clear_secret' || op === 'unhide_secret') {
             return 'reveal_secret';
         }
@@ -519,90 +554,100 @@ export function parseAndValidateChangeset(rawText, fallbackBatchId = '') {
 
     const entity_ops = Array.isArray(obj.entity_ops)
         ? obj.entity_ops
-            .filter((op) => op && typeof op === 'object' && op.entity && op.op)
-            .map((op) => ({
-                entity: String(op.entity).trim(),
-                category: VALID_CATEGORIES.has(String(op.category || '').toLowerCase())
-                    ? String(op.category).toLowerCase()
-                    : 'character',
-                op: normEntityOp(op.op),
-                field: String(op.field || '').trim(),
-                target: String(op.target || '').trim(),
-                from: String(op.from || '').trim(),
-                scope: String(op.scope || '').trim().toLowerCase(),
-                value: String(op.value || '').trim(),
-                event_id: String(op.event_id || op.eventId || '').trim(),
-                floor: Number(op.floor) || 0
-            }))
+            .filter((op) => op && typeof op === 'object'
+                && asText(op.entity) && asText(op.op)
+                && [op.category, op.field, op.target, op.from, op.scope, op.value, op.event_id, op.eventId].every(isValidOptionalScalar))
+            .map((op) => {
+                const rawCategory = asText(op.category).toLowerCase();
+                return {
+                    entity: asText(op.entity),
+                    category: VALID_CATEGORIES.has(rawCategory) ? rawCategory : 'character',
+                    op: normEntityOp(op.op),
+                    field: asText(op.field),
+                    target: asText(op.target),
+                    from: asText(op.from),
+                    scope: asText(op.scope).toLowerCase(),
+                    value: asText(op.value),
+                    event_id: asText(op.event_id ?? op.eventId),
+                    floor: Number(op.floor) || 0
+                };
+            })
+            .filter(hasRequiredEntityOpFields)
         : [];
 
     const new_entities = Array.isArray(obj.new_entities)
         ? obj.new_entities
-            .filter((ne) => ne && typeof ne === 'object' && ne.name)
-            .map((ne) => ({
-                name: String(ne.name).trim(),
-                category: VALID_CATEGORIES.has(String(ne.category || '').toLowerCase())
-                    ? String(ne.category).toLowerCase()
-                    : 'lore',
-                aliases: toStrArr(ne.aliases),
-                summary: String(ne.summary || '').trim(),
-                first_floor: Number(ne.first_floor) || 0
-            }))
+            .filter((ne) => ne && typeof ne === 'object' && asText(ne.name))
+            .map((ne) => {
+                const rawCategory = asText(ne.category).toLowerCase();
+                return {
+                    name: asText(ne.name),
+                    category: VALID_CATEGORIES.has(rawCategory) ? rawCategory : 'lore',
+                    aliases: toStrArr(ne.aliases),
+                    summary: asText(ne.summary),
+                    first_floor: Number(ne.first_floor) || 0
+                };
+            })
+            .filter((ne) => ne.name)
         : [];
 
     const fsBatchStamp = Date.now().toString(36).slice(-4);
     const foreshadowing_ops = Array.isArray(obj.foreshadowing_ops)
         ? obj.foreshadowing_ops
-            .filter((f) => f && typeof f === 'object' && (f.text || f.id))
+            .filter((f) => f && typeof f === 'object' && (asText(f.text) || asText(f.id)))
             .map((f, idx) => {
-                const rawOp = String(f.op || 'open').trim().toLowerCase();
+                const rawOp = asText(f.op || 'open').toLowerCase();
                 const normOp = /^(expire|expired|abandoned|abandon|cancel|cancelled|invalid|obsolete|dropped|void|已作废|已失效|作废|失效|取消)$/.test(rawOp)
                     ? 'expire'
                     : (/^(resolve|resolved|fulfilled|fulfill|close|closed|done|complete|completed|settled|已回收|已完成|已兑现|已解决|回收|兑现|完成)$/.test(rawOp)
                         ? 'resolve'
                         : 'open');
                 const fallbackId = `fs-${fsBatchStamp}${idx > 0 ? `-${idx}` : ''}`;
-                const cleanId = String(f.id || fallbackId).trim().replace(/^\[+|\]+$/g, '');
+                const cleanId = asText(f.id).replace(/^\[+|\]+$/g, '').trim();
+                const text = asText(f.text);
+                if (!text && (normOp === 'open' || !cleanId)) return null;
                 return {
                     op: normOp,
                     id: cleanId || fallbackId,
-                    scope: String(f.scope || '').trim().toLowerCase(),
-                    text: String(f.text || '').trim(),
+                    scope: asText(f.scope).toLowerCase(),
+                    text,
                     floor: Number(f.floor) || 0
                 };
             })
+            .filter(Boolean)
         : [];
 
     const loop_audit = Array.isArray(obj.loop_audit)
         ? obj.loop_audit
-            .filter((a) => a && typeof a === 'object' && (a.id || a.text || a.note) && a.status)
+            .filter((a) => a && typeof a === 'object' && (asText(a.id) || asText(a.text) || asText(a.note)) && asText(a.status))
             .map((a) => ({
-                id: String(a.id || '').trim().replace(/^\[+|\]+$/g, ''),
-                text: String(a.text || '').trim(),
-                status: String(a.status).trim().toLowerCase(),
-                note: String(a.note || '').trim(),
+                id: asText(a.id).replace(/^\[+|\]+$/g, ''),
+                text: asText(a.text),
+                status: asText(a.status).toLowerCase(),
+                note: asText(a.note),
                 floor: Number(a.floor) || 0
             }))
+            .filter((a) => normalizeAuditDecisionStatus(a.status) && (a.id || a.text || a.note))
         : [];
 
     const conflicts = Array.isArray(obj.conflicts)
         ? obj.conflicts.map((c) => (typeof c === 'string'
-            ? { entity: '', floor: 0, detail: c }
+            ? { entity: '', floor: 0, detail: c.trim() }
             : {
-                entity: String(c?.entity || '').trim(),
+                entity: asText(c?.entity),
                 floor: Number(c?.floor) || 0,
-                detail: String(c?.detail || c?.message || '').trim()
+                detail: asText(c?.detail ?? c?.message)
             })).filter((c) => c.detail)
         : [];
 
-    return {
-        batch_id: String(obj.batch_id || fallbackBatchId).trim(),
+    const changeset = {
+        batch_id: asText(obj.batch_id) || String(fallbackBatchId || '').trim(),
         story_time: {
-            start: String(obj.story_time?.start || '').trim(),
-            end: String(obj.story_time?.end || '').trim()
+            start: asText(obj.story_time?.start),
+            end: asText(obj.story_time?.end)
         },
         locations: toStrArr(obj.locations),
-        episode_summary: String(obj.episode_summary || '').trim(),
+        episode_summary: asText(obj.episode_summary),
         active_cast: toStrArr(obj.active_cast),
         events,
         entity_ops,
@@ -611,4 +656,26 @@ export function parseAndValidateChangeset(rawText, fallbackBatchId = '') {
         loop_audit,
         conflicts
     };
+    const hasMalformedEventParticipantList = Array.isArray(obj.events) && obj.events.some((e) => (
+        e && typeof e === 'object' && (
+            (e.actors !== undefined && e.actors !== null && !Array.isArray(e.actors))
+            || (e.witnesses !== undefined && e.witnesses !== null && !Array.isArray(e.witnesses))
+        )
+    ));
+    const partialLoss = !allowLossy && (
+        hasMalformedEventParticipantList
+        || Object.entries(changeset).some(([key, value]) => (
+            Array.isArray(value) && Array.isArray(obj[key]) && value.length < obj[key].length
+        ))
+    );
+    const hasValidList = Object.entries(changeset).some(([key, value]) =>
+        Array.isArray(value) && Array.isArray(obj[key]) && (obj[key].length === 0 || value.length > 0)
+    );
+    const lostList = Object.entries(changeset).some(([key, value]) =>
+        Array.isArray(value) && Array.isArray(obj[key]) && obj[key].length > 0 && value.length === 0
+    );
+    if (lostList || partialLoss || (!hasValidList && !changeset.episode_summary && !changeset.story_time.start && !changeset.story_time.end)) {
+        throw invalidModelJson(raw);
+    }
+    return changeset;
 }

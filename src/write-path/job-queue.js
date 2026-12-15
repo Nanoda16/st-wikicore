@@ -433,6 +433,7 @@ export class CompileJobQueue {
             const extractProfile = this.settingsStore.getProfileForTask('extract');
             const apiKey = await this.settingsStore.getApiKey(extractProfile?.id);
 
+            const isRecompileRange = endFloor <= Number(head.compiledThrough || 0);
             const callAndParse = async (sliceRaw, sliceBatchId, effectiveSettings) => {
                 const entityIndex = buildEntityBriefTable(this.vaultManager, 120, headFilesForBrief, {
                     rawBatchText: sliceRaw
@@ -455,7 +456,7 @@ export class CompileJobQueue {
                     fetchImpl: this.fetchImpl,
                     signal
                 });
-                return parseAndValidateChangeset(rawJsonText, sliceBatchId);
+                return parseAndValidateChangeset(rawJsonText, sliceBatchId, { allowLossy: !isRecompileRange });
             };
 
             changeset = await runBatchExtractionPipeline({

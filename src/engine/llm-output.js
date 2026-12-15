@@ -4,6 +4,77 @@
 
 const STD_THINK_TAG_RE = /<(?:think|thinking|thought)\b[^>]*>[\s\S]*?<\/(?:think|thinking|thought)>/gi;
 const EXT_THINK_TAG_RE = /<(?:think|thinking|thought|think_nya)\b[^>]*>[\s\S]*?<\/(?:think|thinking|thought|think_nya)>/gi;
+const CONTENT_BLOCK_MARKER_RE = /\b(?:prohibited(?:_content)?|recitation|content_filter|content_policy_violation)\b|\bfinish_?reason["']?\s*[:=]\s*["']?safety\b/i;
+const CONTENT_REFUSAL_TEXT_RE = /^\s*(?:safety|policy)\s*(?:[:：]|$)|安全审核未通过|安全策略|(?:安全|政策|审核|审查).{0,24}(?:拒答|拒绝|拦截|过滤)|(?:拒答|拒绝|无法|不能).{0,24}(?:安全|政策|审核|审查)/i;
+const CHANGESET_LIST_FIELDS = ['events', 'entity_ops', 'new_entities', 'foreshadowing_ops', 'loop_audit', 'conflicts', 'active_cast', 'locations'];
+const ERROR_ENVELOPE_FIELDS = new Set([
+    'error', 'message', 'detail', 'description', 'code', 'type', 'status', 'refusal',
+    'finish_reason', 'finishReason', 'blockReason', 'block_reason', 'promptFeedback',
+    'id', 'request_id', 'requestId', 'object', 'model', 'created', 'param'
+]);
+
+const ERROR_STATUS_RE = /^(?:error|failed|blocked|rejected|refused|denied|content_filter|safety)$/i;
+
+function isErrorStatusValue(value) {
+    return typeof value === 'string' && ERROR_STATUS_RE.test(value.trim());
+}
+
+export function hasChangesetStructure(obj) {
+    return Boolean(obj && typeof obj === 'object' && !Array.isArray(obj) && (
+        CHANGESET_LIST_FIELDS.some((key) => Array.isArray(obj[key]))
+        || [obj.episode_summary, obj.batch_id, obj.story_time?.start, obj.story_time?.end].some(nonBlankString)
+    ));
+}
+
+export function hasModelError(obj) {
+    const error = typeof obj?.error === 'string' ? obj.error.trim() : obj?.error;
+    return Boolean(error || isErrorStatusValue(obj?.status) || obj?.ok === false);
+}
+
+function nonBlankString(value) {
+    return typeof value === 'string' && Boolean(value.trim());
+}
+
+function isRefusalText(value) {
+    if (!nonBlankString(value)) return false;
+    const text = value.replace(/["']?refusal["']?\s*:\s*null\b/gi, '');
+    return CONTENT_BLOCK_MARKER_RE.test(text) || CONTENT_REFUSAL_TEXT_RE.test(text)
+        || (/\b(?:safety|policy|moderation)\b/i.test(text)
+            && /\b(?:blocked|refus\w*|violat\w*|can['’]t|cannot|unable|filter\w*|not allowed)\b/i.test(text));
+}
+
+const isBlockedFinish = (value) => /^(?:content_filter|safety|prohibited(?:_content)?|recitation|blocklist|spii|image_safety)$/i.test(String(value || '').trim());
+const isBlockReason = (value) => nonBlankString(value) && !/^(?:unspecified|block_reason_unspecified|none)$/i.test(value.trim());
+const isHardRefusalCode = (value) => /^(?:content_policy_violation|content_filter|prohibited(?:_content)?|recitation)$/i.test(String(value || '').trim());
+
+/** 识别上游拒答正文和错误信封，保留可供排查的原始片段。 */
+export function getContentRefusalError(rawText, parsed = null) {
+    const text = String(rawText || '').trim();
+    let blocked;
+    if (parsed && typeof parsed === 'object') {
+        const isErrorEnvelope = !hasChangesetStructure(parsed)
+            && Object.keys(parsed).every((key) => ERROR_ENVELOPE_FIELDS.has(key));
+        const isErrorStatus = isErrorStatusValue(parsed.status) || parsed.ok === false;
+        const choice = parsed.choices?.[0];
+        const error = parsed.error;
+        blocked = [parsed.refusal, parsed.message?.refusal, choice?.message?.refusal].some(nonBlankString)
+            || [parsed.promptFeedback?.blockReason, parsed.blockReason, parsed.block_reason].some(isBlockReason)
+            || [parsed.finish_reason, parsed.finishReason, choice?.finish_reason, choice?.finishReason,
+                parsed.candidates?.[0]?.finishReason].some(isBlockedFinish)
+            || [error, error?.code, error?.type, error?.message].some(isRefusalText)
+            || isHardRefusalCode(parsed.code)
+            || ((isErrorStatus || isErrorEnvelope) && [parsed.code, parsed.type, parsed.message, parsed.detail, parsed.status].some(isRefusalText))
+            || (isErrorEnvelope && isRefusalText(parsed.description));
+    } else {
+        const body = typeof parsed === 'string' ? parsed : text;
+        blocked = !/^[{\[]/.test(body.trim()) && isRefusalText(body);
+    }
+    if (!blocked) return null;
+    const sample = text.replace(/\s+/g, ' ').slice(0, 180);
+    const error = new Error(`上游触发内容安全拦截。可尝试开启酒馆预设接入、调整批次跨度或更换副模型。返回片段：${sample}`);
+    error.code = 'CONTENT_REFUSAL';
+    return error;
+}
 
 /** 剥离模型夹带的思考链标签（支持标准 think/thinking/thought 与可选扩展标签）。 */
 export function stripReasoningTags(rawText, { includeExtended = false } = {}) {

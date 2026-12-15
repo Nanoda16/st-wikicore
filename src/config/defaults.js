@@ -271,6 +271,7 @@ export function createDefaultSettings() {
                     baseUrl: 'https://api.openai.com/v1',
                     model: '',
                     cachedModels: [],
+                    disableResponseFormatJson: false,
                     temperature: 0.2,
                     maxTokens: 8192,
                     timeoutMs: 90000,

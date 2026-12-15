@@ -13,8 +13,11 @@ import { parseJsonObjectFromLlm, stripReasoningTags, unwrapCodeFence } from '../
 import {
     EVENT_LINKS_PATH,
     computeEventFingerprint,
-    findEventLinkByTimelineLine,
+    computeLegacyEventFingerprint,
     inspectEventLinks,
+    locateEventLinkByTimelineLine,
+    matchIndexedEventBullet,
+    matchesEventQuery,
     normalizeEventBody,
     serializeEventLinks,
     stripLeadingEntityName,
@@ -22,9 +25,11 @@ import {
 } from '../engine/event-links.js';
 import {
     ensureSection,
+    extractBulletFloor,
     formatSectionBullets,
     isPageLocked,
     isSectionLocked,
+    parseBulletFloorPrefix,
     parsePageMarkdown,
     parseSectionBullets,
     serializePageMarkdown
@@ -274,13 +279,19 @@ export function chunkTimelineEvents(eventLines = [], chunkSize = 60) {
     return chunks;
 }
 
+const MAX_TIMELINE_TAG_LEN = 32;
+const TIMELINE_TAG_RE = new RegExp(String.raw`^\[(?!\[)([^\[\]\n]{1,${MAX_TIMELINE_TAG_LEN}})\]\s*`);
+const FLASHBACK_TAG_RE = new RegExp(String.raw`^\[过往回忆(?:·([^\[\]\n]{1,${MAX_TIMELINE_TAG_LEN}}))?\]\s*`);
+const PARALLEL_TAG_RE = new RegExp(String.raw`^\[同步视角(?:·([^\[\]\n]{1,${MAX_TIMELINE_TAG_LEN}}))?\]\s*`);
+const NON_TIME_TAG_RE = /^(?:dream|rumor|lie|hallucination|置顶)$/i;
+
 function sanitizeTimelineTagText(raw = '') {
     return String(raw || '')
         .replace(/[\r\n\[\]]+/g, ' ')
         .replace(/^(?:过往回忆|同步视角)\s*[·:：\-]?\s*/, '')
         .replace(/\s+/g, ' ')
         .trim()
-        .slice(0, 32);
+        .slice(0, MAX_TIMELINE_TAG_LEN);
 }
 
 /** 在保留原始 [Fxxx]、正文与末尾 cite:... 一字不差的前提下，为单条时间线注入或更新过往回忆/剧情时间/同步视角标签。 */
@@ -302,22 +313,13 @@ export function decorateTimelineBullet(rawLine = '', { kind = 'event', time = ''
         return line;
     }
 
-    const floorMatch = line.match(/^(\[F\d+(?:[-–]F?\d+)?\])\s*(.*)$/i);
-    if (!floorMatch) {
-        const stripped = line.replace(/^\[(?:过往回忆|同步视角)(?:·[^\]]+)?\]\s*/, '');
-        return `${tag} ${stripped}`.trim();
-    }
-
-    const floorPrefix = floorMatch[1];
-    let rest = floorMatch[2] || '';
-    // 若原有紧邻楼层号的时间/回忆/同步坐标标签，替换之而不破坏正文内容
-    rest = rest.replace(/^\[(?:过往回忆|同步视角)(?:·[^\]]+)?\]\s*/, '');
-    rest = rest.replace(/^\[([^\]\n]{1,28})\]\s*/, (m, inner) => {
-        // 仅替换时间坐标类方括号，保留非时间标签（如 [dream] 等）
-        if (/^(?:dream|rumor|lie|hallucination|置顶)$/i.test(inner.trim())) return m;
-        return '';
-    });
-    return `${floorPrefix}${tag} ${rest.trim()}`.trim();
+    const floorMatch = parseBulletFloorPrefix(line);
+    const bulletMarker = line.match(/^[-*]\s+/)?.[0] || '';
+    const rest = floorMatch?.rest ?? line.slice(bulletMarker.length);
+    const oldTag = rest.match(FLASHBACK_TAG_RE) || rest.match(PARALLEL_TAG_RE)
+        || (extractBulletFloor(line, 0) > 0 && rest.match(TIMELINE_TAG_RE));
+    const body = oldTag && !NON_TIME_TAG_RE.test(oldTag[1]?.trim()) ? rest.slice(oldTag[0].length) : rest;
+    return `${floorMatch?.prefix ?? bulletMarker}${tag} ${body.trim()}`.trim();
 }
 
 /** 将模型返回的轻量索引指令应用到原始事件列表，物理保证零丢条、零篡改正文与 cite 溯源。 */
@@ -347,8 +349,7 @@ export function applyTimelineIndexPatch(sourceEvents = [], items = []) {
             continue;
         }
         const decorated = decorateTimelineBullet(raw, patch);
-        const flMatch = raw.match(/^\[F0*(\d+)\]/i);
-        const floor = flMatch ? Number(flMatch[1]) : 0;
+        const floor = extractBulletFloor(raw, 0);
         if (floor > 0 && (patch.kind === 'flashback' || patch.time || patch.parallel)) {
             annotations.push({
                 floor,
@@ -378,13 +379,12 @@ export function extractTimelineAnnotationsFromLines(flashbacks = [], events = []
     const out = [];
     const parseOne = (line, forceFlashback = false) => {
         const s = String(line || '').trim();
-        const fm = s.match(/^\[F0*(\d+)\](.*)$/i);
-        if (!fm) return;
-        const floor = Number(fm[1]);
-        const rest = (fm[2] || '').trim();
+        const prefix = parseBulletFloorPrefix(s);
+        const floor = prefix?.floor ?? extractBulletFloor(s, 0);
+        const rest = prefix?.rest ?? s.replace(/^[-*]\s+/, '');
         if (!floor) return;
 
-        const fbTag = rest.match(/^\[过往回忆(?:·([^\]]+))?\]/);
+        const fbTag = rest.match(FLASHBACK_TAG_RE);
         if (forceFlashback || fbTag) {
             out.push({
                 floor,
@@ -395,7 +395,7 @@ export function extractTimelineAnnotationsFromLines(flashbacks = [], events = []
             });
             return;
         }
-        const parTag = rest.match(/^\[同步视角(?:·([^\]]+))?\]/);
+        const parTag = rest.match(PARALLEL_TAG_RE);
         if (parTag) {
             out.push({
                 floor,
@@ -406,10 +406,10 @@ export function extractTimelineAnnotationsFromLines(flashbacks = [], events = []
             });
             return;
         }
-        const timeTag = rest.match(/^\[([^\]\n]{1,28})\]/);
+        const timeTag = rest.match(TIMELINE_TAG_RE);
         if (timeTag) {
             const inner = timeTag[1].trim();
-            if (!/^(?:dream|rumor|lie|hallucination|置顶)$/i.test(inner)) {
+            if (!NON_TIME_TAG_RE.test(inner)) {
                 out.push({
                     floor,
                     kind: 'event',
@@ -459,6 +459,8 @@ export function syncTimelineAnnotationsToCharacters(filesMap = {}, annotations =
     const canWriteLinks = linkInspect.status !== 'corrupt';
     const eventIndex = canWriteLinks ? linkInspect.index : null;
     let linksTouched = false;
+    let skippedAmbiguous = 0;
+    let skippedConflict = 0;
 
     const byFloor = new Map();
     for (const ann of Array.isArray(annotations) ? annotations : []) {
@@ -469,9 +471,18 @@ export function syncTimelineAnnotationsToCharacters(filesMap = {}, annotations =
         const parallel = kind !== 'flashback' && Boolean(ann.parallel);
         if (kind !== 'flashback' && !time && !parallel) continue;
         const sourceLine = String(ann.sourceLine || '');
-        const linkedEvent = (ann.eventId && eventIndex)
-            ? (eventIndex.events.find((e) => e.id === ann.eventId) || findEventLinkByTimelineLine(eventIndex, floor, sourceLine))
-            : (eventIndex ? findEventLinkByTimelineLine(eventIndex, floor, sourceLine) : null);
+        const byId = ann.eventId && eventIndex?.events.find((e) => e.id === ann.eventId);
+        const link = byId ? { status: 'matched', event: byId } : locateEventLinkByTimelineLine(eventIndex, floor, sourceLine);
+        if (link.status === 'ambiguous') {
+            skippedAmbiguous++;
+            continue;
+        }
+        const sourceFloor = extractBulletFloor(sourceLine, 0);
+        if ((ann.eventId && !byId) || link.status === 'conflict' || (link.event?.floor > 0 && link.event.floor !== floor)
+            || (sourceFloor > 0 && sourceFloor !== floor)) {
+            skippedConflict++;
+            continue;
+        }
         if (!byFloor.has(floor)) byFloor.set(floor, []);
         byFloor.get(floor).push({
             kind,
@@ -479,7 +490,7 @@ export function syncTimelineAnnotationsToCharacters(filesMap = {}, annotations =
             parallel,
             sourceLine,
             fingerprint: computeEventFingerprint(sourceLine),
-            linkedEvent
+            linkedEvent: link.event
         });
     }
 
@@ -487,8 +498,6 @@ export function syncTimelineAnnotationsToCharacters(filesMap = {}, annotations =
     let updatedCharacters = 0;
     let taggedFacts = 0;
     let movedFlashbacks = 0;
-    let skippedAmbiguous = 0;
-    let skippedConflict = 0;
     if (byFloor.size === 0) {
         return { updatedFiles, updatedCharacters, taggedFacts, movedFlashbacks, skippedAmbiguous, skippedConflict };
     }
@@ -507,7 +516,7 @@ export function syncTimelineAnnotationsToCharacters(filesMap = {}, annotations =
             .map((x) => String(x || '').trim())
             .filter(Boolean);
         const facts = parseSectionBullets(knownSec?.content).map((bullet) => {
-            const floor = Number(bullet.match(/^\[F0*(\d+)\]/i)?.[1] || 0);
+            const floor = extractBulletFloor(bullet, 0);
             const fact = {
                 relPath, floor, bullet, charNames,
                 fp: computeEventFingerprint(bullet),
@@ -525,20 +534,46 @@ export function syncTimelineAnnotationsToCharacters(filesMap = {}, annotations =
     const actionsByFact = new Map();
     for (const [floor, candidates] of byFloor) {
         const floorFacts = factsByFloor.get(floor) || [];
+        const sameFloor = eventIndex?.events.filter((event) => event.floor === floor) || [];
         for (const c of candidates) {
-            const targets = new Map((c.linkedEvent?.targets || [])
-                .filter((t) => t.fingerprint && characters.has(t.relPath))
-                .map((t) => [t.relPath, t.fingerprint]));
-            const matchedTargets = new Set();
+            const linked = c.linkedEvent;
+            const targets = new Map((linked?.targets || []).map((t) => [t.relPath, t]));
             const matchesByChar = new Map();
             const partialByChar = new Set();
-            for (const fact of floorFacts) {
-                const targetFp = targets.get(fact.relPath);
-                if (targetFp) {
-                    if (fact.fp === targetFp) {
+            let indexedConflict = false;
+            for (const [relPath, target] of targets) {
+                const character = characters.get(relPath);
+                if (!character || (target.section && target.section !== '已知事实')) continue;
+                const match = matchIndexedEventBullet(character.facts.map((fact) => fact.bullet), linked, {
+                    fingerprint: target.fingerprint || linked.fingerprint,
+                    sourceText: c.sourceLine,
+                    names: character.charNames,
+                    sameFloor,
+                    floor
+                });
+                if (match.status === 'ambiguous') {
+                    skippedAmbiguous += 1;
+                    indexedConflict = true;
+                } else if (match.status === 'conflict') {
+                    skippedConflict += 1;
+                    indexedConflict = true;
+                } else if (match.status === 'matched') {
+                    matchesByChar.set(relPath, [character.facts[match.index]]);
+                }
+            }
+            if (indexedConflict) continue;
+            for (const fact of targets.size ? [] : floorFacts) {
+                if (linked) {
+                    const opts = { sourceText: c.sourceLine, names: fact.charNames, floor, sameFloor };
+                    const match = matchIndexedEventBullet([fact.bullet], linked, opts);
+                    const names = [...fact.charNames, ...linked.actors, ...linked.witnesses];
+                    const summary = normalizeEventBody(linked.summary);
+                    const strict = summary && !summary.startsWith(']')
+                        && matchesEventQuery(summary, fact.bullet, names)
+                        && (!c.sourceLine || matchesEventQuery(c.sourceLine, fact.bullet, names, { allowExcerpt: true }));
+                    if (match.status === 'matched' || strict) {
                         if (!matchesByChar.has(fact.relPath)) matchesByChar.set(fact.relPath, []);
                         matchesByChar.get(fact.relPath).push(fact);
-                        matchedTargets.add(fact.relPath);
                     }
                     continue;
                 }
@@ -556,7 +591,7 @@ export function syncTimelineAnnotationsToCharacters(filesMap = {}, annotations =
                     }
                 }
             }
-            skippedConflict += targets.size - matchedTargets.size;
+            if (linked && !targets.size && floorFacts.length && !matchesByChar.size) skippedConflict += 1;
             for (const charRelPath of partialByChar) {
                 if (!matchesByChar.has(charRelPath)) skippedAmbiguous += 1;
             }
@@ -599,6 +634,10 @@ export function syncTimelineAnnotationsToCharacters(filesMap = {}, annotations =
                 continue;
             }
             const [{ candidate: matchedCand }] = actions.values();
+            const linked = matchedCand.linkedEvent;
+            const summary = linked?.fingerprint === computeLegacyEventFingerprint(bullet) && linked.fingerprint !== curFp
+                ? normalizeEventBody(bullet)
+                : linked?.summary || normalizeEventBody(bullet);
 
             if (matchedCand.kind === 'flashback') {
                 if (canMoveHistory) {
@@ -613,9 +652,9 @@ export function syncTimelineAnnotationsToCharacters(filesMap = {}, annotations =
                             reality: 'fact',
                             temporal: 'flashback',
                             storyTime: matchedCand.time || matchedCand.linkedEvent?.storyTime || '',
-                            summary: matchedCand.linkedEvent?.summary || normalizeEventBody(bullet),
+                            summary,
                             actors: charNames[0] ? [charNames[0]] : [],
-                            targets: [{ relPath, section: '过往历程', fingerprint: curFp }]
+                            targets: [{ relPath, section: '过往历程', fingerprint: computeEventFingerprint(decorated) }]
                         });
                         linksTouched = true;
                     }
@@ -647,9 +686,9 @@ export function syncTimelineAnnotationsToCharacters(filesMap = {}, annotations =
                             reality: 'fact',
                             temporal: patchToApply.parallel ? 'parallel' : 'present',
                             storyTime: patchToApply.time || matchedCand.linkedEvent?.storyTime || '',
-                            summary: matchedCand.linkedEvent?.summary || normalizeEventBody(bullet),
+                            summary,
                             actors: charNames[0] ? [charNames[0]] : [],
-                            targets: [{ relPath, section: '已知事实', fingerprint: curFp }]
+                            targets: [{ relPath, section: '已知事实', fingerprint: computeEventFingerprint(decorated) }]
                         });
                         linksTouched = true;
                     }

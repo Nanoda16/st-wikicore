@@ -77,7 +77,13 @@ export function runRpLint({
         const factSec = parsed.sections.find((x) => x.heading === '已知事实');
         const relSec = parsed.sections.find((x) => x.heading === '人际关系');
         if (!factSec || !relSec) continue;
-        const floorOf = (line) => extractBulletFloor(line, null);
+        const floorOf = (line) => {
+            const tagged = extractBulletFloor(line);
+            if (tagged !== null) return tagged;
+            // 旧人物页用行尾括号记录事实与关系的更新时间。
+            const legacy = line.match(/[（(]F0*(\d+)[）)]\s*$/i);
+            return legacy ? Number(legacy[1]) : null;
+        };
         const factBullets = parseSectionBullets(factSec.content);
         const factFloors = factBullets.map(floorOf).filter((n) => n != null);
         if (!factFloors.length) continue;

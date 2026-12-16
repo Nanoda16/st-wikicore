@@ -173,7 +173,8 @@ function loadPresetSource(ctx, presetName = '') {
         }
     }
     const active = ctx?.chatCompletionSettings || ctx?.oai_settings || null;
-    let resolvedName = wanted;
+    // 指定预设读取失败时，按实际使用的激活预设查找勾选项。
+    let resolvedName = '';
     if (!resolvedName && pm && typeof pm.getSelectedPresetName === 'function') {
         try {
             resolvedName = String(pm.getSelectedPresetName() || '').trim();
@@ -212,13 +213,13 @@ function cleanPresetEntryText(raw) {
         .trim();
 }
 
-function resolveOverrideMap({ overridesByPreset = null, resolvedName = '', presetName = '' }) {
+function resolveOverrideMap({ overridesByPreset = null, resolvedName = '' }) {
     if (!overridesByPreset || typeof overridesByPreset !== 'object') return {};
-    const m = overridesByPreset[resolvedName] || (presetName ? overridesByPreset[presetName] : null);
+    const m = overridesByPreset[resolvedName];
     return (m && typeof m === 'object') ? m : {};
 }
 
-function resolveExcludedSet({ excludedKeys = null, excludedByPreset = null, resolvedName = '', presetName = '' }) {
+function resolveExcludedSet({ excludedKeys = null, excludedByPreset = null, resolvedName = '' }) {
     const out = new Set();
     if (Array.isArray(excludedKeys)) {
         for (const k of excludedKeys) {
@@ -226,7 +227,7 @@ function resolveExcludedSet({ excludedKeys = null, excludedByPreset = null, reso
         }
     }
     if (excludedByPreset && typeof excludedByPreset === 'object') {
-        const list = excludedByPreset[resolvedName] || (presetName ? excludedByPreset[presetName] : null);
+        const list = excludedByPreset[resolvedName];
         if (Array.isArray(list)) {
             for (const k of list) {
                 if (k) out.add(String(k));
@@ -303,8 +304,8 @@ export function extractStPresetMessages(stContext = null, {
         }
     }
 
-    const excludedSet = resolveExcludedSet({ excludedKeys, excludedByPreset, resolvedName, presetName });
-    const overrideMap = resolveOverrideMap({ overridesByPreset, resolvedName, presetName });
+    const excludedSet = resolveExcludedSet({ excludedKeys, excludedByPreset, resolvedName });
+    const overrideMap = resolveOverrideMap({ overridesByPreset, resolvedName });
     const allMessages = [];
     const messages = [];
     const beforeHistory = [];
@@ -413,7 +414,8 @@ export function composeMessagesWithStPreset({
     userTaskContent = '',
     settings = null,
     stContext = null,
-    stage = 'extract'
+    stage = 'extract',
+    onPreset
 } = {}) {
     const presetCfg = settings?.prompts?.stPreset;
     const stageEnabled = Boolean(presetCfg?.enabled) && presetCfg?.applyTo?.[stage] !== false;
@@ -437,6 +439,14 @@ export function composeMessagesWithStPreset({
     const toMsg = (m) => ({ role: m.role, content: m.content });
     const beforeMsgs = extracted.beforeHistory.map(toMsg);
     const afterMsgs = extracted.afterHistory.map(toMsg);
+    if (onPreset) {
+        const included = insertPosition === 'before_history' ? beforeMsgs : [...beforeMsgs, ...afterMsgs];
+        onPreset({
+            name: extracted.ok ? extracted.presetName : extracted.reason,
+            count: included.length,
+            chars: included.reduce((sum, msg) => sum + msg.content.length, 0)
+        });
+    }
     const hasTrailingPreset = insertPosition === 'chat_history' && afterMsgs.length > 0;
     const useModeSwitch = presetCfg?.injectModeSwitch !== false && stage === 'extract';
 

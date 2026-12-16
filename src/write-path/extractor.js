@@ -307,7 +307,7 @@ export function buildEntityBriefTable(vaultManager, maxItems = 120, filesByRelPa
     return `${entityLines}${openLoopsBlock}`;
 }
 
-export function buildExtractionMessages({ rawBatch, batchId, entityIndex, settings, stContext = null }) {
+export function buildExtractionMessages({ rawBatch, batchId, entityIndex, settings, stContext = null, onPreset }) {
     const tpl = settings?.prompts?.templates?.extract || DEFAULT_PROMPTS.extract;
     const customRules = (settings?.prompts?.customRules || '').trim() || '（无额外自定义约束）';
 
@@ -334,7 +334,8 @@ export function buildExtractionMessages({ rawBatch, batchId, entityIndex, settin
         userTaskContent: userContent,
         settings,
         stContext,
-        stage: 'extract'
+        stage: 'extract',
+        onPreset
     });
 }
 

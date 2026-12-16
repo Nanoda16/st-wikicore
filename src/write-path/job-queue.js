@@ -6,7 +6,7 @@ import {
 } from '../engine/floors.js';
 import { LOOPS_LEDGER_PATH } from '../engine/loop-ledger.js';
 import { generateId, sha256HexSync } from '../storage/mini-vcs.js';
-import { chatCompletion } from './api-client.js';
+import { chatCompletion, fetchAtRequestTime } from './api-client.js';
 import { runBatchExtractionPipeline } from './extraction-runner.js';
 import {
     buildEntityBriefTable,
@@ -58,7 +58,7 @@ function diffFileSnapshots(beforeFiles, afterFiles) {
 }
 
 export class CompileJobQueue {
-    constructor({ storage, settingsStore, vcs, vaultManager, embeddingIndex = null, fetchImpl = globalThis.fetch, stContextProvider = null }) {
+    constructor({ storage, settingsStore, vcs, vaultManager, embeddingIndex = null, fetchImpl = fetchAtRequestTime, stContextProvider = null }) {
         this.storage = storage;
         this.settingsStore = settingsStore;
         this.vcs = vcs;
@@ -443,7 +443,10 @@ export class CompileJobQueue {
                     batchId: sliceBatchId,
                     entityIndex,
                     settings: effectiveSettings,
-                    stContext
+                    stContext,
+                    onPreset: ({ name, count, chars }) => {
+                        this._pushLog(`[${sliceBatchId}] 抽取合入预设「${name}」${count} 条，共 ${chars} 字符`);
+                    }
                 });
                 const rawJsonText = await chatCompletion({
                     profile: extractProfile,

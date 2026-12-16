@@ -20,6 +20,7 @@ import { mountSendStatusBar } from './src/ui/send-status-bar.js';
 import { mountTopPill, registerNativeQuickReply } from './src/ui/top-pill.js';
 import { WorkspaceDialog, showToast } from './src/ui/workspace-dialog.js';
 import { CompileJobQueue } from './src/write-path/job-queue.js';
+import { fetchAtRequestTime } from './src/write-path/api-client.js';
 import { purgeFloorRangeFromFiles } from './src/write-path/merger.js';
 import { commitVaultTransaction } from './src/write-path/vault-transaction.js';
 import { createFloorSpace, totalFloors } from './src/engine/floors.js';
@@ -36,7 +37,7 @@ export async function bootstrapWikiCoreApp({
     pillContainer = null,
     extDrawerContainer = null,
     statusBarContainer = null,
-    fetchImpl = globalThis.fetch,
+    fetchImpl = fetchAtRequestTime,
     forceMemoryStorage = false
 } = {}) {
     const getCtx = () => stContextOverride || getSillyTavernContext();

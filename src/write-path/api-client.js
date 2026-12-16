@@ -8,6 +8,11 @@ import {
 import { getContentRefusalError, hasModelError, parseJsonObjectFromLlm } from '../engine/llm-output.js';
 
 export { detectDecisionsVendor, normalizeDecisionsUrl };
+
+// 酒馆助手脚本可能晚于扩展加载，也可能在运行中卸载或重挂 fetch。
+export function fetchAtRequestTime(...args) {
+    return globalThis.fetch(...args);
+}
 export const normalizeGeminiDecisionsUrl = normalizeDecisionsUrl;
 
 export function normalizeBaseUrl(rawUrl) {

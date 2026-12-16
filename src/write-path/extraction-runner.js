@@ -142,7 +142,8 @@ export async function runBatchExtractionPipeline({
     pushLog = () => {}
 }) {
     const fullBatchId = makeBatchId(startFloor, endFloor);
-    const hasStPreset = Boolean(settings?.prompts?.stPreset?.enabled);
+    const preset = settings?.prompts?.stPreset;
+    const hasStPreset = Boolean(preset?.enabled) && preset.applyTo?.extract !== false;
     const floorSpan = endFloor - startFloor + 1;
 
     const runRange = async (segStart, segEnd, effSettings, maxSplitDepth, depth = 0, { forceSplitHere = false, splitReasonLog = '' } = {}) => {
@@ -203,7 +204,8 @@ export async function runBatchExtractionPipeline({
             } else if (step.id === 'pure_framework_whole') {
                 pushLog(`[${fullBatchId}] ⚠ 主预设模式抽取失败（${errPreview}），自动回退纯净编目框架重试`);
             } else if (step.id === 'pure_framework_split' && errorKind === 'content_refusal') {
-                pushLog(`[${fullBatchId}] ⚠ 保留预设对半重试仍被拦截，尝试回退纯净编目框架兜底`);
+                const reason = floorSpan >= 4 ? '保留预设对半重试未成功' : '触发内容安全拦截，批次不足 4 楼，跳过切分';
+                pushLog(`[${fullBatchId}] ⚠ ${reason}，回退纯净编目框架重试`);
             } else if (step.id === 'pure_framework_split') {
                 splitReasonLog = `[${fullBatchId}] ⚠ 自动对半切分为 ${idA} 与 ${idB} 重试抽取`;
             }

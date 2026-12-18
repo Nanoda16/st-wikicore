@@ -568,9 +568,13 @@ export function createApiTab(app) {
             btn.disabled = true;
             btn.textContent = '同步中…';
             try {
+                // 同步会清理缺失页面的索引，不能把读取失败当作空库。
+                if (wikiTreePaths.some(path => typeof headWikiFiles[path] !== 'string')) {
+                    throw new Error('百科页面读取不完整，请重新加载后再试');
+                }
                 const res = await app.embeddingIndex.syncVaultEmbeddings({
                     vaultId: headCommit.vaultId,
-                    filesMap: headFiles,
+                    filesMap: headWikiFiles,
                     treeHashes: headCommit.tree,
                     onProgress: ({ computed, totalPending }) => {
                         btn.textContent = `同步中 ${computed}/${totalPending}…`;

@@ -147,6 +147,7 @@ export function inspectCharacterProfileHealth(relPath, files = {}) {
     return {
         relPath,
         title: page.frontmatter.title || relPath,
+        aliases: Array.isArray(page.frontmatter.aliases) ? page.frontmatter.aliases : [],
         tier: page.frontmatter.tier || 'major',
         locked: isPageLocked(page),
         totalFacts: allFacts.length,
@@ -158,14 +159,23 @@ export function inspectCharacterProfileHealth(relPath, files = {}) {
 }
 
 /** 列出适合执行画像综合刷新的候选角色（按脏污度 + 事实活跃度排序）。 */
-export function listSynthesisCandidates(files = {}, { minFacts = 4, onlyStale = false, maxCharacters = 20 } = {}) {
+export function listSynthesisCandidates(files = {}, {
+    minFacts = 4,
+    onlyStale = false,
+    maxCharacters = 20,
+    includeLocked = false,
+    ignoreMinFacts = false,
+    filterFn = null
+} = {}) {
     const list = [];
     for (const relPath of Object.keys(files || {})) {
         if (!relPath.startsWith('wiki/characters/') || !relPath.endsWith('.md') || relPath.endsWith('-archive.md')) continue;
         const h = inspectCharacterProfileHealth(relPath, files);
-        if (!h || h.locked) continue;
-        if (h.totalFacts < minFacts && !h.isStale) continue;
+        if (!h) continue;
+        if (!includeLocked && h.locked) continue;
+        if (!ignoreMinFacts && h.totalFacts < minFacts && !h.isStale) continue;
         if (onlyStale && !h.isStale) continue;
+        if (typeof filterFn === 'function' && !filterFn(h)) continue;
         list.push(h);
     }
     const tierWeight = { core: 3, major: 2, minor: 1 };
@@ -440,11 +450,11 @@ export function applySynthesisToPage(oldMarkdown, synth, { maxFloor = 0 } = {}) 
 }
 
 /** 刷新单个角色画像（callModel 由调用方注入，便于生产与单测解耦）。 */
-export async function synthesizeCharacterProfile({ relPath, files, settings, callModel, stContext = null }) {
+export async function synthesizeCharacterProfile({ relPath, files, settings, callModel, stContext = null, signal = null }) {
     if (typeof callModel !== 'function') throw new Error('缺少副模型调用函数');
     const ctx = collectCharacterSynthesisContext(relPath, files);
     const messages = buildSynthesisMessages(ctx, settings, stContext);
-    const rawText = await callModel({ messages, context: ctx });
+    const rawText = await callModel({ messages, context: ctx, signal });
     const synth = parseSynthesisResult(rawText, ctx.maxFloor);
     const applied = applySynthesisToPage(files[relPath], synth, { maxFloor: ctx.maxFloor });
     return {

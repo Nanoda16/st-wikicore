@@ -18,6 +18,28 @@ const TEMPLATE_META = [
     { id: 'arc', label: '③ 整卷归档', vars: '{{custom_rules}} {{arc_range}} {{episodes_text}}' }
 ];
 
+const QUICK_RULE_CHIPS = [
+    {
+        id: 'location-layout',
+        label: '+ 地点布局与陈设',
+        text: '重点记录重要地点的方位、布局、主要陈设及封锁或损毁变化，没有原文依据时不补写。'
+    },
+    {
+        id: 'item-detail',
+        label: '+ 物品外观用途与归属',
+        text: '重点记录关键物品的外观、材质、数量、用途以及归属变更，易主或遗失时及时更新当前状态。'
+    },
+    {
+        id: 'faction-rules',
+        label: '+ 势力规则与层级',
+        text: '重点记录各势力的层级架构、核心成员、运行规则与限制条件，结盟或敌对变化同步更新状态。'
+    }
+];
+
+function normalizeRuleTextForDedup(text) {
+    return String(text || '').replace(/[\s，。；：、,.!?;:·\-—]+/g, '').toLowerCase();
+}
+
 export function createPromptsTab(app) {
     let activeTpl = 'extract';
     let showPresetPreview = false;
@@ -110,11 +132,43 @@ export function createPromptsTab(app) {
                     <button type="button" class="wc-btn wc-btn-sm" id="wc-apply-genre">一键填充</button>
                 </div>
             </div>
+            <div class="wc-quick-chips" role="group" aria-label="快捷追加记录重点">
+                ${QUICK_RULE_CHIPS.map((chip) => `<button type="button" class="wc-quick-chip" data-quick-rule="${chip.id}" aria-pressed="false">${esc(chip.label)}</button>`).join('')}
+            </div>
             <textarea class="wc-textarea" id="wc-custom-rules" rows="4" placeholder="例如：记下房间布局与陈设、物品用途；没有原文依据的细节不记。">${esc(p.customRules || '')}</textarea>
             <div class="wc-row">
                 <button type="button" class="wc-btn wc-btn-primary" id="wc-save-rules">保存规矩</button>
             </div>
         `;
+        const rulesInput = rulesSec.querySelector('#wc-custom-rules');
+        const syncQuickChipStates = () => {
+            const normVal = normalizeRuleTextForDedup(rulesInput.value);
+            rulesSec.querySelectorAll('[data-quick-rule]').forEach((btn) => {
+                const chip = QUICK_RULE_CHIPS.find((c) => c.id === btn.dataset.quickRule);
+                const exists = Boolean(chip && normVal.includes(normalizeRuleTextForDedup(chip.text)));
+                btn.classList.toggle('is-active', exists);
+                btn.setAttribute('aria-pressed', exists ? 'true' : 'false');
+            });
+        };
+        syncQuickChipStates();
+        rulesInput.addEventListener('input', syncQuickChipStates);
+        rulesSec.querySelectorAll('[data-quick-rule]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                const chip = QUICK_RULE_CHIPS.find((c) => c.id === btn.dataset.quickRule);
+                if (!chip) return;
+                const current = rulesInput.value.trim();
+                const normCurrent = normalizeRuleTextForDedup(current);
+                if (normCurrent.includes(normalizeRuleTextForDedup(chip.text))) {
+                    showToast('该条规矩已在输入框中');
+                    rulesInput.focus();
+                    return;
+                }
+                rulesInput.value = current ? `${current}\n${chip.text}` : chip.text;
+                syncQuickChipStates();
+                rulesInput.focus();
+                showToast('已追加到输入框，点击保存规矩生效');
+            });
+        });
         rulesSec.querySelector('#wc-apply-genre').addEventListener('click', async () => {
             const presetId = rulesSec.querySelector('#wc-genre-select').value;
             const preset = GENRE_PRESETS[presetId];

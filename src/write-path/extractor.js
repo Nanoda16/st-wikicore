@@ -7,7 +7,7 @@ import {
     extractTaggedBlock, getContentRefusalError, hasChangesetStructure, hasModelError, stripReasoningTags, unwrapCodeFence
 } from '../engine/llm-output.js';
 import { loadOrBootstrapLedger, normalizeAuditDecisionStatus, selectLoopsForAudit } from '../engine/loop-ledger.js';
-import { parsePageMarkdown, parseSectionBullets } from '../engine/markdown-ast.js';
+import { parsePageMarkdown, parseSectionBullets, stripWikiCite } from '../engine/markdown-ast.js';
 import { composeMessagesWithStPreset } from './st-preset-bridge.js';
 
 export const VALID_REALITIES = new Set([
@@ -226,44 +226,57 @@ export function buildEntityBriefTable(vaultManager, maxItems = 120, filesByRelPa
         const x = String(t || '').replace(/\s+/g, ' ').trim();
         return x.length > n ? `${x.slice(0, n)}…` : x;
     };
-    // 人物页附带「当前状态 / 人际关系 / 未兑现约定」现状：模型看得见旧值，才会发现关系已过时并发更新指令
-    // （注意 WASM listPages 返回 snake_case 的 rel_path，必须同时兼容 relPath 与 rel_path）。
+    // 人物页附带现状、关系与未了约定；本批提及的非人物实体附带核心设定与现状，避免重复写入并察觉易主或陈设变化。
+    // 注意 WASM listPages 返回 snake_case 的 rel_path，必须同时兼容 relPath 与 rel_path。
     const stateLines = (page) => {
-        if (!filesByRelPath || page.category !== 'character') return '';
+        if (!filesByRelPath) return '';
         const rel = page.relPath || page.rel_path || '';
         const content = rel ? filesByRelPath[rel] : '';
         if (!content) return '';
         try {
             const parsed = parsePageMarkdown(content);
-            const out = [];
-            const stateSec = parsed.sections.find((x) => x.heading === '当前状态');
-            if (stateSec) {
-                const items = parseSectionBullets(stateSec.content).slice(0, 3).map((b) => clip(b, 56));
-                if (items.length) out.push(`现状：${items.join('；')}`);
-            }
-            const relSec = parsed.sections.find((x) => x.heading === '人际关系');
-            if (relSec) {
-                const items = parseSectionBullets(relSec.content).slice(0, 5).map((b) => clip(b, 56));
-                if (items.length) out.push(`关系：${items.join('；')}`);
-            }
-            const promSec = parsed.sections.find((x) => x.heading === '未兑现约定');
-            if (promSec) {
-                const items = parseSectionBullets(promSec.content).slice(0, 6).map((b) => clip(b, 72));
-                if (items.length) out.push(`未了约定：${items.join('；')}`);
-            }
             const mentionedInBatch = !rawBatchText
                 || rawBatchText.includes(page.title)
                 || (Array.isArray(page.aliases) && page.aliases.some((a) => a && rawBatchText.includes(a)));
-            if (mentionedInBatch) {
-                const secretSec = parsed.sections.find((x) => x.heading === '秘密');
-                if (secretSec) {
-                    const items = parseSectionBullets(secretSec.content).slice(-4).map((b) => clip(b, 72));
-                    if (items.length) out.push(`当前秘密：${items.join('；')}`);
+            const out = [];
+            if (page.category === 'character') {
+                const stateSec = parsed.sections.find((x) => x.heading === '当前状态');
+                if (stateSec) {
+                    const items = parseSectionBullets(stateSec.content).slice(0, 3).map((b) => clip(b, 56));
+                    if (items.length) out.push(`现状：${items.join('；')}`);
                 }
-                const hearsaySec = parsed.sections.find((x) => x.heading === '认知边界');
-                if (hearsaySec) {
-                    const items = parseSectionBullets(hearsaySec.content).slice(-4).map((b) => clip(b, 72));
-                    if (items.length) out.push(`当前认知：${items.join('；')}`);
+                const relSec = parsed.sections.find((x) => x.heading === '人际关系');
+                if (relSec) {
+                    const items = parseSectionBullets(relSec.content).slice(0, 5).map((b) => clip(b, 56));
+                    if (items.length) out.push(`关系：${items.join('；')}`);
+                }
+                const promSec = parsed.sections.find((x) => x.heading === '未兑现约定');
+                if (promSec) {
+                    const items = parseSectionBullets(promSec.content).slice(0, 6).map((b) => clip(b, 72));
+                    if (items.length) out.push(`未了约定：${items.join('；')}`);
+                }
+                if (mentionedInBatch) {
+                    const secretSec = parsed.sections.find((x) => x.heading === '秘密');
+                    if (secretSec) {
+                        const items = parseSectionBullets(secretSec.content).slice(-4).map((b) => clip(b, 72));
+                        if (items.length) out.push(`当前秘密：${items.join('；')}`);
+                    }
+                    const hearsaySec = parsed.sections.find((x) => x.heading === '认知边界');
+                    if (hearsaySec) {
+                        const items = parseSectionBullets(hearsaySec.content).slice(-4).map((b) => clip(b, 72));
+                        if (items.length) out.push(`当前认知：${items.join('；')}`);
+                    }
+                }
+            } else if (mentionedInBatch && (page.category === 'location' || page.category === 'item' || page.category === 'faction' || page.category === 'lore')) {
+                const coreSec = parsed.sections.find((x) => x.heading === '核心设定');
+                if (coreSec) {
+                    const items = parseSectionBullets(coreSec.content).slice(-6).map((b) => clip(stripWikiCite(b), 64));
+                    if (items.length) out.push(`核心设定：${items.join('；')}`);
+                }
+                const stateSec = parsed.sections.find((x) => x.heading === '当前状态');
+                if (stateSec) {
+                    const items = parseSectionBullets(stateSec.content).slice(0, 4).map((b) => clip(stripWikiCite(b), 64));
+                    if (items.length) out.push(`现状：${items.join('；')}`);
                 }
             }
             return out.length ? `\n  ${out.join('\n  ')}` : '';
@@ -309,25 +322,41 @@ export function buildEntityBriefTable(vaultManager, maxItems = 120, filesByRelPa
 }
 
 export function buildExtractionMessages({ rawBatch, batchId, entityIndex, settings, stContext = null, onPreset }) {
-    const tpl = settings?.prompts?.templates?.extract || DEFAULT_PROMPTS.extract;
-    const customRules = (settings?.prompts?.customRules || '').trim() || '（无额外自定义约束）';
+    const rawTpl = settings?.prompts?.templates?.extract;
+    const tpl = typeof rawTpl === 'string' && rawTpl.trim() ? rawTpl : DEFAULT_PROMPTS.extract;
+    const rawCustomRules = (settings?.prompts?.customRules || '').trim();
+    const customRules = rawCustomRules || '（无额外自定义约束）';
+    const hasCustomRulesPlaceholder = /\{\{\s*custom_rules\s*\}\}/i.test(tpl);
 
-    // 详略档位（精简速记/均衡叙事/完整还原/自定义）决定尾部篇幅指令；用户自定义模板与约束照常生效
+    // 单遍替换模板变量，避免 customRules 内出现占位符或 $ 符号时被二次替换破坏
+    const renderedTpl = tpl.replace(/\{\{\s*(custom_rules|entity_index|batch_id|raw_batch)\s*\}\}/gi, (match, key) => {
+        switch (key.toLowerCase()) {
+            case 'custom_rules': return customRules;
+            case 'entity_index': return entityIndex;
+            case 'batch_id': return batchId;
+            case 'raw_batch': return rawBatch;
+            default: return match;
+        }
+    });
+
+    // 用户自定义模板不含 {{custom_rules}} 时，稳定补注本局记录要求，确保约束不会静默失效
+    const customRulesBlock = (!hasCustomRulesPlaceholder && rawCustomRules)
+        ? `\n\n【本局记录要求，请优先满足】\n${rawCustomRules}`
+        : (!hasCustomRulesPlaceholder ? `\n\n本局记录要求：${customRules}` : '');
+
+    // 详略档位决定尾部篇幅指令；用户自定义模板与约束照常生效
     const detailPreset = resolveExtractDetailPreset(settings);
-    const userContent = tpl
-        .replaceAll('{{custom_rules}}', customRules)
-        .replaceAll('{{entity_index}}', entityIndex)
-        .replaceAll('{{batch_id}}', batchId)
-        .replaceAll('{{raw_batch}}', rawBatch) +
-        (!tpl.includes('{{custom_rules}}') ? '\n本局记录要求：' + customRules : '') +
-        `\n\n仅输出单个合法 JSON 对象，不加解释与围栏。详略档位：${detailPreset.label}。${detailPreset.tailInstruction}`;
+    const customPriorityHint = rawCustomRules ? '若上方包含本局自定义记录要求，请优先满足其中的重点。' : '';
+    const userContent = renderedTpl +
+        customRulesBlock +
+        `\n\n仅输出单个合法 JSON 对象，不加解释与围栏。${customPriorityHint}详略档位：${detailPreset.label}。${detailPreset.tailInstruction}`;
 
     const systemContent = [
         '楼层标题中的用户输入和模型回复仅表示消息来源。只按正文识别人物及其身份，不把来源标签当作人物，不猜测尚未揭示的设定。',
         '严格返回单个合法 JSON 对象，不输出解释文字或多余围栏；若前置指令触发思考过程，最终 JSON 必须完整放入 <wikicore_json>...</wikicore_json> 标签内。',
-        '字段约束：\n1. set_status 只允许 alive / dead / missing / sealed，禁止写入剧情句子。\n2. set_state 的 field 固定选用 状态 / 身体状况 / 所在地 / 目标 / 进度，只记本批结束时仍持续成立的状态，不记一次性瞬时动作。\n3. set_relation 对照实体简表，关系明显深化或改变时更新为本批结束时的真实关系。\n4. 角色定下新承诺发 add_promise，可标 scope 为 immediate（日常短期）/ arc（篇章目标）/ long_term（全书主线）；对照【当前未回收伏笔与本批待核查约定】在 loop_audit 中逐项按原 id 表态：仍有效填 keep，有推进填 progressed，已兑现或已揭晓填 resolved，因剧情转向作废失效填 expired；也可通过 resolve_promise 或 foreshadowing_ops 的 resolve / expire 及时核销。\n5. 角色新隐藏的心事或暗中行动发 add_secret；对照实体简表中「当前秘密」，若旧秘密已曝光或坦白发 reveal_secret（转入已知事实）；若心事随阶段演变发 evolve_secret（target 填旧秘密关键词，value 填演变后的新秘密）；若因和解或境遇改变自行消解、无需公开曝光发 retire_secret（target 填旧秘密关键词，静默归档）。\n6. 对照实体简表中「当前认知」，若旧认知已过时或被新消息修正，发 update_hearsay（target 填旧认知关键词，value 填最新认知）或 retire_hearsay 移除已失效的旧认知，避免过期判断长期滞留。\n7. 当人物某条明确旧伤痊愈、阵营转变或长期状态被新事实彻底推翻时，可发 supersede_fact 并在 value 填入足以唯一指向该单条旧事实的精准关键词（严禁填宽泛通用词）。\n8. 不为无名群体或一次性路人建 new_entities。\n9. 所有 floor 填原文标题中的绝对楼层号，禁止填批内相对序号。',
+        '字段约束：\n1. set_status 只允许 alive / dead / missing / sealed，禁止写入剧情句子。\n2. 人物的 set_state 中 field 固定选用 状态 / 身体状况 / 所在地 / 目标 / 进度，只记本批结束时仍持续成立的状态，不记一次性瞬时动作。\n3. set_relation 对照实体简表，关系明显深化或改变时更新为本批结束时的真实关系。\n4. 角色定下新承诺发 add_promise，可标 scope 为 immediate、arc 或 long_term；对照【当前未回收伏笔与本批待核查约定】在 loop_audit 中逐项按原 id 表态：仍有效填 keep，有推进填 progressed，已兑现或已揭晓填 resolved，因剧情转向作废失效填 expired；也可通过 resolve_promise 或 foreshadowing_ops 的 resolve / expire 及时核销。\n5. 角色新隐藏的心事或暗中行动发 add_secret；对照实体简表中「当前秘密」，若旧秘密已曝光或坦白发 reveal_secret 转入已知事实；若心事随阶段演变发 evolve_secret，target 填旧秘密关键词，value 填演变后的新秘密；若因和解或境遇改变自行消解无需公开曝光发 retire_secret，target 填旧秘密关键词静默归档。\n6. 对照实体简表中「当前认知」，若旧认知已过时或被新消息修正，发 update_hearsay 替换或 retire_hearsay 移除已失效的旧认知，避免过期判断长期滞留。\n7. 当人物某条明确旧伤痊愈、阵营转变或长期状态被新事实彻底推翻时，可发 supersede_fact 并在 value 填入足以唯一指向该单条旧事实的精准关键词，严禁填宽泛通用词。\n8. 不为无名群体或一次性路人建 new_entities。\n9. 所有 floor 填原文标题中的绝对楼层号，禁止填批内相对序号。',
         '按场景记录可独立核对的人物互动。即使玩家角色缺席，也要把有意义的对话、共同经历和关系转折写成独立事件。共同动作的双方均填 actors，摘要写明双方姓名、动作和结果。只旁观的人填 witnesses。幕摘要中的关键人物互动也需有对应的 events 条目及来源楼层。若楼层正文顶部带有 [外部时间标记：...]，视为该楼剧情时间锚点，优先用于填写 story_time 与事件时间坐标。',
-        '非人物实体不止一句摘要：new_entities.summary 只用于索引。首次或再次出现有明确细节时，为每项重要细节单独输出 entity_ops，entity 填正名，category 必须填 location/item/faction/lore，op=set_core，field 填简短维度，value 必须逐字摘录该 floor 的一段连续原文。地点如布局/陈设、物品如外观/用途、组织如成员/规则、设定如条件/限制；优先满足本局自定义记录重点。不为每一维凑数，不把猜测、梦境或他人传言当事实。先判断摘录归属，场景切换后不沿用上一地点；优先摘取含正名或别名的完整句，省略主语时结合紧邻前文核实归属，不能核实时不写。多个同类型实体同楼出现时逐项核对，不因共现就混挂。用户括号中的场外设定纠偏不是角色动作，应以纠偏后的世界事实为准；文献、出处和专名保持原文，不省为笼统摘要。',
+        '非人物实体不止一句摘要：new_entities.summary 只用于索引。首次或再次出现有明确细节时，为每项重要细节单独输出 entity_ops，entity 填正名，category 必须填 location、item、faction 或 lore，field 填简短维度名。静态设定走 op=set_core 写入核心设定，如地点的布局、方位与陈设，物品的外观、材质、数量与用途，势力的成员、层级与规则，设定的条件与限制。动态变化走 op=set_state 写入当前状态，如物品归属变更、损坏或失窃，地点损毁、封锁或搬迁，势力解散、结盟或掌权更替。value 应基于本批原文做客观凝练的要点提取，保留方位、陈设、数量、归属、文献出处和专名，严禁脑补原文未提及的内容。请对照实体简表中该非人物实体已有的核心设定与现状，已有且未变化的要点不重复写入，有新增细节或状态变更时再输出。优先满足本局自定义重点 customRules。不为每一维凑数，不把猜测、梦境或他人传言当事实。先核实该细节确属 entity，场景切换后不沿用上一地点；省略主语时结合紧邻前文核实归属，不能核实时不写。多个同类实体同楼出现时逐项核对，不因共现就混挂。用户括号中的场外设定纠偏不是角色动作，应以纠偏后的世界事实为准。',
         '底层 JSON Schema 契约：',
         LOCKED_EXTRACTION_SCHEMA
     ].join('\n\n');

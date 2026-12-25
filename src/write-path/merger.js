@@ -51,7 +51,7 @@ import {
     upsertLoopItem
 } from '../engine/loop-ledger.js';
 import { estimateTokens, resolveCharacterTierConfig } from '../read-path/view-renderer.js';
-import { makeBatchId, padFloor } from './extractor.js';
+import { makeBatchId, padFloor, sanitizeRpMessageForCompile } from './extractor.js';
 
 const CATEGORY_DIR = {
     character: 'wiki/characters',
@@ -344,6 +344,95 @@ export function canonicalStateField(field) {
     // 含斜杠或过长的临时复合键名统一收口到「状态」，防止新僵尸键蔓延
     if (raw.includes('/') || raw.length > 6) return '状态';
     return raw;
+}
+
+const NON_PERSON_CATEGORIES = new Set(['location', 'item', 'faction', 'lore']);
+const MAX_NON_PERSON_FIELD_LEN = 32;
+const MAX_NON_PERSON_VALUE_LEN = 500;
+const CONTROL_CHAR_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/;
+
+const NON_PERSON_STATE_FIELD_ALIASES = Object.freeze({
+    status: '状态', state: '状态', current: '状态', current_status: '状态', 现状: '状态', 当前状态: '状态',
+    owner: '归属', holder: '归属', 持有者: '归属', 归属人: '归属', 所属: '归属', 拥有者: '归属', 归属: '归属',
+    location: '所在地', 位置: '所在地', 所在处: '所在地', 存放处: '所在地', 所在地: '所在地',
+    condition: '完好度', 完好度: '完好度'
+});
+
+function canonicalNonPersonStateField(rawField) {
+    const clean = String(rawField || '').replace(/[：:\s]+$/, '').trim();
+    if (!clean) return '状态';
+    return NON_PERSON_STATE_FIELD_ALIASES[clean.toLowerCase()] || NON_PERSON_STATE_FIELD_ALIASES[clean] || clean;
+}
+
+function normalizeDetailCompareKey(rawText = '') {
+    return stripWikiCite(String(rawText || ''))
+        .replace(/^[-*]\s+/, '')
+        .replace(/（F0*\d+）|\(F0*\d+\)/gi, '')
+        .replace(/[\s，。；：、,.!?;:·\-—"'“”‘’「」『』（）()\[\]]+/g, '')
+        .toLowerCase();
+}
+
+function parseFacetLine(rawLine = '') {
+    const clean = stripWikiCite(String(rawLine || '')).replace(/^[-*]\s+/, '').trim();
+    const m = clean.match(/^([^：:\n]{1,32})[：:]\s*(.+)$/);
+    if (!m) return { field: '', body: clean };
+    return { field: m[1].trim(), body: m[2].trim() };
+}
+
+// 非人物核心设定同维度去重：同内容忽略 cite 与标点不重复追加，旧内容是新内容子串时就地升级，不同子细节并存保留
+function upsertOrDedupeCoreBullet(sec, field, valueText, cite) {
+    const items = parseSectionBullets(sec.content);
+    const nextLine = field ? `${field}：${valueText}${cite}` : `${valueText}${cite}`;
+    const newFieldKey = field ? field.toLowerCase() : '';
+    const newBodyKey = normalizeDetailCompareKey(valueText);
+    if (!newBodyKey) return false;
+
+    for (let i = 0; i < items.length; i++) {
+        const parsed = parseFacetLine(items[i]);
+        const oldFieldKey = parsed.field.toLowerCase();
+        const oldBodyKey = normalizeDetailCompareKey(parsed.body);
+        const oldWholeKey = normalizeDetailCompareKey(items[i]);
+        if (field) {
+            // 兼容老的无维度纯文本词条，避免迁移前重复抄写相同要点
+            if (!parsed.field && oldWholeKey === newBodyKey) return false;
+            if (oldFieldKey !== newFieldKey) continue;
+            if (oldBodyKey === newBodyKey) return false;
+            if (newBodyKey.length >= 4 && oldBodyKey.includes(newBodyKey)) return false;
+            if (oldBodyKey.length >= 4 && newBodyKey.includes(oldBodyKey)) {
+                items[i] = nextLine;
+                sec.content = formatSectionBullets(items);
+                return true;
+            }
+        } else if (oldWholeKey === newBodyKey || (parsed.field && oldBodyKey === newBodyKey)) {
+            return false;
+        }
+    }
+
+    items.push(nextLine);
+    sec.content = formatSectionBullets(items);
+    return true;
+}
+
+function upsertNonPersonStateBullet(sec, field, valueText, floor, cite) {
+    const items = parseSectionBullets(sec.content);
+    const nextLine = `${field}：${valueText}（F${floor}）${cite}`;
+    const fieldPrefixCn = `${field}：`;
+    const fieldPrefixEn = `${field}:`;
+    const newKey = normalizeDetailCompareKey(valueText);
+    const idx = items.findIndex((line) => line.startsWith(fieldPrefixCn) || line.startsWith(fieldPrefixEn));
+    if (idx >= 0) {
+        const oldParsed = parseFacetLine(items[idx]);
+        if (normalizeDetailCompareKey(oldParsed.body) === newKey) return false;
+        items[idx] = nextLine;
+    } else {
+        items.push(nextLine);
+    }
+    sec.content = formatSectionBullets(items);
+    return true;
+}
+
+function escapeRegExpInline(s) {
+    return String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 function upsertKeyedBullet(sec, keyPrefix, fullLine) {
@@ -839,19 +928,24 @@ export async function mergeChangeset({
     const riskSignals = [];
     const isValidOpScalar = (v) => (typeof v === 'string' && v.trim().length > 0) || (typeof v === 'number' && Number.isFinite(v));
     const isValidOptScalar = (v) => v === undefined || v === null || typeof v === 'string' || (typeof v === 'number' && Number.isFinite(v));
-    // Labeled non-character details use an exact source excerpt on the specified floor.
-    // Existing unlabelled set_core operations retain their legacy semantics.
+    // 非人物细节归属提示使用与抽取提示词同源的清洗正文，不再拿未清洗 rawMarkdown 做逐字连续子串拒写。
+    const rangeStart = Math.max(1, Number(floorRange?.[0]) || 1);
+    const rangeEnd = Math.max(rangeStart, Number(floorRange?.[1]) || rangeStart);
+    const stripTags = settings?.prompts?.stripTags;
     let floorBodies;
-    const hasDetailEvidence = (floor, excerpt) => {
+    const getCleanedFloorBody = (floor) => {
         if (!floorBodies) {
-            floorBodies = new Map([...parseRawSliceFloors(rawMarkdown, rawRelPath)].map(
-                ([floor, block]) => [floor, block.body.replace(/\s+/g, ' ')]
-            ));
+            floorBodies = new Map();
+            if (rawMarkdown) {
+                for (const [fl, block] of parseRawSliceFloors(rawMarkdown, rawRelPath)) {
+                    const cleaned = sanitizeRpMessageForCompile(block.body, { stripTags }).replace(/\s+/g, ' ').trim();
+                    floorBodies.set(fl, cleaned);
+                }
+            }
         }
-        return floorBodies.get(floor)?.includes(excerpt) === true;
+        return floorBodies.get(floor) || '';
     };
-    // 引文存在只证明来源，不证明归属。局部共现只记诊断，不构成冲突或待审理由：
-    // 同类型其他实体在摘录附近出现且目标未出现时提示核对，绝不直接丢弃。
+    // 局部共现仅记诊断日志，不构成冲突或待审理由，绝不因标签或凝练改写拦截拒写。
     const detailCandidates = new Map(nonPersonCategories);
     for (const op of changeset.entity_ops || []) {
         const title = resolveName(op.entity, op.category);
@@ -868,56 +962,79 @@ export async function mergeChangeset({
         if (name.length < 2) return false;
         // 短拉丁别名须有词边界；中文等维持普通子串，结果只用于提示。
         if (/^[a-z0-9]+$/i.test(name)) {
-            return new RegExp('(?:^|[^a-z0-9])' + name + '(?:$|[^a-z0-9])', 'i').test(body);
+            return new RegExp('(?:^|[^a-z0-9])' + escapeRegExpInline(name) + '(?:$|[^a-z0-9])', 'i').test(body);
         }
         return body.includes(name);
     });
-    const inspectDetailAttribution = (entry, op, excerpt, fl) => {
+    const inspectDetailAttribution = (entry, op, fieldLabel, valueText, fl) => {
         const category = entry.page.frontmatter.category || op.category;
         if (!detailCategories.has(category)) return;
+        const body = getCleanedFloorBody(fl).toLowerCase();
+        if (!body) return;
         const titleNames = new Set(detailNamesByTitle.get(entry.name) || [entry.name.toLowerCase()]);
         titleNames.add(String(op.entity || '').trim().toLowerCase());
-        const body = floorBodies.get(fl).toLowerCase();
-        const quote = excerpt.toLowerCase();
-        const localContexts = [];
-        for (let at = body.indexOf(quote); at >= 0; at = body.indexOf(quote, at + Math.max(1, quote.length))) {
-            localContexts.push(body.slice(Math.max(0, at - 100), Math.min(body.length, at + quote.length + 100)));
-        }
+        const quote = String(valueText || '').toLowerCase();
         if (containsDetailName(quote, titleNames)) return;
-        const competingNames = (contexts) => [...detailCandidates].filter(([title, cat]) => title !== entry.name && cat === category &&
-            contexts.some((context) => containsDetailName(context, detailNamesByTitle.get(title))))
+        const localContexts = [];
+        if (quote.length >= 2) {
+            for (let at = body.indexOf(quote); at >= 0; at = body.indexOf(quote, at + Math.max(1, quote.length))) {
+                localContexts.push(body.slice(Math.max(0, at - 100), Math.min(body.length, at + quote.length + 100)));
+            }
+        }
+        // 要点提取为凝练改写时未必是连续子串，退回同楼清洗正文做竞争实体诊断。
+        const contexts = localContexts.length > 0 ? localContexts : [body];
+        const competingNames = (ctxs) => [...detailCandidates].filter(([title, cat]) => title !== entry.name && cat === category &&
+            ctxs.some((context) => containsDetailName(context, detailNamesByTitle.get(title))))
             .map(([title]) => title).slice(0, 3);
         const namedInQuote = competingNames([quote]);
-        const localTargetMention = localContexts.some((context) => containsDetailName(context, titleNames));
-        const rivals = namedInQuote.length > 0 ? namedInQuote : localTargetMention ? [] : competingNames(localContexts);
+        const localTargetMention = contexts.some((context) => containsDetailName(context, titleNames));
+        const rivals = namedInQuote.length > 0 ? namedInQuote : localTargetMention ? [] : competingNames(contexts);
         if (rivals.length > 0) {
-            const where = namedInQuote.length > 0 ? '引文直接提及' : '引文附近提及';
-            const detail = `非人物细节归属提示（仅日志）：${entry.name}（F${fl}，${op.field}）引文存在，但${where}其他同类实体：${rivals.join('、')}；共现不足以判定归属。`;
-            protectedLogs.push(detail);
+            const where = namedInQuote.length > 0 ? '条目直接提及' : (localContexts.length > 0 ? '引文附近提及' : '同楼提及');
+            protectedLogs.push(`非人物细节归属提示（仅日志）：${entry.name}（F${fl}，${fieldLabel}）${where}其他同类实体：${rivals.join('、')}；共现不足以判定归属。`);
         } else if (!containsDetailName(body, titleNames)) {
-            // 没有任何竞争实体证据时，省略主语/跨楼承接十分常见，避免无谓触发人工审核。
-            protectedLogs.push(`非人物细节归属提示：${entry.name}（F${fl}，${op.field}）引文存在，本楼未直接检测到实体名称；可能承接前文，请结合语境核对。`);
+            protectedLogs.push(`非人物细节归属提示：${entry.name}（F${fl}，${fieldLabel}）本楼未直接检测到实体名称；可能承接前文，请结合语境核对。`);
         }
     };
     for (const op of changeset.entity_ops || []) {
-        const facet = op.op === 'set_core' && ['location','item','faction','lore'].includes(op.category)
-            && typeof op.field === 'string' ? op.field.trim() : '';
-        const excerpt = typeof op.value === 'string' ? op.value.replace(/\s+/g, ' ').trim() : '';
-        if (facet && (facet.length > 32 || /[\r\n]/.test(facet) || !excerpt ||
-            !Number.isInteger(op.floor) || op.floor < floorRange[0] || op.floor > floorRange[1] ||
-            !hasDetailEvidence(op.floor, excerpt))) {
-            protectedLogs.push(`未写入无法核对的细节：${op.entity}（F${op.floor}）`);
-            continue;
-        }
         if ((op.op === 'set_state' || op.op === 'set_status' || op.op === 'set_core') && !isValidOpScalar(op.value)) continue;
         if (op.op === 'set_state' && !isValidOptScalar(op.field)) continue;
+        if (op.op === 'set_core' && !isValidOptScalar(op.field)) continue;
         if (op.op === 'set_relation' && (!isValidOpScalar(op.target) || !isValidOpScalar(op.value))) continue;
         const canonical = resolveName(op.entity, op.category || '');
         if (!canonical || isBlacklisted(canonical)) continue;
-        const entry = loadOrCreateEntity(canonical, op.category || 'character', { first_floor: op.floor || floorRange[1] });
+        const existingNonPersonCat = nonPersonCategories.get(canonical) || '';
+        const opCat = NON_PERSON_CATEGORIES.has(op.category) ? op.category : (existingNonPersonCat || op.category || 'character');
+        const isNonPersonDetailOp = NON_PERSON_CATEGORIES.has(opCat) && (op.op === 'set_core' || op.op === 'set_state');
+
+        let cleanNonPersonField = '';
+        let cleanNonPersonValue = '';
+        if (isNonPersonDetailOp) {
+            const opFloor = Number(op.floor);
+            if (!Number.isInteger(opFloor) || opFloor < rangeStart || opFloor > rangeEnd) {
+                protectedLogs.push(`未写入越界楼层的非人物细节：${op.entity}（F${op.floor}，本批区间 F${rangeStart}-F${rangeEnd}）`);
+                continue;
+            }
+            const rawField = typeof op.field === 'string' ? op.field.trim() : '';
+            if (/[\r\n]/.test(rawField) || CONTROL_CHAR_RE.test(rawField) || rawField.length > MAX_NON_PERSON_FIELD_LEN) {
+                protectedLogs.push(`未写入非法或过长维度的非人物细节：${op.entity}（F${opFloor}）`);
+                continue;
+            }
+            cleanNonPersonField = op.op === 'set_state'
+                ? canonicalNonPersonStateField(rawField)
+                : rawField.replace(/[：:\s]+$/, '').trim();
+            cleanNonPersonValue = String(op.value ?? '').replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+            if (!cleanNonPersonValue || CONTROL_CHAR_RE.test(cleanNonPersonValue) || cleanNonPersonValue.length > MAX_NON_PERSON_VALUE_LEN) {
+                protectedLogs.push(`未写入为空或过长的非人物细节：${op.entity}（F${opFloor}，${cleanNonPersonValue.length} 字）`);
+                continue;
+            }
+        }
+
+        const entry = loadOrCreateEntity(canonical, opCat, { first_floor: op.floor || rangeEnd });
         if (!entry) continue;
-        const fl = normalizeBatchFloor(op.floor, floorRange);
+        const fl = isNonPersonDetailOp ? Number(op.floor) : normalizeBatchFloor(op.floor, floorRange);
         const cite = makeCiteTag(rawRelPath, fl);
+        const isEntryNonPerson = NON_PERSON_CATEGORIES.has(entry.page.frontmatter.category || opCat);
 
         if (isPageLocked(entry.page)) {
             protectedLogs.push(`整页已锁定，跳过指令 ${op.op}：${entry.name}`);
@@ -961,16 +1078,25 @@ export async function mergeChangeset({
                 continue;
             }
             const sec = ensureSection(entry.page, '当前状态');
-            const field = canonicalStateField(op.field);
-            upsertKeyedBullet(sec, `${field}：`, `${field}：${op.value}（F${fl}）${cite}`);
+            if (isEntryNonPerson && isNonPersonDetailOp) {
+                const updated = upsertNonPersonStateBullet(sec, cleanNonPersonField, cleanNonPersonValue, fl, cite);
+                if (updated) inspectDetailAttribution(entry, op, cleanNonPersonField, cleanNonPersonValue, fl);
+            } else {
+                const field = canonicalStateField(op.field);
+                upsertKeyedBullet(sec, `${field}：`, `${field}：${op.value}（F${fl}）${cite}`);
+            }
         } else if (op.op === 'set_core') {
             if (isSectionLocked(entry.page, '核心设定')) {
                 protectedLogs.push(`小节已锁定，跳过更新 [${entry.name}##核心设定]`);
                 continue;
             }
             const sec = ensureSection(entry.page, '核心设定');
-            const appended = appendUniqueBullet(sec, facet ? `${facet}：${excerpt}${cite}` : `${op.value}${cite}`);
-            if (facet && appended) inspectDetailAttribution(entry, op, excerpt, fl);
+            if (isEntryNonPerson && isNonPersonDetailOp) {
+                const appended = upsertOrDedupeCoreBullet(sec, cleanNonPersonField, cleanNonPersonValue, cite);
+                if (appended) inspectDetailAttribution(entry, op, cleanNonPersonField || '细节', cleanNonPersonValue, fl);
+            } else {
+                appendUniqueBullet(sec, `${op.value}${cite}`);
+            }
         } else if (op.op === 'set_relation') {
             if (isSectionLocked(entry.page, '人际关系')) {
                 protectedLogs.push(`小节已锁定，跳过更新 [${entry.name}##人际关系]`);

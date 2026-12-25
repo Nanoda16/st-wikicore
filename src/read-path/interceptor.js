@@ -81,7 +81,23 @@ export function isSameApiEndpointHost(decisionCfg = null, embCfg = null) {
     return decHost === embHost;
 }
 
-// 阶梯式原文窗口裁剪：在同批次编译之间 windowStart 钉死不变，仅超过 historyCap 时按 4 楼步长后移
+// 将完整聊天的截点投影到宿主实际传来的消息子序列。倒序匹配相同楼层时
+// 偏向保留；若宿主插入/改写了消息导致无法对齐，则不按已编译楼数再裁。
+export function projectHistoryStart(full, outgoing, start) {
+    if (full === outgoing) return start;
+    let j = full.length - 1, count = 0;
+    const same = (f, m) => f === m || (f && m && typeof m.mes === 'string' &&
+        f.mes === m.mes && f.is_user === m.is_user && f.name === m.name && f.send_date === m.send_date);
+    for (let i = outgoing.length - 1; i >= 0; i--) {
+        while (j >= 0 && !same(full[j], outgoing[i])) j--;
+        if (j < 0) return 0;
+        if (j < start) count++;
+        j--;
+    }
+    return count;
+}
+
+// 阶梯式原文窗口裁剪：在同批次编译之间 windowStart 钉死不变，仅超过 historyCap 时按实际超额后移
 export function computeSteppedWindow(chatMessages, {
     compiledThrough = 0,
     overlap = 4,
@@ -115,12 +131,9 @@ export function computeSteppedWindow(chatMessages, {
     }
 
     let stepShifted = false;
-    // 若超出硬上限，按 4 楼固定步长后移起点（仍保持阶梯稳定，不逐楼击穿缓存）
-    while (windowTokens > historyCap && windowStart + 4 < totalFloors) {
-        for (let j = windowStart; j < windowStart + 4 && j < totalFloors; j++) {
-            windowTokens -= tokenAt[j];
-        }
-        windowStart += 4;
+    // 超预算仅移除最少数量的旧消息，始终保留最后一条，即使单条超预算。
+    while (windowTokens > historyCap && windowStart + 1 < totalFloors) {
+        windowTokens -= tokenAt[windowStart++];
         stepShifted = true;
     }
 
@@ -237,9 +250,11 @@ export class ReadPipeline {
             ? windowCompiledThrough
             : floorSpace.wikiFloorToLocalFloor(effCompiled);
 
+        const overlap = Number(inj.overlap ?? 4);
+        const projected = fullLiveMessages !== allMessages && windowCompiledThrough == null;
         const windowInfo = computeSteppedWindow(allMessages, {
-            compiledThrough: effWindowCompiled,
-            overlap: Number(inj.overlap ?? 4),
+            compiledThrough: projected ? projectHistoryStart(fullLiveMessages, allMessages, Math.max(0, Math.min(effWindowCompiled, fullLiveMessages.length) - overlap)) : effWindowCompiled,
+            overlap: projected ? 0 : overlap,
             historyCap: Number(inj.historyCap ?? 28000),
             takeoverWindow: Boolean(inj.takeoverWindow)
         });
@@ -1073,33 +1088,21 @@ export class ReadPipeline {
 
             // 区分「传给生成管线的 chat 副本（可能已被宿主预过滤 /hide 隐藏楼）」与「宿主完整实时聊天 stContext.chat」：
             // 1) 原话 UID 校验与账本年龄始终用完整 liveMessages + FloorSpace，避免隐藏楼导致绝对楼层错位；
-            // 2) 阶梯窗口裁剪仅作用于 chat 副本，若宿主预过滤了隐藏楼则扣减已隐藏数，防对近期原文二次误切。
+            // 2) 阶梯窗口裁剪仅作用于 chat 副本，若宿主预过滤了隐藏楼则投影完整时间线截点，防对近期原文二次误切。
             const fullHostMessages = Array.isArray(stContext?.chat) && stContext.chat.length >= chat.length
                 ? stContext.chat
                 : chat;
-            let windowCompiledThrough = null;
-            if (Array.isArray(stContext?.chat) && stContext.chat.length > chat.length) {
-                const hiddenInHost = stContext.chat.reduce((acc, m) => acc + (m?.is_system ? 1 : 0), 0);
-                if (hiddenInHost > 0 && stContext.chat.length - hiddenInHost <= chat.length + 1) {
-                    const head = await this.vcs.getHeadCommit();
-                    const fs = createFloorSpace(head?.floorOffset || 0);
-                    const localCompiled = fs.wikiFloorToLocalFloor(Number(head?.compiledThrough ?? 0));
-                    windowCompiledThrough = Math.max(0, localCompiled - hiddenInHost);
-                }
-            }
-
             const res = await this.retrieveAndAssemble({
                 queryText,
                 recentMessages: chat.slice(-2),
                 allMessages: chat,
-                liveMessages: fullHostMessages,
-                windowCompiledThrough
+                liveMessages: fullHostMessages
             });
 
             this.lastInspection = res.inspection;
 
             // 阶梯式裁剪本次传给生成管线的 chat 副本（注意：ST 的 interceptor 传入的是临时数组，严禁改写 ST 全局 context.chat）
-            if (settings.injection.takeoverWindow && res.windowInfo.trimmedCount > 0) {
+            if (chat !== stContext?.chat && settings.injection.takeoverWindow && res.windowInfo.trimmedCount > 0) {
                 const kept = res.windowInfo.keptMessages;
                 chat.splice(0, chat.length, ...kept);
             }

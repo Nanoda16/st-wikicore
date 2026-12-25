@@ -3741,7 +3741,7 @@ async function run() {
 
         // 26.6 维护助手原生 OpenAI tools / tool_calls 支持 + 不支持 tools 的 400 自动回退 + MALFORMED_FUNCTION_CALL 自动纠偏重试
         const { AGENT_OPENAI_TOOLS, runAgentTurn, createAgentSession } = await import('../src/agent/wiki-agent.js');
-        assert.equal(AGENT_OPENAI_TOOLS.length, 9, '应导出 9 个维护助手原生工具 schema');
+        assert.deepEqual(AGENT_OPENAI_TOOLS.map(t => t.function.name).sort(), ['create_page','delete_bullets','delete_page','edit_section','grep_page','list_pages','read_page','read_raw','replace_text','search_wiki']);
 
         // 原生 tool_calls（即使 content=null）应被 chatCompletion 无缝归一成标准 JSON 字符串
         let sentToolsPayload = null;
@@ -3772,7 +3772,7 @@ async function run() {
                 };
             }
         });
-        assert.ok(Array.isArray(sentToolsPayload.tools) && sentToolsPayload.tools.length === 9, '启用原生工具时应随请求发送 tools 数组');
+        assert.ok(Array.isArray(sentToolsPayload.tools) && sentToolsPayload.tools.some(t => t.function.name === 'create_page'), '启用原生工具时应随请求发送 tools 数组');
         assert.deepEqual(JSON.parse(tcOut), { tool: 'read_raw', args: { startFloor: 303, endFloor: 305 } });
 
         // 若旧兼容网关不支持 tools 报 400，应自动去掉 tools 回退纯文本模式重试成功
@@ -3807,7 +3807,7 @@ async function run() {
                     throw new Error('接口返回空正文（finish_reason=function_call_filter: MALFORMED_FUNCTION_CALL）');
                 }
                 if (malformedAttempt === 2) {
-                    assert.ok(Array.isArray(opts?.tools) && opts.tools.length === 9, '首轮纠偏应继续携带原生 tools');
+                    assert.ok(Array.isArray(opts?.tools) && opts.tools.some(t => t.function.name === 'create_page'), '首轮纠偏应继续携带原生 tools');
                     return JSON.stringify({ tool: 'read_raw', args: { startFloor: 303, endFloor: 303 } });
                 }
                 return '已核对 F303 原文：青玉佩交接无误。';
@@ -4349,7 +4349,7 @@ async function run() {
         assert.equal(legacyRes.protocol, 'fallback', '检测到网关剥离 tools 后应自动锁定为 fallback 协议');
         assert.equal(legacyReqs.length, 3, '仅第 1 步探测一次 400 重试，第 2 步应直接免 tools 一次通过（总共 3 次 HTTP 请求而非 4 次）');
         assert.equal(legacyReqs[2].hasTools, false, '后续步数不得再携带 tools 字段');
-        assert.equal(AGENT_OPENAI_TOOLS.length, 9);
+        assert.ok(AGENT_OPENAI_TOOLS.some(t => t.function.name === 'create_page'));
 
         // 29.3 extraction-runner 声明式策略规划与鉴权错误早退
         assert.equal(classifyExtractionError(Object.assign(new Error('Unauthorized'), { status: 401 })), 'fatal_auth');

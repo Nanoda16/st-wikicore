@@ -4,3 +4,6 @@ node_modules/
 Thumbs.db
 *.log
 user的酒馆记录/
+
+# 本地候选包/试验交接（含私密备份时不得进入提交）
+云端压缩包/

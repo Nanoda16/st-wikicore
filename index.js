@@ -6,6 +6,7 @@ import { VaultManager } from './src/engine/vault-manager.js';
 import { ReadPipeline } from './src/read-path/interceptor.js';
 import { DecisionRouter } from './src/read-path/decision-router.js';
 import { createStorageAdapter } from './src/storage/adapter.js';
+import { createChatBinding } from './src/storage/chat-binding.js';
 import { MiniVCS } from './src/storage/mini-vcs.js';
 import { createApiTab } from './src/ui/tab-api.js';
 import { createInjectionTab } from './src/ui/tab-injection.js';
@@ -14,6 +15,7 @@ import { createRunnerTab } from './src/ui/tab-runner.js';
 import { createAgentTab } from './src/ui/tab-agent.js';
 import { createReviewHistoryTab } from './src/ui/tab-review-history.js';
 import { createWikiEditorTab } from './src/ui/tab-wiki-editor.js';
+import { guardVaultTab } from './src/ui/chat-load-gate.js';
 import { createGuideTab } from './src/ui/tab-guide.js';
 import { mountExtensionDrawer } from './src/ui/extension-drawer.js';
 import { mountSendStatusBar } from './src/ui/send-status-bar.js';
@@ -57,14 +59,7 @@ export async function bootstrapWikiCoreApp({
         return Array.isArray(ctx?.chat) ? ctx.chat : [];
     };
 
-    const getChatMetadata = () => {
-        const ctx = getCtx();
-        if (!ctx) return {};
-        if (!ctx.chatMetadata || typeof ctx.chatMetadata !== 'object') {
-            ctx.chatMetadata = {};
-        }
-        return ctx.chatMetadata;
-    };
+    const getChatMetadata = () => getCtx()?.chatMetadata || null;
 
     const getCharacterInfo = () => {
         const ctx = getCtx();
@@ -74,21 +69,18 @@ export async function bootstrapWikiCoreApp({
         };
     };
 
-    const persistMetadataPointer = async (pointer) => {
-        const ctx = getCtx();
-        if (!ctx) return;
-        if (!ctx.chatMetadata || typeof ctx.chatMetadata !== 'object') {
-            ctx.chatMetadata = {};
-        }
-        ctx.chatMetadata.wikicore = pointer;
-        if (typeof ctx.saveMetadata === 'function') {
-            try {
-                await ctx.saveMetadata();
-            } catch (err) {
-                console.warn('[ST-WikiCore] saveMetadata 失败:', err);
+    let retryTimer = null;
+    let retryCount = 0;
+    const binding = createChatBinding({
+        getCtx, vcs, countFloors:totalFloors,
+        onStatus(state) {
+            if (state.status === 'recovery-required' || state.status === 'save-failed') {
+                jobQueue._pushLog(`⚠ ${state.message}`);
+                showToast(state.message, 'warn');
             }
         }
-    };
+    });
+    const persistMetadataPointer = pointer => binding.persist(pointer);
 
     // 3. 初始化外接向量缓存、可选条件式决策路由、只读检索管线与持久化断点编译队列
     const embeddingIndex = new EmbeddingIndex({ storage, settingsStore, fetchImpl });
@@ -129,8 +121,19 @@ export async function bootstrapWikiCoreApp({
         getCharacterInfo,
         getStContext: () => (jobQueue.stContextProvider ? jobQueue.stContextProvider() : null),
         persistMetadataPointer,
+        getChatLoadStatus:binding.getStatus,
+        async initializeEmptyWiki() {
+            const meta = getChatMetadata(), gen = chatBindGen;
+            const same = () => binding.canUse() && chatBindGen === gen && meta && meta === getChatMetadata() && !Object.keys(meta.wikicore || {}).length;
+            if (!same() || vcs.activeHeadCommitId || vcs._writeDepth) throw new Error('聊天尚未就绪或已有关联的 Wiki，请重新读取');
+            const commit = await vcs.initializeNewVault();
+            if (!same() || vcs.activeHeadCommitId !== commit.commitId) throw new Error('当前聊天或 Wiki 已变化，未绑定新库');
+            await persistMetadataPointer(vcs.buildMetadataPointer(commit));
+        },
         async commitFilesMutation({
             prevFiles = null,
+            expectedHeadId = undefined,
+            expectedVaultId = undefined,
             filesMap,
             summary = '',
             source = 'manual-edit',
@@ -140,12 +143,23 @@ export async function bootstrapWikiCoreApp({
             removedPromiseMode = 'delete',
             syncEmbeddings = true
         } = {}) {
+            if (!binding.canUse()) throw new Error('聊天记忆尚未完整加载，请重试绑定');
+            const originMeta = getChatMetadata(), originGen = chatBindGen;
+            const originVault = expectedVaultId ?? vcs.activeVaultId;
+            const originHead = expectedHeadId ?? vcs.activeHeadCommitId;
+            const isContextValid = () => originGen === chatBindGen && binding.canUse() &&
+                getChatMetadata() === originMeta && vcs.activeVaultId === originVault;
             const head = await vcs.getHeadCommit();
+            if (!head || !isContextValid() || head.commitId !== originHead || head.vaultId !== originVault) {
+                throw new Error('Wiki 版本或聊天已变化；未写入，请基于当前版本重试');
+            }
             const baseFiles = prevFiles || (head ? await vcs.readTreeFiles(head.tree) : {});
             const effCompiled = compiledThrough !== null ? Number(compiledThrough) : Number(head?.compiledThrough || 0);
             const tx = await commitVaultTransaction({
                 vcs,
                 baseHead: head,
+                isContextValid,
+                ...(expectedHeadId !== undefined ? { onHeadConflict: 'throw' } : {}),
                 baseFiles,
                 nextFiles: filesMap,
                 reconcileLedger: {
@@ -175,6 +189,7 @@ export async function bootstrapWikiCoreApp({
                     }
                 }
             });
+            if (!tx.committed || !isContextValid()) throw new Error('聊天或 Wiki 版本已变化；请重新打开并核对结果');
             return tx.commit;
         },
         workspace: null,
@@ -193,7 +208,7 @@ export async function bootstrapWikiCoreApp({
             const estTokens = readPipeline.lastInspection?.estimatedContextTokens || 0;
             const pageCount = vaultManager.mainVault ? vaultManager.mainVault.stats().page_count : 0;
 
-            needsColdStart = !head && validFloors > 0;
+            needsColdStart = binding.canUse() && !head && validFloors > 0;
 
             const backendShort = {
                 tauritavern: 'TT',
@@ -234,27 +249,21 @@ export async function bootstrapWikiCoreApp({
 
             app.workspace?.setReviewCount(qState.pendingReviewCount);
             app.workspace?.setHeaderMeta(
-                `${backendShort} · F${compiledThrough}/${validFloors}`
+                binding.getStatus().blocked ? `⚠ ${binding.getStatus().message}` : `${backendShort} · F${compiledThrough}/${validFloors}`
             );
             app.workspace?.applyTheme(settings.theme);
         },
-        async handleChatChanged() {
+        async handleChatChanged({ retry = false } = {}) {
             const myGen = ++chatBindGen;
+            if (!retry) retryCount = 0;
+            clearTimeout(retryTimer);
+            retryTimer = null;
             app.sendStatusBar?.reset();
+            const res = await binding.request();
+            if (myGen !== chatBindGen) return {status:'stale-superseded'};
             const msgs = getMessages();
-            const validFloors = totalFloors(msgs); // 含 /hide 楼：楼层口径统一为 chat 数组位置
-            const chatMetadata = getChatMetadata();
-            const res = await vcs.bindChatContext({
-                chatMetadata,
-                validFloorCount: validFloors,
-                autoInitThreshold: Number(settingsStore.get().runner.batchSize || 20),
-                persistMetadata: async (pointer) => {
-                    if (myGen !== chatBindGen) return;
-                    await persistMetadataPointer(pointer);
-                }
-            });
-            if (myGen !== chatBindGen) {
-                return { status: 'stale-superseded' };
+            if (res.status === 'loading' && retryCount++ < 5) {
+                retryTimer = setTimeout(() => app.handleChatChanged({retry:true}).catch(console.error), 750);
             }
             needsColdStart = res.status === 'needs-cold-start';
             await app.syncStatus();
@@ -272,7 +281,7 @@ export async function bootstrapWikiCoreApp({
             return res;
         },
         async promptAndAlignFloorDrift({ forcePrompt = false } = {}) {
-            if (isPromptingDrift) return;
+            if (isPromptingDrift || !binding.canUse()) return;
             const myGen = chatBindGen;
             isPromptingDrift = true;
             try {
@@ -312,13 +321,13 @@ export async function bootstrapWikiCoreApp({
     const workspace = new WorkspaceDialog({
         settingsStore,
         tabRenderers: {
-            runner: createRunnerTab(app),
-            wiki: createWikiEditorTab(app),
+            runner: guardVaultTab(app, createRunnerTab(app)),
+            wiki: guardVaultTab(app, createWikiEditorTab(app)),
             api: createApiTab(app),
             prompts: createPromptsTab(app),
-            injection: createInjectionTab(app),
-            review: createReviewHistoryTab(app),
-            agent: createAgentTab(app),
+            injection: guardVaultTab(app, createInjectionTab(app)),
+            review: guardVaultTab(app, createReviewHistoryTab(app)),
+            agent: guardVaultTab(app, createAgentTab(app)),
             guide: createGuideTab(app)
         }
     });
@@ -375,6 +384,7 @@ export async function bootstrapWikiCoreApp({
 
     // 5. 注册 SillyTavern generate_interceptor 全局钩子与 /wikicore 斜杠命令（兼容 QR 助手直接调用）
     globalThis.stWikiCoreGenerateInterceptor = async function stWikiCoreGenerateInterceptor(chat, contextSize, abort, type) {
+        if (!binding.canUse()) return;
         if (type !== 'quiet' && settingsStore.get().enabled) {
             sendStatusBar.start({ stage: 'starting' });
         }
@@ -413,8 +423,6 @@ export async function bootstrapWikiCoreApp({
     }
 
     // 6. 绑定当前聊天上下文与酒馆事件总线
-    await app.handleChatChanged();
-
     const ctx = getCtx();
     if (ctx?.eventSource && ctx?.eventTypes) {
         const es = ctx.eventSource;
@@ -422,6 +430,10 @@ export async function bootstrapWikiCoreApp({
         const onChatChange = () => app.handleChatChanged().catch((e) => console.error('[ST-WikiCore] CHAT_CHANGED err:', e));
         const onMsgMutate = () => {
             app.syncStatus();
+            if (!binding.canUse()) {
+                if (binding.getStatus().status === 'loading' && !retryTimer) app.handleChatChanged().catch(console.error);
+                return;
+            }
             jobQueue.checkAutoTrigger(getMessages()).catch((e) => console.error('[ST-WikiCore] auto trigger err:', e));
         };
         const onGenStart = (type, _options, dryRun) => {
@@ -459,6 +471,8 @@ export async function bootstrapWikiCoreApp({
         if (et.MESSAGE_DELETED) es.on(et.MESSAGE_DELETED, onMsgDeleted);
         if (et.MESSAGE_SWIPED) es.on(et.MESSAGE_SWIPED, onMsgMutate);
     }
+
+    await app.handleChatChanged();
 
     // 兜底：若用户点击酒馆停止生成按钮但宿主未派发 GENERATION_STOPPED，确保秒表及时停止
     if (typeof document !== 'undefined') {

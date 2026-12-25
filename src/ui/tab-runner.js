@@ -12,6 +12,7 @@ import {
 } from '../migrate/cold-start.js';
 import { esc } from './dom-utils.js';
 import { showToast } from './workspace-dialog.js';
+import { describeProfileResult } from './profile-result.js';
 import { createFloorSpace } from '../engine/floors.js';
 import { resolveAutoHideKeepFloors } from '../config/defaults.js';
 
@@ -102,15 +103,22 @@ export function createRunnerTab(app) {
             coldBanner.dataset.tone = 'warn';
             coldBanner.innerHTML = `
                 <div>
-                    <strong>检测到 ${validFloors} 楼存量存档尚未建库</strong>
-                    <div class="wc-muted">可导入旧总结卡片并分批断点续跑。</div>
+                    <strong>当前聊天尚未绑定 Wiki（${validFloors} 楼）</strong>
+                    <div class="wc-muted">首次使用可建立空白 Wiki，不调用模型。若这个聊天原本有 Wiki，请先恢复原备份，不要建立新库。</div>
                 </div>
-                <button type="button" class="wc-btn wc-btn-primary" data-action="open-cold">冷启动向导</button>
+                <button type="button" class="wc-btn wc-btn-primary" data-action="init-empty">建立空白 Wiki</button>
+                <button type="button" class="wc-btn" data-action="open-cold">导入旧总结并分批编译</button>
             `;
             coldBanner.querySelector('[data-action="open-cold"]').addEventListener('click', () => {
                 showColdWizard = true;
                 renderRunner(container);
             });
+            coldBanner.querySelector('[data-action="init-empty"]').onclick = async e => {
+                e.currentTarget.disabled = true;
+                try { await app.initializeEmptyWiki(); showToast('空白 Wiki 已建立，未调用模型', 'ok'); }
+                catch(err){ showToast(String(err?.message || err), 'warn'); }
+                finally { await app.handleChatChanged(); }
+            };
             frag.appendChild(coldBanner);
         }
 
@@ -250,6 +258,7 @@ export function createRunnerTab(app) {
                         startFloor,
                         endFloor,
                         batchSize,
+                        canInitialize: () => app.getChatMetadata() === chatMeta && !app.getChatLoadStatus?.()?.blocked && !chatMeta?.wikicore?.head_commit,
                         persistMetadata: app.persistMetadataPointer
                     });
                     showColdWizard = false;
@@ -547,9 +556,14 @@ export function createRunnerTab(app) {
                     </div>
                     <div class="wc-row">
                         <button type="button" class="wc-btn wc-btn-primary wc-btn-sm" id="wc-synth-stale-btn" ${qState.isRunning || !staleCount || !hasApi ? 'disabled' : ''}>刷新过时${staleCount ? ` (${Math.min(staleCount, 15)})` : ''}</button>
-                        <button type="button" class="wc-btn wc-btn-sm" id="wc-synth-all-btn" ${qState.isRunning || !candCount || !hasApi ? 'disabled' : ''}>全量刷新</button>
+                        <button type="button" class="wc-btn wc-btn-sm" id="wc-synth-all-btn" ${qState.isRunning || !candCount || !hasApi ? 'disabled' : ''}>刷新前 15 人</button>
                     </div>
                 </div>
+                <details class="wc-maint-info"><summary>按角色选择刷新</summary>
+                    <p class="wc-muted">每人一次综合任务，串行、任务起始间隔至少 2 秒；每批最多 15 人。开启自动刷新后，编译队列完成时仅检查过时角色，每次最多 2 人。失败查看运行日志，限流后至少等待 60 秒。</p>
+                    ${(synthStatus?.candidates || []).map(c => `<label style="display:block"><input type="checkbox" data-synth-path="${esc(c.relPath)}"> ${esc(c.title)}</label>`).join('')}
+                    <button type="button" class="wc-btn" id="wc-synth-selected" ${qState.isRunning || !candCount || !hasApi ? 'disabled' : ''}>刷新勾选角色</button>
+                </details>
                 <div class="wc-maint-row">
                     <div class="wc-maint-info">
                         <div class="wc-row" style="gap:8px;">
@@ -592,26 +606,29 @@ export function createRunnerTab(app) {
             </div>
         `;
 
-        const triggerSynth = async (onlyStale) => {
+        const triggerSynth = async (onlyStale, selected = null) => {
             const st = await app.jobQueue.getProfileSynthesisStatus();
             const list = onlyStale ? st.candidates.filter((c) => c.isStale) : st.candidates;
-            const picked = list.slice(0, 15);
+            const picked = selected ? list.filter(c => selected.has(c.relPath)) : list.slice(0, 15);
+            if (picked.length > 15) { showToast('请每批最多选择 15 人'); return; }
             if (!picked.length) { showToast('当前没有需要刷新的人物画像'); return; }
             const names = picked.map((c) => c.title).join('、');
             if (!window.confirm(`将为以下 ${picked.length} 名角色刷新「核心设定 / 当前状态 / 人际关系 / 未兑现约定」（调用副模型 ${picked.length} 次）：\n${names}\n\n原始事实一条不删，可去时光机回滚。确定开始？`)) return;
             synthStatusCache = { commitId: null, at: 0, status: null };
             showLogPanel = true;
             try {
-                const { report } = await app.jobQueue.runProfileSynthesisPass({
+                const result = await app.jobQueue.runProfileSynthesisPass({
                     relPaths: picked.map((c) => c.relPath)
                 });
                 synthStatusCache = { commitId: null, at: 0, status: null };
-                showToast(report.length ? `已刷新 ${report.length} 名角色画像` : '未作变更');
+                showToast(describeProfileResult(result, picked.length));
             } catch (err) {
                 showToast(`画像刷新失败：${err?.message || err}`);
             }
             renderRunner(container);
         };
+        maintSection.querySelector('#wc-synth-selected').addEventListener('click', () => triggerSynth(false,
+            new Set([...maintSection.querySelectorAll('[data-synth-path]:checked')].map(el => el.dataset.synthPath))));
         maintSection.querySelector('#wc-synth-stale-btn').addEventListener('click', () => triggerSynth(true));
         maintSection.querySelector('#wc-synth-all-btn').addEventListener('click', () => triggerSynth(false));
         maintSection.querySelector('#wc-arc-btn').addEventListener('click', async () => {

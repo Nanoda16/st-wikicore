@@ -15,7 +15,7 @@ import {
     loadOrBootstrapLedger
 } from '../engine/loop-ledger.js';
 import { commitVaultTransaction, formatMergeConflicts } from './vault-transaction.js';
-import { parsePageMarkdown, parseSectionBullets } from '../engine/markdown-ast.js';
+import { isPageLocked, parsePageMarkdown, parseSectionBullets } from '../engine/markdown-ast.js';
 import { chatCompletion } from './api-client.js';
 import {
     applyTimelineOrganizationToPage,
@@ -455,7 +455,18 @@ export async function inspectProfileSynthesisStatus(queue, { minFacts = 4 } = {}
     return { candidates, staleCount, totalCandidates: candidates.length };
 }
 
-export async function executeProfileSynthesisPass(queue, {
+// One active portrait pass across all entry points; never enqueue an unbounded backlog.
+const portraitGates = new WeakMap();
+export async function executeProfileSynthesisPass(queue, options = {}) {
+    let gate = portraitGates.get(queue);
+    if (!gate) portraitGates.set(queue, gate = { busy: false, nextAt: 0, blockedUntil: 0 });
+    if (gate.busy) throw new Error('已有画像刷新进行中，请等待完成，未重复排队');
+    if (Date.now() < gate.blockedUntil) throw new Error('画像接口限流冷却中，请稍后重试');
+    gate.busy = true;
+    try { return await runPortraitPass(queue, gate, options); }
+    finally { gate.busy = false; }
+}
+async function runPortraitPass(queue, gate, {
     relPaths = null,
     minFacts = 4,
     maxCharacters = 15,
@@ -464,18 +475,22 @@ export async function executeProfileSynthesisPass(queue, {
     onProgress = null,
     allowNested = false
 } = {}) {
+    const originVault = queue.vcs.activeVaultId || null;
+    const originChat = queue._getCurrentChatId?.() || '';
+    const same = () => queue._isSameChatAndVault(originVault, originChat);
     const head = await queue.vcs.getHeadCommit();
     if (!head) throw new Error('当前未初始化记忆库，请先初始化或启动冷启动向导');
     const settings = queue.settingsStore.get();
     const files = await queue.vcs.readTreeFiles(head.tree);
 
     let targetPaths;
-    if (Array.isArray(relPaths) && relPaths.length > 0) {
-        targetPaths = relPaths.filter((p) => typeof files[p] === 'string');
+    if (Array.isArray(relPaths)) {
+        targetPaths = [...new Set(relPaths)].filter((p) => typeof p === 'string' && p.startsWith('wiki/characters/') && !p.endsWith('-archive.md') && typeof files[p] === 'string' && !isPageLocked(parsePageMarkdown(files[p])));
     } else {
         const cands = listSynthesisCandidates(files, { minFacts, onlyStale, maxCharacters });
         targetPaths = cands.map((c) => c.relPath);
     }
+    if (targetPaths.length > 15) throw new Error('每批最多刷新 15 人，请分批选择');
     if (!targetPaths.length) {
         queue._pushLog('人物画像刷新：没有需要刷新的活跃人物页');
         return { report: [], commit: null };
@@ -492,12 +507,14 @@ export async function executeProfileSynthesisPass(queue, {
         apiKey = await queue.settingsStore.getApiKey(profile?.id);
     }
 
+    if (!same()) return { report: [], commit: null, switchedContext: true };
+    const failures = [];
     const nextFiles = { ...files };
     const report = [];
 
     return await runExclusiveVaultTask(queue, `人物画像刷新 (0/${targetPaths.length})`, { allowNested }, async ({ signal, targetVaultId, targetChatId, isStillSameContext }) => {
         const callModel = callModelOverride || (async ({ messages }) => chatCompletion({
-            profile,
+            profile: { ...profile, retries: 0 },
             apiKey,
             messages,
             responseFormatJson: true,
@@ -522,13 +539,32 @@ export async function executeProfileSynthesisPass(queue, {
                 try { onProgress({ index: i, total: targetPaths.length, relPath: rp }); } catch { /* ignore */ }
             }
             queue._pushLog(`[画像综合] (${i + 1}/${targetPaths.length}) 正在综合整理 ${shortName} …`);
-            const res = await synthesizeCharacterProfile({
+            const wait = gate.nextAt - Date.now();
+            if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
+            if (signal.aborted) throw new Error('人物画像刷新已取消');
+            if (!same()) return { report: [], commit: null, switchedContext: true };
+            gate.nextAt = Date.now() + 2000;
+            let res;
+            try { res = await synthesizeCharacterProfile({
                 relPath: rp,
                 files: nextFiles,
                 settings,
                 stContext: queue.stContextProvider ? queue.stContextProvider() : null,
                 callModel
-            });
+            }); } catch (err) {
+                if (signal.aborted) throw err;
+                const reason = String(err?.message || err).slice(0, 200);
+                failures.push({ relPath: rp, reason });
+                queue._pushLog(`[画像综合] ${shortName} 刷新失败：${reason}`);
+                if (err?.status === 429 || /429|rate.limit|too many requests|限流/i.test(reason)) {
+                    gate.blockedUntil = Date.now() + 60000;
+                    queue._pushLog('[画像综合] 服务限流，本批剩余角色未请求，至少 60 秒后可手动重试');
+                    break;
+                }
+                continue;
+            }
+            if (signal.aborted) throw new Error('人物画像刷新已取消');
+            if (!same()) return { report: [], commit: null, switchedContext: true };
             if (!res.skippedLocked) {
                 nextFiles[rp] = res.markdown;
                 report.push({
@@ -547,7 +583,7 @@ export async function executeProfileSynthesisPass(queue, {
         }
 
         if (!report.length) {
-            return { report, commit: null };
+            return { report, failures, cooldownUntil: gate.blockedUntil, unattempted: Math.max(0, targetPaths.length - report.length - failures.length), commit: null };
         }
         // 保留既有置顶与休眠标记，防止画像模型简化文本时静默取消置顶或唤醒休眠约定；原账本损坏时自动保护
         const tx = await commitMaintenanceChanges(queue, {
@@ -579,7 +615,7 @@ export async function executeProfileSynthesisPass(queue, {
             return { report: [], commit: null, switchedContext: true };
         }
         queue._pushLog(`人物画像综合刷新完成：共更新 ${report.length} 名角色（独立提交，可在时光机回滚）`);
-        return { report, commit: tx.commit };
+        return { report, failures, cooldownUntil: gate.blockedUntil, unattempted: Math.max(0, targetPaths.length - report.length - failures.length), commit: tx.commit };
     });
 }
 
@@ -847,7 +883,7 @@ export async function runAutoMaintenanceHooks(queue, { allowNested = true } = {}
                 queue._pushLog(`[自动维护] 检测到 ${synthStatus.staleCount} 位角色画像待刷新，开始后台静默综合整理…`);
                 const res = await executeProfileSynthesisPass(queue, {
                     onlyStale: true,
-                    maxCharacters: 6,
+                    maxCharacters: 2,
                     allowNested
                 });
                 if (res?.commit) ran.push('profile-sync');

@@ -6,7 +6,7 @@ import { findOverlappingRawPaths } from '../engine/raw-slice.js';
 import { commitVaultTransaction } from '../write-path/vault-transaction.js';
 import { chatCompletionTurn, supportsNativeTools } from '../write-path/api-client.js';
 import {
-    WikiAgentTools,
+    createConflict, WikiAgentTools,
     runAgentTurn,
     createAgentSession,
     estimateAgentContext,
@@ -78,11 +78,19 @@ export function createAgentTab(app) {
             });
         },
         getHeadFiles: () => app.vcs.getActiveFiles(),
-        saveFiles: async (partial, summary) => {
+        getVaultId: () => app.vcs.activeVaultId,
+        saveFiles: async (partial, summary, newTitles = []) => {
+            const strictCreate = newTitles.length > 0;
+            const expectedHeadId = app.vcs.activeHeadCommitId;
+            const expectedVaultId = app.vcs.activeVaultId;
+            const driftMessage = 'Wiki 已切换或版本已变化，未创建；请核对后重试';
             const files = await app.vcs.getActiveFiles();
+            if (strictCreate && (!expectedVaultId || !expectedHeadId || expectedHeadId !== app.vcs.activeHeadCommitId || expectedVaultId !== app.vcs.activeVaultId)) throw new Error(driftMessage);
+            for (const title of newTitles) { const err = createConflict(files, title); if (err) throw new Error(err); }
             const merged = { ...files, ...partial };
             if (typeof app.commitFilesMutation === 'function') {
                 await app.commitFilesMutation({
+                    ...(strictCreate ? {expectedHeadId, expectedVaultId} : {}),
                     prevFiles: files,
                     filesMap: merged,
                     summary,
@@ -91,7 +99,9 @@ export function createAgentTab(app) {
                 return;
             }
             const head = await app.vcs.getHeadCommit();
-            await commitVaultTransaction({
+            if (strictCreate && (head?.commitId !== expectedHeadId || head?.vaultId !== expectedVaultId)) throw new Error(driftMessage);
+            const result = await commitVaultTransaction({
+                ...(strictCreate ? {onHeadConflict: 'throw', isContextValid: () => app.vcs.activeVaultId === expectedVaultId} : {}),
                 vcs: app.vcs,
                 baseHead: head,
                 baseFiles: files,
@@ -117,6 +127,7 @@ export function createAgentTab(app) {
                     onEvent: () => app.syncStatus()
                 }
             });
+            if (!result.committed) throw new Error(driftMessage);
         },
         readRawRange: async (startFloor, endFloor, { includeRawTags = false } = {}) => {
             const head = await app.vcs.getHeadCommit();
@@ -132,6 +143,7 @@ export function createAgentTab(app) {
             return extractRawFloorRange({
                 files: rawFiles,
                 liveMessages,
+                floorOffset:head?.floorOffset || 0,
                 startFloor,
                 endFloor,
                 stripTags,
@@ -350,6 +362,11 @@ export function createAgentTab(app) {
                     ` : ''}
                 </div>
 
+                <details class="wc-agent-create"><summary>手动新建词条</summary>
+                    <form data-create-form><select aria-label="分类" name="category"><option value="character">人物</option><option value="location">地点</option><option value="item">物品</option><option value="faction">势力</option><option value="lore">设定</option></select>
+                    <input name="title" aria-label="标题" placeholder="词条名称" required maxlength="100"><input name="summary" aria-label="摘要" placeholder="单行摘要" required maxlength="2000">
+                    <textarea name="body" aria-label="正文" placeholder="已知细节（可选）" maxlength="20000"></textarea>
+                    <button type="submit" class="wc-btn" ${busy || permission === 'readonly' ? 'disabled' : ''}>新建词条</button></form></details>
                 <div class="wc-agent-chat" data-agent-chat>
                     ${renderChatTimeline(session)}
                 </div>
@@ -406,6 +423,18 @@ export function createAgentTab(app) {
         const rerender = () => paint(container);
         const q = (sel) => container.querySelector(sel);
 
+        q('[data-create-form]')?.addEventListener('submit', async e => {
+            e.preventDefault();
+            const form = e.currentTarget;
+            const btn = form.querySelector('button');
+            btn.disabled = true;
+            try {
+                const result = await tools.run('create_page', Object.fromEntries(new FormData(form)));
+                showToast(result.text);
+                if (result.ok) rerender();
+            } catch (err) { showToast(String(err?.message || err)); }
+            finally { btn.disabled = false; }
+        });
         q('[data-agent="session-select"]')?.addEventListener('change', (e) => {
             currentId = e.target.value;
             rerender();
@@ -511,7 +540,9 @@ export function createAgentTab(app) {
 
         q('[data-agent="confirm-all"]')?.addEventListener('click', async () => {
             const s = currentSession();
-            const batchRes = await tools.confirmAllPendingWrites();
+            let batchRes;
+            try { batchRes = await tools.confirmAllPendingWrites(); }
+            catch (err) { rerender(); showToast(String(err?.message || err), 'danger'); return; }
             if (s) {
                 for (const r of batchRes.results) {
                     s.messages.push({ role: 'tool', tool: '用户确认修改', content: r.text, ts: Date.now() });
@@ -534,7 +565,9 @@ export function createAgentTab(app) {
         });
         container.querySelectorAll('[data-agent="confirm-write"]').forEach((btn) => {
             btn.addEventListener('click', async () => {
-                const res = await tools.confirmPendingWrite(btn.dataset.id);
+                let res;
+                try { res = await tools.confirmPendingWrite(btn.dataset.id); }
+                catch (err) { rerender(); showToast(String(err?.message || err), 'danger'); return; }
                 const s = currentSession();
                 if (s) {
                     s.messages.push({ role: 'tool', tool: '用户确认修改', content: res.text, ts: Date.now() });

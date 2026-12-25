@@ -1,5 +1,6 @@
 // 内容寻址版本库 Mini-VCS：SHA-256 Blob 去重、Commit 树、50ms 回滚、分支自动隔离与 0 楼自动建库
 
+import { retainRawFloorsThrough } from '../engine/raw-slice-format.js';
 import { buildCoreMetaPageAst, CORE_META_PATHS, serializePageMarkdown } from '../engine/markdown-ast.js';
 import {
     computeFloorBoundaryAnchor,
@@ -130,7 +131,8 @@ export class MiniVCS {
     async getBlob(hash) {
         if (!hash) return '';
         const text = await this.storage.get('blobs', hash);
-        return typeof text === 'string' ? text : '';
+        if (typeof text !== 'string') throw new Error('记忆库正文尚未读全，请稍后重新打开；不要重建或覆盖原档。');
+        return text;
     }
 
     async getCommit(commitId) {
@@ -145,9 +147,13 @@ export class MiniVCS {
     async readTreeFiles(tree) {
         // 并行读取全部 blob：以前逐个串行 await，全库几百个文件时 Step 2 光读盘就线性变慢
         const entries = Object.entries(tree || {});
-        const contents = await Promise.all(entries.map(([, sha]) => this.getBlob(sha)));
         const files = {};
-        entries.forEach(([relPath], i) => { files[relPath] = contents[i]; });
+        // Bound native storage reads on large mobile vaults. Never substitute empty content for a missing blob.
+        for (let i = 0; i < entries.length; i += 16) {
+            const chunk = entries.slice(i, i + 16);
+            const contents = await Promise.all(chunk.map(([, sha]) => this.getBlob(sha)));
+            chunk.forEach(([path], n) => { files[path] = contents[n]; });
+        }
         return files;
     }
 
@@ -216,6 +222,7 @@ export class MiniVCS {
         starTag = '',
         summary = '',
         lockedMap = {},
+        reviewBaseCommitId = null,
         changeset = null,
         hiddenByWikicore = [],
         boundaryAnchor = null,
@@ -275,6 +282,7 @@ export class MiniVCS {
                 tree,
                 treeHash: computeTreeHash(tree),
                 lockedMap,
+                ...(reviewBaseCommitId ? { reviewBaseCommitId } : {}),
                 changeset,
                 hiddenByWikicore: mergeIndexRanges(hiddenByWikicore),
                 boundaryAnchor: boundaryAnchor || null
@@ -394,11 +402,13 @@ export class MiniVCS {
             nextFiles = purged.files || nextFiles;
             removed += Number(purged.removed || 0);
         }
-        // 清理起点或终点超出 safeFloor 的旧 raw/chats/ 切片，防失效原话残留
+        // 新 HEAD 仅清理超界原话。跨界切片保留有效楼层、原路径及既有 cite；旧 Commit 的 Blob 不变。
         for (const relPath of Object.keys(nextFiles)) {
             const m = relPath.match(/^raw\/chats\/f(\d+)-(\d+)\.md$/i);
             if (m && Number(m[2]) > safeFloor) {
-                delete nextFiles[relPath];
+                const prefix = Number(m[1]) <= safeFloor ? retainRawFloorsThrough(nextFiles[relPath], safeFloor) : null;
+                if (prefix) nextFiles[relPath] = prefix;
+                else delete nextFiles[relPath];
                 removed++;
             }
         }
@@ -543,9 +553,10 @@ export class MiniVCS {
         this._bindingDepth += 1;
         try {
             const ptr = chatMetadata?.wikicore;
-            if (ptr && ptr.head_commit) {
+            if (ptr && Object.keys(ptr).length) {
+              try {
                 const existing = await this.getCommit(ptr.head_commit);
-                if (existing) {
+                if (existing && (!ptr.vault_id || existing.vaultId === ptr.vault_id)) {
                     const res = await this.checkoutCommit(existing.commitId);
                     return {
                         status: 'bound',
@@ -554,6 +565,14 @@ export class MiniVCS {
                         elapsedMs: res.elapsedMs
                     };
                 }
+                throw new Error('本地未找到聊天引用的版本或库标识不匹配');
+              } catch (cause) {
+                this.activeVaultId = null;
+                this.activeHeadCommitId = null;
+                const error = new Error('记忆库未能完整载入，已保留原指针：' + (cause.message || cause) + '。请等待聊天加载完成后重新打开；跨设备时可在新聊天导入完整备份。', { cause });
+                error.code = 'WIKI_RECOVERY_REQUIRED';
+                throw error;
+              }
             }
 
             // 未绑定记忆库：区分新开局与存量老档

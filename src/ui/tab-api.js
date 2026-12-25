@@ -159,6 +159,11 @@ export function createApiTab(app) {
                         </select>
                     </div>
                 ` : ''}
+                        <label class="wc-check-row">
+                            <input id="wc-chat-disable-response-format-json" type="checkbox" ${chatProfile.disableResponseFormatJson ? 'checked' : ''} />
+                            <span>关闭强制 <code>response_format: json_object</code></span>
+                        </label>
+                        <div class="wc-muted">勾选后点击本接口的「保存」。仍通过提示词与 <code>&lt;wikicore_json&gt;</code> 协议返回 JSON，兼容不支持该参数的网关及拦截 <code>fetch</code> 的酒馆扩展。</div>
                 <details class="wc-disclosure" id="wc-chat-adv-details" ${openChatAdvanced ? 'open' : ''}>
                     <summary>当前接口别名与高级参数（温度 / Max Tokens / 超时 / 重试）</summary>
                     <div class="wc-disclosure-body">
@@ -189,11 +194,7 @@ export function createApiTab(app) {
                                 <input class="wc-input" id="wc-chat-conc" type="number" min="1" max="3" value="${chatProfile.concurrency ?? 1}" />
                             </label>
                         </div>
-                        <label class="wc-check-row">
-                            <input id="wc-chat-disable-response-format-json" type="checkbox" ${chatProfile.disableResponseFormatJson ? 'checked' : ''} />
-                            <span>关闭强制 <code>response_format: json_object</code></span>
-                        </label>
-                        <div class="wc-muted">通过提示词与 <code>&lt;wikicore_json&gt;</code> 协议返回 JSON，兼容不支持该参数的网关及拦截 <code>fetch</code> 的酒馆扩展。</div>
+
                     </div>
                 </details>
             ` : '<div class="wc-muted">暂无对话接口，请点击上方「新建接口」。</div>'}

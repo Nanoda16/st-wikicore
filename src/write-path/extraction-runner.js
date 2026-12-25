@@ -3,6 +3,7 @@
 
 import { makeBatchId } from './extractor.js';
 import { getContentRefusalError } from '../engine/llm-output.js';
+import { isInputContextLimitError } from '../engine/input-context-limit.js';
 
 const FORMAT_OR_EMPTY_RE = /JSON|空正文|为空|截断|不完整|格式不合法/i;
 const ERROR_SUMMARIES = {
@@ -20,6 +21,7 @@ export function classifyExtractionError(err, signal = null) {
     if (err?.code === 'REASONING_TRUNCATED') return 'other';
     const status = Number(err?.status || 0);
     if (status === 401 || status === 403 || status === 404) return 'fatal_auth';
+    if (isInputContextLimitError(err)) return 'input_context_limit';
     if (err?.code) return 'other';
     const msg = stripErrorDetails(err);
     if (getContentRefusalError(msg)) return 'content_refusal';
@@ -172,6 +174,10 @@ export async function runBatchExtractionPipeline({
             return await callAndParseFn(segRaw, segId, effSettings);
         } catch (segErr) {
             const kind = classifyExtractionError(segErr, signal);
+            if (kind === 'input_context_limit') {
+                if (span === 1) throw singleFloorLimit(segStart, segErr);
+                return await splitAndMerge(depth + 1, `[${segId}] 输入上下文超限，按原楼号拆分重试（原文不截断，副模型请求次数会增加）`);
+            }
             const splittable = (kind === 'content_refusal' || kind === 'format_or_truncated')
                 && depth < maxSplitDepth
                 && span >= 4;
@@ -182,10 +188,24 @@ export async function runBatchExtractionPipeline({
         }
     };
 
+    // 不自动截去长楼的中段。如果整批无法放入提供商上下文，从真实楼层边界拆分。
+    // 任一分段失败，仍由原批次事务处理失败：不提交部分数据、不推进编译游标。
+    const singleFloorLimit = (floor, cause) => Object.assign(
+        new Error(`F${floor} 单楼及抽取提示词超过副模型输入上下文/请求体限制。请使用上下文更大的模型、缩减预设/自定义提示词或减少 Max Tokens（为输入留出空间）后重试。原文未截断，批次未提交。`, { cause }),
+        { code: 'WIKI_SINGLE_FLOOR_CONTEXT_LIMIT' }
+    );
     try {
         return await callAndParseFn(cleanedFullBatch, fullBatchId, settings);
     } catch (firstErr) {
         const errorKind = classifyExtractionError(firstErr, signal);
+        if (errorKind === 'input_context_limit') {
+            if (floorSpan === 1) throw singleFloorLimit(startFloor, firstErr);
+            const mid = Math.floor((startFloor + endFloor) / 2);
+            pushLog(`[${fullBatchId}] 输入上下文超限，对半拆分重试（原文不截断，副模型请求次数会增加）`);
+            const csA = await runRange(startFloor, mid, settings, 2);
+            const csB = await runRange(mid + 1, endFloor, settings, 2);
+            return mergeSplitChangesets(csA, csB, fullBatchId);
+        }
         const plan = buildExtractionRecoveryPlan(errorKind, { hasStPreset, floorSpan });
         if (plan.length === 0) {
             throw firstErr;
@@ -217,7 +237,7 @@ export async function runBatchExtractionPipeline({
                 });
             } catch (stepErr) {
                 // 用户取消或致命鉴权/路径错误立即早退，不再继续消耗后续恢复策略
-                if (signal?.aborted || stepErr?.status === 401 || stepErr?.status === 403 || stepErr?.status === 404) {
+                if (signal?.aborted || stepErr?.code === 'WIKI_SINGLE_FLOOR_CONTEXT_LIMIT' || stepErr?.status === 401 || stepErr?.status === 403 || stepErr?.status === 404) {
                     throw stepErr;
                 }
                 // 当前策略未恢复，继续尝试队列中的下一级策略

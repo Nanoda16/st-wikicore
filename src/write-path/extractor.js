@@ -141,7 +141,7 @@ export function extractExternalTimeMarkers(rawText, stripTags = DEFAULT_STRIP_TA
 }
 
 // 清洗酒馆 RP 单楼中的自定义闭合标签（如 <think_nya>、<UpdateVariable>、<comment>）、<style>/<script> 与冗余 HTML 标记
-export function sanitizeRpMessageForCompile(rawText, { maxCharsPerFloor = 3600, stripTags = DEFAULT_STRIP_TAGS } = {}) {
+export function sanitizeRpMessageForCompile(rawText, { maxCharsPerFloor = Infinity, stripTags = DEFAULT_STRIP_TAGS } = {}) {
     const raw = String(rawText || '');
     const externalTimeMarkers = extractExternalTimeMarkers(raw, stripTags);
     let s = raw;
@@ -184,10 +184,11 @@ export function sanitizeRpMessageForCompile(rawText, { maxCharsPerFloor = 3600, 
             s = s ? `${prefix}\n${s}` : prefix;
         }
     }
-    if (s.length > maxCharsPerFloor) {
+    // 编译默认保留完整清洗正文。仅调用方显式要求预览限额时截短。
+    if (Number.isFinite(maxCharsPerFloor) && s.length > maxCharsPerFloor) {
         const head = Math.floor(maxCharsPerFloor * 0.65);
         const tail = maxCharsPerFloor - head;
-        s = `${s.slice(0, head)}\n…（本楼过长，已自动省略中间冗余排版）…\n${s.slice(-tail)}`;
+        s = `${s.slice(0, head)}\n…（本楼过长，预览已省略中间正文）…\n${s.slice(-tail)}`;
     }
     return s;
 }
@@ -318,6 +319,7 @@ export function buildExtractionMessages({ rawBatch, batchId, entityIndex, settin
         .replaceAll('{{entity_index}}', entityIndex)
         .replaceAll('{{batch_id}}', batchId)
         .replaceAll('{{raw_batch}}', rawBatch) +
+        (!tpl.includes('{{custom_rules}}') ? '\n本局记录要求：' + customRules : '') +
         `\n\n仅输出单个合法 JSON 对象，不加解释与围栏。详略档位：${detailPreset.label}。${detailPreset.tailInstruction}`;
 
     const systemContent = [
@@ -325,6 +327,7 @@ export function buildExtractionMessages({ rawBatch, batchId, entityIndex, settin
         '严格返回单个合法 JSON 对象，不输出解释文字或多余围栏；若前置指令触发思考过程，最终 JSON 必须完整放入 <wikicore_json>...</wikicore_json> 标签内。',
         '字段约束：\n1. set_status 只允许 alive / dead / missing / sealed，禁止写入剧情句子。\n2. set_state 的 field 固定选用 状态 / 身体状况 / 所在地 / 目标 / 进度，只记本批结束时仍持续成立的状态，不记一次性瞬时动作。\n3. set_relation 对照实体简表，关系明显深化或改变时更新为本批结束时的真实关系。\n4. 角色定下新承诺发 add_promise，可标 scope 为 immediate（日常短期）/ arc（篇章目标）/ long_term（全书主线）；对照【当前未回收伏笔与本批待核查约定】在 loop_audit 中逐项按原 id 表态：仍有效填 keep，有推进填 progressed，已兑现或已揭晓填 resolved，因剧情转向作废失效填 expired；也可通过 resolve_promise 或 foreshadowing_ops 的 resolve / expire 及时核销。\n5. 角色新隐藏的心事或暗中行动发 add_secret；对照实体简表中「当前秘密」，若旧秘密已曝光或坦白发 reveal_secret（转入已知事实）；若心事随阶段演变发 evolve_secret（target 填旧秘密关键词，value 填演变后的新秘密）；若因和解或境遇改变自行消解、无需公开曝光发 retire_secret（target 填旧秘密关键词，静默归档）。\n6. 对照实体简表中「当前认知」，若旧认知已过时或被新消息修正，发 update_hearsay（target 填旧认知关键词，value 填最新认知）或 retire_hearsay 移除已失效的旧认知，避免过期判断长期滞留。\n7. 当人物某条明确旧伤痊愈、阵营转变或长期状态被新事实彻底推翻时，可发 supersede_fact 并在 value 填入足以唯一指向该单条旧事实的精准关键词（严禁填宽泛通用词）。\n8. 不为无名群体或一次性路人建 new_entities。\n9. 所有 floor 填原文标题中的绝对楼层号，禁止填批内相对序号。',
         '按场景记录可独立核对的人物互动。即使玩家角色缺席，也要把有意义的对话、共同经历和关系转折写成独立事件。共同动作的双方均填 actors，摘要写明双方姓名、动作和结果。只旁观的人填 witnesses。幕摘要中的关键人物互动也需有对应的 events 条目及来源楼层。若楼层正文顶部带有 [外部时间标记：...]，视为该楼剧情时间锚点，优先用于填写 story_time 与事件时间坐标。',
+        '非人物实体不止一句摘要：new_entities.summary 只用于索引。首次或再次出现有明确细节时，为每项重要细节单独输出 entity_ops，entity 填正名，category 必须填 location/item/faction/lore，op=set_core，field 填简短维度，value 必须逐字摘录该 floor 的一段连续原文。地点如布局/陈设、物品如外观/用途、组织如成员/规则、设定如条件/限制；优先满足本局自定义记录重点。不为每一维凑数，不把猜测、梦境或他人传言当事实。先判断摘录归属，场景切换后不沿用上一地点；优先摘取含正名或别名的完整句，省略主语时结合紧邻前文核实归属，不能核实时不写。多个同类型实体同楼出现时逐项核对，不因共现就混挂。用户括号中的场外设定纠偏不是角色动作，应以纠偏后的世界事实为准；文献、出处和专名保持原文，不省为笼统摘要。',
         '底层 JSON Schema 契约：',
         LOCKED_EXTRACTION_SCHEMA
     ].join('\n\n');

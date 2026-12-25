@@ -19,6 +19,7 @@ import {
     stripWikiCite
 } from '../engine/markdown-ast.js';
 import { normalizePageId } from '../engine/vault-manager.js';
+import { parseRawSliceFloors } from '../engine/raw-slice.js';
 import {
     EVENT_LINKS_PATH,
     computeEventFingerprint,
@@ -452,6 +453,8 @@ export async function mergeChangeset({
     const pageIdToPath = new Map();
     const aliasToCanonicalTitle = new Map(canonicalMap);
     const existingLocationTitles = [];
+    const nonPersonCategories = new Map();
+    const detailCategories = new Set(['location', 'item', 'faction', 'lore']);
 
     for (const [relPath, md] of Object.entries(nextFiles)) {
         if (!relPath.startsWith('wiki/') || !relPath.endsWith('.md')) continue;
@@ -460,6 +463,7 @@ export async function mergeChangeset({
         const title = parsed.frontmatter.title || pid;
         pageIdToPath.set(pid, relPath);
         aliasToCanonicalTitle.set(title.toLowerCase(), title);
+        if (detailCategories.has(parsed.frontmatter.category)) nonPersonCategories.set(title, parsed.frontmatter.category);
         if (parsed.frontmatter.category === 'location') {
             existingLocationTitles.push(title);
         }
@@ -566,6 +570,7 @@ export async function mergeChangeset({
             pageIdToPath.set(pid, relPath);
             aliasToCanonicalTitle.set(name.toLowerCase(), name);
             registerAliases(name, meta.aliases || []);
+            if (detailCategories.has(category)) nonPersonCategories.set(name, category);
             changeLog.push({ type: 'create_entity', entity: name, relPath, category });
         }
 
@@ -834,7 +839,76 @@ export async function mergeChangeset({
     const riskSignals = [];
     const isValidOpScalar = (v) => (typeof v === 'string' && v.trim().length > 0) || (typeof v === 'number' && Number.isFinite(v));
     const isValidOptScalar = (v) => v === undefined || v === null || typeof v === 'string' || (typeof v === 'number' && Number.isFinite(v));
+    // Labeled non-character details use an exact source excerpt on the specified floor.
+    // Existing unlabelled set_core operations retain their legacy semantics.
+    let floorBodies;
+    const hasDetailEvidence = (floor, excerpt) => {
+        if (!floorBodies) {
+            floorBodies = new Map([...parseRawSliceFloors(rawMarkdown, rawRelPath)].map(
+                ([floor, block]) => [floor, block.body.replace(/\s+/g, ' ')]
+            ));
+        }
+        return floorBodies.get(floor)?.includes(excerpt) === true;
+    };
+    // 引文存在只证明来源，不证明归属。局部共现只记诊断，不构成冲突或待审理由：
+    // 同类型其他实体在摘录附近出现且目标未出现时提示核对，绝不直接丢弃。
+    const detailCandidates = new Map(nonPersonCategories);
     for (const op of changeset.entity_ops || []) {
+        const title = resolveName(op.entity, op.category);
+        if (title && detailCategories.has(op.category) && !detailCandidates.has(title)) {
+            detailCandidates.set(title, op.category);
+        }
+    }
+    const detailNamesByTitle = new Map();
+    for (const title of detailCandidates.keys()) detailNamesByTitle.set(title, new Set([title.toLowerCase()]));
+    for (const [alias, title] of aliasToCanonicalTitle) {
+        if (alias.length >= 2 && detailNamesByTitle.has(title)) detailNamesByTitle.get(title).add(alias.toLowerCase());
+    }
+    const containsDetailName = (body, names = []) => [...names].some((name) => {
+        if (name.length < 2) return false;
+        // 短拉丁别名须有词边界；中文等维持普通子串，结果只用于提示。
+        if (/^[a-z0-9]+$/i.test(name)) {
+            return new RegExp('(?:^|[^a-z0-9])' + name + '(?:$|[^a-z0-9])', 'i').test(body);
+        }
+        return body.includes(name);
+    });
+    const inspectDetailAttribution = (entry, op, excerpt, fl) => {
+        const category = entry.page.frontmatter.category || op.category;
+        if (!detailCategories.has(category)) return;
+        const titleNames = new Set(detailNamesByTitle.get(entry.name) || [entry.name.toLowerCase()]);
+        titleNames.add(String(op.entity || '').trim().toLowerCase());
+        const body = floorBodies.get(fl).toLowerCase();
+        const quote = excerpt.toLowerCase();
+        const localContexts = [];
+        for (let at = body.indexOf(quote); at >= 0; at = body.indexOf(quote, at + Math.max(1, quote.length))) {
+            localContexts.push(body.slice(Math.max(0, at - 100), Math.min(body.length, at + quote.length + 100)));
+        }
+        if (containsDetailName(quote, titleNames)) return;
+        const competingNames = (contexts) => [...detailCandidates].filter(([title, cat]) => title !== entry.name && cat === category &&
+            contexts.some((context) => containsDetailName(context, detailNamesByTitle.get(title))))
+            .map(([title]) => title).slice(0, 3);
+        const namedInQuote = competingNames([quote]);
+        const localTargetMention = localContexts.some((context) => containsDetailName(context, titleNames));
+        const rivals = namedInQuote.length > 0 ? namedInQuote : localTargetMention ? [] : competingNames(localContexts);
+        if (rivals.length > 0) {
+            const where = namedInQuote.length > 0 ? '引文直接提及' : '引文附近提及';
+            const detail = `非人物细节归属提示（仅日志）：${entry.name}（F${fl}，${op.field}）引文存在，但${where}其他同类实体：${rivals.join('、')}；共现不足以判定归属。`;
+            protectedLogs.push(detail);
+        } else if (!containsDetailName(body, titleNames)) {
+            // 没有任何竞争实体证据时，省略主语/跨楼承接十分常见，避免无谓触发人工审核。
+            protectedLogs.push(`非人物细节归属提示：${entry.name}（F${fl}，${op.field}）引文存在，本楼未直接检测到实体名称；可能承接前文，请结合语境核对。`);
+        }
+    };
+    for (const op of changeset.entity_ops || []) {
+        const facet = op.op === 'set_core' && ['location','item','faction','lore'].includes(op.category)
+            && typeof op.field === 'string' ? op.field.trim() : '';
+        const excerpt = typeof op.value === 'string' ? op.value.replace(/\s+/g, ' ').trim() : '';
+        if (facet && (facet.length > 32 || /[\r\n]/.test(facet) || !excerpt ||
+            !Number.isInteger(op.floor) || op.floor < floorRange[0] || op.floor > floorRange[1] ||
+            !hasDetailEvidence(op.floor, excerpt))) {
+            protectedLogs.push(`未写入无法核对的细节：${op.entity}（F${op.floor}）`);
+            continue;
+        }
         if ((op.op === 'set_state' || op.op === 'set_status' || op.op === 'set_core') && !isValidOpScalar(op.value)) continue;
         if (op.op === 'set_state' && !isValidOptScalar(op.field)) continue;
         if (op.op === 'set_relation' && (!isValidOpScalar(op.target) || !isValidOpScalar(op.value))) continue;
@@ -895,7 +969,8 @@ export async function mergeChangeset({
                 continue;
             }
             const sec = ensureSection(entry.page, '核心设定');
-            appendUniqueBullet(sec, `${op.value}${cite}`);
+            const appended = appendUniqueBullet(sec, facet ? `${facet}：${excerpt}${cite}` : `${op.value}${cite}`);
+            if (facet && appended) inspectDetailAttribution(entry, op, excerpt, fl);
         } else if (op.op === 'set_relation') {
             if (isSectionLocked(entry.page, '人际关系')) {
                 protectedLogs.push(`小节已锁定，跳过更新 [${entry.name}##人际关系]`);

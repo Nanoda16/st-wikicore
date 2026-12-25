@@ -6,6 +6,7 @@ import {
     normalizeDecisionsUrl
 } from '../config/profile-protocol.js';
 import { getContentRefusalError, hasModelError, parseJsonObjectFromLlm } from '../engine/llm-output.js';
+import { isInputContextLimitError } from '../engine/input-context-limit.js';
 
 export { detectDecisionsVendor, normalizeDecisionsUrl };
 
@@ -99,6 +100,7 @@ async function dispatchHttp({ url, method = 'GET', headers = {}, body = undefine
         const detail = json?.error?.message || json?.message || text.slice(0, 240) || `HTTP ${res.status}`;
         const err = new Error(`API 请求失败 (${res.status}): ${detail}`);
         err.status = res.status;
+        if (isInputContextLimitError({ ...err, code: json?.error?.code, message: err.message })) err.code = 'context_length_exceeded';
         const retryAfterRaw = typeof res.headers?.get === 'function' ? res.headers.get('retry-after') : null;
         if (retryAfterRaw) {
             const sec = Number(retryAfterRaw);
@@ -199,6 +201,9 @@ function checkCompletionEnvelope(text, response) {
     const refusal = getContentRefusalError(text, response);
     if (refusal) throw refusal;
     if (hasModelError(response)) {
+        if (isInputContextLimitError({ code: response?.error?.code, message: response?.error?.message })) {
+            throw Object.assign(new Error('接口返回输入上下文超限'), { code: 'context_length_exceeded' });
+        }
         throw Object.assign(new Error('接口返回上游错误信封'), { code: 'INVALID_MODEL_JSON' });
     }
 }
@@ -357,6 +362,8 @@ export async function chatCompletionTurn({
             };
         } catch (err) {
             lastErr = err;
+            // 上游明确拒绝超限请求时，重发同一载荷无法恢复；由抽取管线按楼拆分。
+            if (isInputContextLimitError(err)) throw err;
             // 若兼容网关不支持 response_format 或原生 tools，与 maxRetries 解耦：即便 retries===0 也保证剥离字段降级重发一次
             if (!downgradedProtocol && (payload.response_format || payload.tools) && (err.status === 400 || err.status === 422)) {
                 delete payload.response_format;

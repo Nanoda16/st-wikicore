@@ -147,8 +147,15 @@ export async function startColdStartWizard({
     startFloor = 1,
     endFloor = null,
     batchSize = 20,
-    persistMetadata = null
+    persistMetadata = null,
+    canInitialize = null
 }) {
+    const checkScope = () => {
+        if (typeof canInitialize === 'function' && !canInitialize()) {
+            throw new Error('当前聊天已切换或已有 Wiki 指针，未覆盖。请重新读取当前聊天。');
+        }
+    };
+    checkScope();
     const validFloors = messages.length;
     const targetEnd = Math.min(validFloors, Number(endFloor) || validFloors);
     const legacyCards = importLegacyCards ? detectLegacyXiaoBaiXData({ chatMetadata, messages }) : [];
@@ -157,6 +164,7 @@ export async function startColdStartWizard({
     let commit = await vcs.initializeNewVault();
 
     // 2. 若选择导入旧总结卡片作为对照线索，写入只读 raw/legacy_xiaobaix/cards.md
+    checkScope();
     if (legacyCards.length > 0) {
         const files = await vcs.readTreeFiles(commit.tree);
         files['raw/legacy_xiaobaix/cards.md'] = formatLegacyCardsAsRawMarkdown(legacyCards);
@@ -173,11 +181,11 @@ export async function startColdStartWizard({
     }
 
     const ptr = vcs.buildMetadataPointer(commit);
-    if (chatMetadata && typeof chatMetadata === 'object') {
-        chatMetadata.wikicore = ptr;
-    }
+    checkScope();
     if (typeof persistMetadata === 'function') {
         await persistMetadata(ptr);
+    } else if (chatMetadata && typeof chatMetadata === 'object') {
+        chatMetadata.wikicore = ptr;
     }
 
     // 3. 入队分批编译任务（支持断点续跑、暂停与恢复）

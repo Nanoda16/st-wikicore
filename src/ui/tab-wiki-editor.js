@@ -2,8 +2,6 @@
 
 import {
     CHARACTER_STANDARD_SECTIONS,
-    createCharacterTemplate,
-    createGenericEntityTemplate,
     ensureSection,
     formatSectionBullets,
     isPageLocked,
@@ -14,6 +12,8 @@ import {
     setPageLocked,
     setSectionLocked
 } from '../engine/markdown-ast.js';
+import { createFloorSpace } from '../engine/floors.js';
+import { findOverlappingRawPaths, parseFloorBlockFromRawMarkdown, resolveRawFloorCandidates } from '../engine/raw-slice.js';
 import { normalizePageId } from '../engine/vault-manager.js';
 import { sanitizeRpMessageForCompile } from '../write-path/extractor.js';
 import {
@@ -24,6 +24,74 @@ import { commitVaultTransaction } from '../write-path/vault-transaction.js';
 import { mergeEntityPages, renameEntityPage, revealSecretInPage } from '../write-path/merger.js';
 import { esc } from './dom-utils.js';
 import { showToast } from './workspace-dialog.js';
+import { WikiAgentTools } from '../agent/wiki-agent.js';
+import { describeProfileResult } from './profile-result.js';
+
+/** 楼号查询（并非特定历史 cite 路径）：先映射逻辑楼号，再确认当前聊天中的选中版本。 */
+export async function readWikiFloorSource(app, floorNum) {
+    const head = await app.vcs.getHeadCommit();
+    const msgs = app.getMessages();
+    const paths = findOverlappingRawPaths(head?.tree || {}, floorNum, floorNum);
+    const files = paths.length ? await app.vcs.readTreePaths(head.tree, paths) : {};
+    const fresh = await app.vcs.getHeadCommit();
+    if (fresh?.commitId !== head?.commitId || app.getMessages() !== msgs) return {entry:null,reason:'聊天或 Wiki 版本已变化，请重新打开原文。'};
+    const loc = createFloorSpace(head?.floorOffset || 0).locateLiveMessage(msgs, floorNum);
+    const candidates = paths.map(relPath => {
+        const block = parseFloorBlockFromRawMarkdown(files[relPath], floorNum);
+        return block && {...block,relPath};
+    }).filter(Boolean);
+    const resolved = resolveRawFloorCandidates(candidates, loc.msg, floorNum);
+    if (resolved.entry && (loc.kind !== 'out_of_range' || !msgs.length)) return {...resolved,source:resolved.entry.relPath};
+    if (loc.msg) return {entry:{speaker:loc.msg.name || (loc.msg.is_user ? '主角':'角色'),body:String(loc.msg.mes || loc.msg.content || '')},source:'当前聊天（未核实为历史引用）',reason:resolved.reason};
+    return {entry:null,reason:loc.kind==='out_of_range'&&msgs.length ? `第 F${floorNum} 楼超出当前聊天范围。` : resolved.reason};
+}
+
+/** 编辑器和维护助手共用 create_page 校验；从点击时展示的 HEAD 写入，绝不覆盖并发编译。 */
+export async function createWikiEditorPage(app, displayedHead, args) {
+    const { vcs } = app;
+    const expectedHeadId = displayedHead?.commitId;
+    const expectedVaultId = displayedHead?.vaultId;
+    const isCurrent = () => Boolean(expectedHeadId && expectedVaultId &&
+        vcs.activeHeadCommitId === expectedHeadId && vcs.activeVaultId === expectedVaultId);
+    const assertCurrent = () => {
+        if (!isCurrent()) throw new Error('当前 Wiki 尚未加载、版本或聊天已变化，请刷新后重试');
+    };
+    assertCurrent();
+    const files = await vcs.readTreeFiles(displayedHead.tree);
+    assertCurrent();
+    let relPath;
+    const creator = new WikiAgentTools({
+        permission: 'auto',
+        getVaultId: () => vcs.activeVaultId,
+        getHeadFiles: async () => files,
+        saveFiles: async (partial, summary) => {
+            assertCurrent();
+            const nextFiles = {...files, ...partial};
+            relPath = Object.keys(partial)[0];
+            if (typeof app.commitFilesMutation === 'function') {
+                await app.commitFilesMutation({
+                    prevFiles: files, filesMap: nextFiles, summary, source: 'manual-edit',
+                    expectedHeadId, expectedVaultId
+                });
+            } else {
+                const tx = await commitVaultTransaction({
+                    vcs, baseHead: displayedHead, baseFiles: files, nextFiles,
+                    onHeadConflict: 'throw', isContextValid: () => vcs.activeVaultId === expectedVaultId,
+                    reconcileLedger: {enabled:true, removedPromiseMode:'delete', currentFloor: Number(displayedHead.compiledThrough || 0), onCorrupt:'preserve'},
+                    commitMeta: {vaultId:expectedVaultId, parentId:expectedHeadId,
+                        floorRange:displayedHead.floorRange || [0,0], compiledThrough:displayedHead.compiledThrough || 0, source:'manual-edit', summary},
+                    afterCommit: {
+                        onPersisted: async commit => app.persistMetadataPointer(vcs.buildMetadataPointer(commit)),
+                        onEvent: () => app.syncStatus()
+                    }
+                });
+                if (!tx.committed) throw new Error('Wiki 已变化，未创建；请刷新后重试');
+            }
+        }
+    });
+    const result = await creator.run('create_page', args);
+    return {...result, relPath: result.ok ? relPath : undefined};
+}
 
 const LOCK_SVG = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="3.5" y="7" width="9" height="6.5" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg>`;
 const UNLOCK_SVG = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="3.5" y="7" width="9" height="6.5" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 4.6-1.3"/></svg>`;
@@ -192,9 +260,14 @@ export function createWikiEditorTab(app) {
         });
     }
 
-    function openFloorPopover(floorNum) {
-        const msgs = app.getMessages();
-        const msg = msgs[floorNum - 1];
+    let floorPopoverSeq = 0;
+    async function openFloorPopover(floorNum) {
+        const seq = ++floorPopoverSeq;
+        let source;
+        try { source = await readWikiFloorSource(app,floorNum); }
+        catch(err) { source = {entry:null,reason:`原文读取失败：${err.message || err}`}; }
+        if (seq !== floorPopoverSeq) return;
+        const msg = source.entry;
         if (!floorDialog) {
             floorDialog = document.createElement('dialog');
             floorDialog.className = 'wc-root wc-floor-popover';
@@ -203,7 +276,7 @@ export function createWikiEditorTab(app) {
             document.body.appendChild(floorDialog);
         }
         const renderPop = () => {
-            const rawText = msg ? (msg.mes || msg.content || '') : `未在当前聊天中找到第 ${floorNum} 楼原文。`;
+            const rawText = msg ? msg.body : (source.reason || `未找到第 ${floorNum} 楼原文。`);
             const stripTags = app.settingsStore.get()?.prompts?.stripTags;
             const displayText = floorShowRaw
                 ? rawText
@@ -212,13 +285,14 @@ export function createWikiEditorTab(app) {
             floorDialog.setAttribute('data-wc-theme', app.settingsStore.get().theme || 'auto');
             floorDialog.innerHTML = `
                 <div class="wc-header">
-                    <h3 class="wc-title">原楼层 #F${floorNum}${msg ? ` · ${esc(msg.name || (msg.is_user ? '主角' : '角色'))}` : ''}</h3>
+                    <h3 class="wc-title">原楼层 #F${floorNum}${msg ? ` · ${esc(msg.speaker)}` : ''}</h3>
                     <div class="wc-header-actions">
                         <button type="button" class="wc-btn wc-btn-sm" data-toggle-raw>${floorShowRaw ? '仅看纯剧情' : '原始源码'}</button>
                         <button type="button" class="wc-btn wc-btn-sm" data-close-pop>关闭</button>
                     </div>
                 </div>
                 <div class="wc-panel-inner" style="overflow-y:auto;flex:1 1 auto;">
+                    ${source.source ? `<div class="wc-muted">来源：${esc(source.source)}</div>` : ''}
                     <div class="wc-preview-box" style="white-space:pre-wrap;">${esc(displayText || '（清洗后正文为空，可点右上角查看原始源码）')}</div>
                 </div>
             `;
@@ -649,17 +723,15 @@ export function createWikiEditorTab(app) {
         topBar.querySelector('#wc-new-page-btn').addEventListener('click', async () => {
             const name = window.prompt('输入新词条唯一正名（如：苏晚晴、青云峰）：');
             if (!name || !name.trim()) return;
-            const cat = window.prompt('分类（character / location / faction / item / lore）：', 'character') || 'lore';
-            const cleanCat = ['character', 'location', 'faction', 'item', 'lore'].includes(cat.trim()) ? cat.trim() : 'lore';
-            const dirMap = { character: 'characters', location: 'locations', faction: 'factions', item: 'items', lore: 'lore' };
-            const rel = `wiki/${dirMap[cleanCat]}/${name.trim().replace(/[\\/:*?"<>|]/g, '-')}.md`;
-            const md = cleanCat === 'character'
-                ? createCharacterTemplate({ title: name.trim(), summary: '手动创建角色档案' })
-                : createGenericEntityTemplate({ title: name.trim(), category: cleanCat, summary: '手动创建词条' });
-            const nextFiles = { ...files, [rel]: md };
-            await saveManualEdit(nextFiles, `新建词条：${name.trim()}`);
-            showToast(`已创建词条：${name.trim()}`);
-            openDetailPage(container, rel);
+            const cat = window.prompt('分类（character / location / faction / item / lore）：', 'character');
+            if (cat === null) return;
+            try {
+                const result = await createWikiEditorPage(app, head, {
+                    title: name, category: cat.trim(), summary: cat.trim() === 'character' ? '手动创建角色档案' : '手动创建词条'
+                });
+                showToast(result.text, result.ok ? 'ok' : 'danger');
+                if (result.ok && app.vcs.activeVaultId === head.vaultId) openDetailPage(container, result.relPath);
+            } catch (err) { showToast(String(err?.message || err), 'danger'); }
         });
         topBar.querySelector('#wc-synth-profiles-btn').addEventListener('click', async () => {
             try {
@@ -669,8 +741,8 @@ export function createWikiEditorTab(app) {
                 const names = targets.map((c) => c.title).join('、');
                 if (!window.confirm(`将综合刷新以下 ${targets.length} 名人物的「核心设定 / 当前状态 / 人际关系 / 未兑现约定」：\n${names}\n\n原始事实一条不删，结果可去时光机一键回滚。继续吗？`)) return;
                 showToast(`正在综合刷新 ${targets.length} 名人物画像…`);
-                const { report } = await app.jobQueue.runProfileSynthesisPass({ relPaths: targets.map((c) => c.relPath) });
-                showToast(report.length ? `已刷新 ${report.length} 名人物画像` : '未做变更');
+                const result = await app.jobQueue.runProfileSynthesisPass({ relPaths: targets.map((c) => c.relPath) });
+                showToast(describeProfileResult(result, targets.length));
                 renderWikiEditor(container);
             } catch (err) {
                 showToast(`刷新人物画像失败：${err?.message || err}`);
@@ -880,8 +952,8 @@ export function createWikiEditorTab(app) {
                     synthOneBtn.disabled = true;
                     synthOneBtn.textContent = '刷新中…';
                     try {
-                        const { report } = await app.jobQueue.runProfileSynthesisPass({ relPaths: [selectedRelPath] });
-                        showToast(report.length ? `已刷新「${who}」画像` : `「${who}」未变更`);
+                        const result = await app.jobQueue.runProfileSynthesisPass({ relPaths: [selectedRelPath] });
+                        showToast(describeProfileResult(result, 1));
                         renderWikiEditor(container);
                     } catch (err) {
                         showToast(`刷新失败：${err?.message || err}`);

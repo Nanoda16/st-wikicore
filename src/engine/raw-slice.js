@@ -1,29 +1,11 @@
 // 原始聊天楼层切片（raw/chats/fXXXX-YYYY.md）统一索引与解析层：
 // 同时服务于读路径原文证据穿透（evidence-loader）、维护助手按楼层核查（wiki-agent）与编辑器原话回溯。
 
-export const RAW_CHAT_SLICE_RE = /^raw\/chats\/f(\d+)-(\d+)\.md$/i;
+import { parseRawFloorHeading } from './raw-slice-format.js';
+import { createFloorSpace } from './floors.js';
+import { computeMessageUid } from '../write-path/extractor.js';
 
-// 兼容三段标准标题 `## F0303 | 角色 | uid`、两段标题 `## F303 | 角色` 及旧版空格标题 `## F303 角色`
-function parseRawFloorHeading(line) {
-    if (!line || !line.startsWith('##')) return null;
-    const mPipe = line.match(/^##\s+F0*(\d+)\s*\|\s*([^|]*?)(?:\s*\|\s*(.*?))?\s*$/i);
-    if (mPipe) {
-        return {
-            floor: Number(mPipe[1] || 0),
-            speaker: String(mPipe[2] || '').trim() || '角色',
-            uid: String(mPipe[3] || '').trim()
-        };
-    }
-    const mPlain = line.match(/^##\s+F0*(\d+)(?:\s+(.*?))?\s*$/i);
-    if (mPlain) {
-        return {
-            floor: Number(mPlain[1] || 0),
-            speaker: String(mPlain[2] || '').trim() || '角色',
-            uid: ''
-        };
-    }
-    return null;
-}
+export const RAW_CHAT_SLICE_RE = /^raw\/chats\/f(\d+)-(\d+)\.md$/i;
 
 /** 零 Blob 读取：仅从 tree 或 files 映射键名定位包含目标楼层号的 raw/chats/fXXXX-YYYY.md 路径。 */
 export function findRawPathForFloor(treeOrFiles = {}, floorNum = 0) {
@@ -124,6 +106,24 @@ export function parseFloorBlockFromRawMarkdown(rawMarkdown = '', floorNum = 0) {
     };
 }
 
+/** 旧档可能因不同跨度重编保留多个原文版本；不能按文件名顺序推定哪份有效。 */
+export function resolveRawFloorCandidates(candidates = [], liveMessage = null, floor = 0) {
+    if (!candidates.length) return { entry: null, reason: `未找到 F${floor} 原文` };
+    let eligible = candidates;
+    if (liveMessage) {
+        const uid = computeMessageUid(liveMessage);
+        const body = String(liveMessage.mes || liveMessage.content || '').trim();
+        eligible = candidates.filter(c => c.uid ? c.uid === uid : c.body === body);
+        if (!eligible.length) return { entry: null, reason: `F${floor} 内容已改变，没有与当前聊天一致的归档原文` };
+    }
+    const first = eligible[0];
+    if (eligible.some(c => c.body !== first.body || c.speaker !== first.speaker) || (!liveMessage && new Set(eligible.map(c => c.uid).filter(Boolean)).size > 1)) {
+        return { entry: null, reason: `F${floor} 存在冲突的重叠原文，无法确认唯一版本` };
+    }
+    // 等价副本以稳定路径顺序选择；有 UID 的版本优先，绝不据路径推断新旧。
+    return { entry: eligible.slice().sort((a,b) => Number(!!b.uid)-Number(!!a.uid) || a.relPath.localeCompare(b.relPath))[0], reason:'' };
+}
+
 /**
  * 按指定闭区间 [startFloor, endFloor] 精准抽取原始聊天正文：
  * 1. 优先从匹配的 raw/chats/fXXXX-YYYY.md 切片中逐楼截取目标楼层；
@@ -133,6 +133,7 @@ export function parseFloorBlockFromRawMarkdown(rawMarkdown = '', floorNum = 0) {
 export function extractRawFloorRange({
     files = {},
     liveMessages = [],
+    floorOffset = 0,
     startFloor = 1,
     endFloor = 1,
     sanitizeFn = null,
@@ -151,12 +152,15 @@ export function extractRawFloorRange({
         const parsed = parseRawSliceFloors(content, relPath);
         for (const [fl, entry] of parsed.entries()) {
             if (fl >= fromF && fl <= toF) {
-                floorMap.set(fl, entry);
+                const entries = floorMap.get(fl) || [];
+                entries.push(entry);
+                floorMap.set(fl, entries);
             }
         }
     }
 
     const msgs = Array.isArray(liveMessages) ? liveMessages : [];
+    const fs = createFloorSpace(floorOffset);
     const blocks = [];
     const missingFloors = [];
     for (let f = fromF; f <= toF; f++) {
@@ -164,13 +168,19 @@ export function extractRawFloorRange({
         let rawBody = '';
         let sourceTag = '';
 
-        const archived = floorMap.get(f);
+        const loc = fs.locateLiveMessage(msgs, f);
+        const resolved = resolveRawFloorCandidates(floorMap.get(f) || [], loc.msg, f);
+        const archived = resolved.entry;
         if (archived) {
             speaker = archived.speaker;
             rawBody = archived.body;
             sourceTag = archived.relPath;
         } else {
-            const msg = msgs[f - 1];
+            const msg = loc.msg;
+            if (!msg && floorMap.has(f)) {
+                blocks.push(`## F${f} | （${resolved.reason}；未选择任一版本）`);
+                continue;
+            }
             if (!msg) {
                 missingFloors.push(f);
                 continue;

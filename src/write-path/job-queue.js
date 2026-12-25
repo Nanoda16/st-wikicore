@@ -217,6 +217,8 @@ export class CompileJobQueue {
         if (!settings.enabled || settings.runner.mode !== 'auto') return false;
         if (!this.vcs.activeHeadCommitId) return false;
 
+        if (this.isPaused || this.vcs._bindingDepth) return false;
+        const targetVault = this.vcs.activeVaultId, targetHead = this.vcs.activeHeadCommitId, targetChat = this._getCurrentChatId();
         const head = await this.vcs.getHeadCommit();
         const compiledThrough = Number(head?.compiledThrough ?? 0);
         const fs = createFloorSpace(head?.floorOffset || 0);
@@ -244,6 +246,12 @@ export class CompileJobQueue {
             return false;
         }
 
+        // Calls can overlap across MESSAGE_RECEIVED / generation events while API configuration is loading.
+        if (this.isPaused || this.vcs._bindingDepth || targetVault !== this.vcs.activeVaultId || targetHead !== this.vcs.activeHeadCommitId ||
+            targetChat !== this._getCurrentChatId() || this.jobs.some(j => j.vaultId === targetVault && ['pending','running','paused'].includes(j.status) &&
+                j.startFloor <= endFloor && j.endFloor >= startFloor) ||
+            this.reviews.some(r => r.vaultId === targetVault && r.floorRange?.[0] <= endFloor && r.floorRange?.[1] >= startFloor)) return false;
+        this._pushLog(`自动编译：已编至 F${compiledThrough}，当前 F${maxLiveWikiFloor}，缓冲 ${bufferSize} 楼，本批 F${startFloor}–F${endFloor}（单批串行）`);
         await this.enqueueRange({ startFloor, endFloor, source: 'auto' });
         return true;
     }
@@ -323,6 +331,7 @@ export class CompileJobQueue {
 
         let compiledAny = false;
         let switchedOut = false;
+        let autoCatchups = 0;
         try {
             while (!this.isPaused) {
                 const activeVaultId = this.vcs.activeVaultId;
@@ -357,6 +366,22 @@ export class CompileJobQueue {
                     nextJob.summary = result.summary;
                     await this._persist();
                     if (!result.queuedForReview) compiledAny = true;
+                    if (nextJob.source === 'auto' && !result.queuedForReview && !result.switchedContext &&
+                        this._messageProvider && this._isSameChatAndVault(activeVaultId, activeChatId)) {
+                        // Re-evaluate after slow requests: the last message event might have occurred mid-batch.
+                        const latest = await this.vcs.getHeadCommit();
+                        if (Number(latest?.compiledThrough) >= nextJob.endFloor) {
+                            try {
+                                // Limit unattended catch-up to two additional model batches per drain.
+                                if (autoCatchups < 2) {
+                                    if (await this.checkAutoTrigger(this._messageProvider())) autoCatchups++;
+                                } else {
+                                    this._pushLog('本轮自动追赶上限为 2 个追加批次；如仍有积压，下次触发继续，也可手动选择区间。');
+                                }
+                            }
+                            catch (e) { this._pushLog('自动续编暂缓：' + (e.message || e)); }
+                        }
+                    }
                     if (result.switchedContext) {
                         switchedOut = true;
                         break;
@@ -509,7 +534,8 @@ export class CompileJobQueue {
         });
 
         for (const pLog of merged.protectedLogs) {
-            this._pushLog(`[${batchId}] 🔒 ${pLog}`);
+            const icon = pLog.startsWith('非人物细节归属提示') ? 'ℹ️' : '🔒';
+            this._pushLog(`[${batchId}] ${icon} ${pLog}`);
         }
         const step2Ms = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - tStep2);
 
@@ -667,8 +693,18 @@ export class CompileJobQueue {
         const baseFiles = head ? await this.vcs.readTreeFiles(head.tree) : {};
         const finalFiles = { ...baseFiles };
         const conflicts = [];
+        const sibling = Boolean(rev.parentCommitId && head?.reviewBaseCommitId === rev.parentCommitId);
+        const liveFloor = Number(head?.compiledThrough || 0);
+        const start = Number(rev.floorRange?.[0]);
+        const adjacent = sibling && start === liveFloor + 1;
+        const priorApproval = sibling || (head?.parentId === rev.parentCommitId && head?.summary?.startsWith('[已审] '));
+        if (priorApproval && start > liveFloor + 1) {
+            throw new Error(`前批合入后仍缺 F${liveFloor + 1}–F${start - 1}，请先补编该区间；本批保留待审，未推进游标`);
+        }
         const mergePending = (relPath, before, incoming) => {
-            const result = threeWayMergeFileDetailed(before, baseFiles[relPath], incoming, relPath);
+            const result = threeWayMergeFileDetailed(before, baseFiles[relPath], incoming, relPath, {
+                orderedScene: adjacent && !editedSelection
+            });
             if (result.conflict || result.atomicAborted) {
                 conflicts.push({ relPath, reasons: result.reasons, lockedSections: result.lockedSections });
             } else if (result.content == null) {
@@ -689,6 +725,10 @@ export class CompileJobQueue {
             const originalFiles = await this.vcs.readTreeFiles(parent.tree);
             pendingDiffs = diffFileSnapshots(originalFiles, rev.nextFiles);
         }
+        const editedSelection = approvedDiffsMap != null && (
+            Object.keys(approvedDiffsMap).length !== pendingDiffs.length ||
+            pendingDiffs.some(d => !Object.hasOwn(approvedDiffsMap, d.relPath) || approvedDiffsMap[d.relPath] !== d.after)
+        );
         if (approvedDiffsMap && typeof approvedDiffsMap === 'object') {
             // UI 勾选模式：approvedDiffsMap 是用户确认后的文件全文（以待审生成时为底）。
             // 仍须与当前主库按文件类型三方合并，不能直接覆盖主库里更新的版本。
@@ -740,6 +780,9 @@ export class CompileJobQueue {
                 source: rev.source || 'auto',
                 summary: `[已审] ${rev.batchId}：${(rev.changeset?.episode_summary || '人工审核入库').slice(0, 64)}`,
                 changeset: rev.changeset,
+                // Provenance of an unedited approval chain; dropped on other writes or a racing rebase.
+                reviewBaseCommitId: !editedSelection && (rev.parentCommitId === head?.commitId || adjacent)
+                    ? rev.parentCommitId : null,
                 boundaryAnchor,
                 activate: true
             }

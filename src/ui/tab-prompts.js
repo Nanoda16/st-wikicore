@@ -110,7 +110,7 @@ export function createPromptsTab(app) {
                     <button type="button" class="wc-btn wc-btn-sm" id="wc-apply-genre">一键填充</button>
                 </div>
             </div>
-            <textarea class="wc-textarea" id="wc-custom-rules" rows="4" placeholder="写下希望副模型严格遵守的记录重点…">${esc(p.customRules || '')}</textarea>
+            <textarea class="wc-textarea" id="wc-custom-rules" rows="4" placeholder="例如：记下房间布局与陈设、物品用途；没有原文依据的细节不记。">${esc(p.customRules || '')}</textarea>
             <div class="wc-row">
                 <button type="button" class="wc-btn wc-btn-primary" id="wc-save-rules">保存规矩</button>
             </div>

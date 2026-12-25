@@ -60,6 +60,21 @@ export function buildLintAgentPrompt(issues = [], { maxItems = 15 } = {}) {
     return lines.join('\n');
 }
 
+// 只处理点按时明确列入确认的批次，不追赶运行期间产生的新待审。
+export async function approveReviewSequence(queue, reviews, sameVault = () => true) {
+    const applied = [];
+    for (const review of reviews) {
+        try {
+            if (!sameVault()) throw new Error('聊天已切换');
+            await queue.approveReview(review.id);
+            applied.push(review.batchId);
+        } catch (err) {
+            return { applied, stopped: review.batchId, error: String(err?.message || err) };
+        }
+    }
+    return { applied, stopped: null, error: '' };
+}
+
 export function createReviewHistoryTab(app) {
     let lastLintReport = null;
     let lastLintMeta = { vaultId: null, commitId: null, checkedAt: 0 };
@@ -134,6 +149,26 @@ export function createReviewHistoryTab(app) {
         // 按楼层从早到晚展示：审批有强制顺序（见 approveReview），界面顺序必须与之一致，
         // 不能再用队列的 unshift 倒序诱导用户先批晚批次
         const sortedReviews = [...qState.reviews].sort((a, b) => Number(a.floorRange?.[0] ?? 0) - Number(b.floorRange?.[0] ?? 0));
+        const vault = app.vcs.activeVaultId;
+        const localReviews = sortedReviews.filter(r => vault && r.vaultId === vault);
+        if (localReviews.length > 1) {
+            const btn = document.createElement('button');
+            btn.type = 'button'; btn.className = 'wc-btn wc-btn-sm';
+            btn.textContent = '按顺序批量审批（遇冲突停止）';
+            btn.onclick = async () => {
+                if (revSec.querySelector('.wc-diff-pick:not(:checked)') ||
+                    [...revSec.querySelectorAll('.wc-diff-edit')].some(e => e.value !== e.defaultValue)) {
+                    showToast('请先逐批合入或撤销已勾选/微调的修改'); return;
+                }
+                if (!window.confirm('按楼层顺序审批当前库的 ' + localReviews.length + ' 个完整批次？遇冲突保留该批及后续批次，不强制覆盖。')) return;
+                btn.disabled = true;
+                const result = await approveReviewSequence(app.jobQueue, localReviews, () => app.vcs.activeVaultId === vault);
+                app.syncStatus();
+                showToast('已合入 ' + result.applied.length + ' 批' + (result.error ? '；停止于 ' + result.stopped + '：' + result.error : ''));
+                renderReviewHistory(container);
+            };
+            revSec.appendChild(btn);
+        }
         for (const rev of sortedReviews) {
             const box = document.createElement('div');
             box.className = 'wc-section-block';

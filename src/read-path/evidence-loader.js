@@ -5,7 +5,7 @@ import { povReason } from '../engine/injection-policy.js';
 
 import { DEFAULT_STRIP_TAGS } from '../config/defaults.js';
 import { createFloorSpace } from '../engine/floors.js';
-import { findRawPathForFloor, parseFloorBlockFromRawMarkdown } from '../engine/raw-slice.js';
+import { findRawPathForFloor, findOverlappingRawPaths, resolveRawFloorCandidates, parseFloorBlockFromRawMarkdown } from '../engine/raw-slice.js';
 import { computeMessageUid, sanitizeRpMessageForCompile } from '../write-path/extractor.js';
 import { estimateTokens } from './view-renderer.js';
 
@@ -113,7 +113,7 @@ export function extractEvidenceSnippet(rawBody = '', {
     stripTags = DEFAULT_STRIP_TAGS,
     maxTokens = 140
 } = {}) {
-    const cleaned = sanitizeRpMessageForCompile(rawBody, { maxCharsPerFloor: 4000, stripTags });
+    const cleaned = sanitizeRpMessageForCompile(rawBody, { stripTags });
     if (!cleaned) {
         return { blocked: true, reason: '清洗后正文为空', snippet: '', tokens: 0 };
     }
@@ -209,13 +209,13 @@ export async function loadFloorEvidenceQuotes({
     const blocked = [];
 
     for (const fl of floors) {
-        const rp = findRawPathForFloor(tree, fl);
-        if (!rp) {
+        const paths = findOverlappingRawPaths(tree, fl, fl);
+        if (!paths.length) {
             blocked.push({ floor: fl, reason: `本地 raw/ 档案中未找到第 F${fl} 楼` });
             continue;
         }
-        floorToPath.set(fl, rp);
-        if (!rawPathsToRead.includes(rp)) rawPathsToRead.push(rp);
+        floorToPath.set(fl, paths);
+        for (const rp of paths) if (!rawPathsToRead.includes(rp)) rawPathsToRead.push(rp);
     }
 
     if (rawPathsToRead.length === 0) {
@@ -228,13 +228,20 @@ export async function loadFloorEvidenceQuotes({
     const perFloorBudget = Math.max(90, Math.floor(maxTotalTokens / Math.max(1, floors.length)));
 
     for (const fl of floors) {
-        const rp = floorToPath.get(fl);
-        if (!rp) continue;
-        const parsed = parseFloorBlockFromRawMarkdown(rawFiles[rp] || '', fl);
+        const paths = floorToPath.get(fl);
+        if (!paths) continue;
+        const candidates = paths.map(relPath => {
+            const block = parseFloorBlockFromRawMarkdown(rawFiles[relPath] || '', fl);
+            return block && {...block, relPath};
+        }).filter(Boolean);
+        const live = createFloorSpace(floorOffset).locateLiveMessage(allMessages, fl);
+        const result = resolveRawFloorCandidates(candidates, live.msg, fl);
+        const parsed = result.entry;
         if (!parsed) {
-            blocked.push({ floor: fl, reason: `未在 ${rp} 中解析出第 F${fl} 楼内容` });
+            blocked.push({floor:fl,reason:result.reason});
             continue;
         }
+        const rp = parsed.relPath;
         const verify = verifyFloorUidMatchesLiveChat(parsed.uid, fl, allMessages, floorOffset);
         if (!verify.ok) {
             blocked.push({ floor: fl, reason: verify.reason });

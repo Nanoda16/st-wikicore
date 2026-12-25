@@ -10,6 +10,104 @@ import { isInputContextLimitError } from '../engine/input-context-limit.js';
 
 export { detectDecisionsVendor, normalizeDecisionsUrl };
 
+// 内存环形缓冲诊断：仅保留最近 5 次请求脱敏元数据，绝不落盘、绝不记录密钥或聊天正文
+const MAX_REQUEST_DIAGNOSTICS = 5;
+const requestDiagnostics = [];
+
+function nowMs() {
+    return typeof performance !== 'undefined' ? performance.now() : Date.now();
+}
+
+function redactSecretText(raw, knownSecret = '') {
+    let text = String(raw ?? '');
+    if (!text) return '';
+    // 先移除可能附带的原始返回片段，防止聊天正文或模型正文进入诊断信息
+    text = text.split(/(?:返回|原始)片段\s*[:：]/, 1)[0];
+    const secret = String(knownSecret || '').trim();
+    if (secret.length >= 6) {
+        text = text.split(secret).join('[REDACTED]');
+    }
+    text = text
+        .replace(/\bBearer\s+[^\s"',;)\]]+/gi, 'Bearer [REDACTED]')
+        .replace(/\b(?:authorization|x-goog-api-key|api[_-]?key)\s*[:=]\s*[^\s"',;)\]]+/gi, '$1=[REDACTED]')
+        .replace(/\bsk-[A-Za-z0-9._-]{4,}/g, '[REDACTED]')
+        .replace(/\bAIza[A-Za-z0-9_-]{8,}/g, '[REDACTED]')
+        .replace(/\s+/g, ' ')
+        .trim();
+    return text;
+}
+
+function sanitizeDiagnosticField(raw, maxLen = 64, knownSecret = '') {
+    const cleaned = redactSecretText(raw, knownSecret);
+    return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen)}…` : cleaned;
+}
+
+function sanitizeDiagnosticEntry(entry = {}, knownSecret = '') {
+    const rawStatus = entry?.httpStatus;
+    const statusNum = rawStatus === null || rawStatus === undefined || rawStatus === ''
+        ? null
+        : Number(rawStatus);
+    return {
+        ts: String(entry?.ts || new Date().toISOString()),
+        taskType: sanitizeDiagnosticField(entry?.taskType || 'chat', 48, knownSecret),
+        profileName: sanitizeDiagnosticField(entry?.profileName || '', 64, knownSecret),
+        model: sanitizeDiagnosticField(entry?.model || '', 80, knownSecret),
+        sentResponseFormat: Boolean(entry?.sentResponseFormat),
+        presetApplied: Boolean(entry?.presetApplied),
+        presetEntryCount: Math.max(0, Math.floor(Number(entry?.presetEntryCount) || 0)),
+        httpStatus: Number.isFinite(statusNum) && statusNum > 0 ? Math.floor(statusNum) : null,
+        finishReason: sanitizeDiagnosticField(entry?.finishReason || '', 48, knownSecret),
+        elapsedMs: Math.max(0, Math.round(Number(entry?.elapsedMs) || 0)),
+        errorSummary: sanitizeDiagnosticField(entry?.errorSummary || '', 160, knownSecret)
+    };
+}
+
+/** 写入一条内存脱敏请求诊断元数据（最多保留最近 5 条）。 */
+export function recordRequestDiagnostic(entry = {}, { knownSecret = '' } = {}) {
+    const sanitized = sanitizeDiagnosticEntry(entry, knownSecret);
+    requestDiagnostics.push(sanitized);
+    while (requestDiagnostics.length > MAX_REQUEST_DIAGNOSTICS) {
+        requestDiagnostics.shift();
+    }
+    return { ...sanitized };
+}
+
+/** 返回最近 5 次请求脱敏元数据副本（最新在前）。 */
+export function getRecentRequestDiagnostics() {
+    return requestDiagnostics.map((item) => ({ ...item })).reverse();
+}
+
+/** 清空内存中的最近请求诊断缓冲。 */
+export function clearRequestDiagnostics() {
+    requestDiagnostics.length = 0;
+}
+
+/** 格式化诊断条目为可安全复制分享的纯文本报告（再次白名单脱敏兜底）。 */
+export function formatDiagnosticsForCopy(entries = undefined) {
+    const rawList = Array.isArray(entries) ? entries : getRecentRequestDiagnostics();
+    if (rawList.length === 0) {
+        return 'ST-WikiCore 最近请求诊断（无记录）';
+    }
+    const header = `ST-WikiCore 最近请求诊断（共 ${rawList.length} 条，已脱敏，不含密钥与聊天正文）`;
+    const lines = rawList.slice(0, MAX_REQUEST_DIAGNOSTICS).map((raw, idx) => {
+        const item = sanitizeDiagnosticEntry(raw);
+        const parts = [
+            `#${idx + 1} ${item.ts}`,
+            `task=${item.taskType || 'chat'}`,
+            `profile=${item.profileName || '-'}`,
+            `model=${item.model || '-'}`,
+            `response_format=${item.sentResponseFormat ? 'on' : 'off'}`,
+            `preset=${item.presetApplied ? `on(${item.presetEntryCount})` : 'off'}`,
+            `http=${item.httpStatus ?? '-'}`,
+            `finish=${item.finishReason || '-'}`,
+            `elapsed=${item.elapsedMs}ms`
+        ];
+        if (item.errorSummary) parts.push(`summary=${item.errorSummary}`);
+        return parts.join(' | ');
+    });
+    return [header, ...lines].join('\n');
+}
+
 // 酒馆助手脚本可能晚于扩展加载，也可能在运行中卸载或重挂 fetch。
 export function fetchAtRequestTime(...args) {
     return globalThis.fetch(...args);
@@ -149,39 +247,68 @@ export async function testConnection({ baseUrl, apiKey = '', model, useStProxy =
     if (!base) throw new Error('请先填写 API Base URL');
     if (!model) throw new Error('请先选择或填写模型 ID');
 
-    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const t0 = nowMs();
     const headers = { 'Content-Type': 'application/json' };
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
 
-    const { json } = await dispatchHttp({
-        url: `${base}/chat/completions`,
-        method: 'POST',
-        headers,
-        body: {
+    try {
+        const { status, json } = await dispatchHttp({
+            url: `${base}/chat/completions`,
+            method: 'POST',
+            headers,
+            body: {
+                model,
+                temperature: 0,
+                max_tokens: 64,
+                messages: [
+                    { role: 'system', content: '只输出合法 JSON 对象：{"ok":true}' },
+                    { role: 'user', content: 'ping' }
+                ]
+            },
+            useStProxy,
+            timeoutMs,
+            fetchImpl
+        });
+
+        const latencyMs = Math.round(nowMs() - t0);
+        const content = json?.choices?.[0]?.message?.content ?? '';
+        const finishReason = json?.choices?.[0]?.finish_reason || '';
+        const jsonValid = Boolean(parseJsonObjectFromLlm(content, { tagName: '' }));
+        recordRequestDiagnostic({
+            taskType: 'test_connection',
+            profileName: 'testConnection',
+            model: json?.model || model,
+            sentResponseFormat: false,
+            presetApplied: false,
+            presetEntryCount: 0,
+            httpStatus: status ?? 200,
+            finishReason,
+            elapsedMs: latencyMs,
+            errorSummary: jsonValid ? '' : '返回非纯 JSON'
+        }, { knownSecret: apiKey });
+
+        return {
+            ok: true,
+            latencyMs,
+            jsonValid,
+            replyPreview: content.slice(0, 120),
+            modelUsed: json?.model || model
+        };
+    } catch (err) {
+        recordRequestDiagnostic({
+            taskType: 'test_connection',
+            profileName: 'testConnection',
             model,
-            temperature: 0,
-            max_tokens: 64,
-            messages: [
-                { role: 'system', content: '只输出合法 JSON 对象：{"ok":true}' },
-                { role: 'user', content: 'ping' }
-            ]
-        },
-        useStProxy,
-        timeoutMs,
-        fetchImpl
-    });
-
-    const latencyMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
-    const content = json?.choices?.[0]?.message?.content ?? '';
-    const jsonValid = Boolean(parseJsonObjectFromLlm(content, { tagName: '' }));
-
-    return {
-        ok: true,
-        latencyMs,
-        jsonValid,
-        replyPreview: content.slice(0, 120),
-        modelUsed: json?.model || model
-    };
+            sentResponseFormat: false,
+            presetApplied: false,
+            presetEntryCount: 0,
+            httpStatus: err?.status ?? null,
+            finishReason: '',
+            elapsedMs: nowMs() - t0,
+            errorSummary: err?.message || '连通测试失败'
+        }, { knownSecret: apiKey });
+        throw err;
+    }
 }
 
 /**
@@ -231,25 +358,70 @@ export async function chatCompletionTurn({
     fetchImpl = globalThis.fetch,
     signal = null,
     minTimeoutMs = 10000,
-    minMaxTokens = 512
+    minMaxTokens = 512,
+    taskType = 'chat',
+    presetApplied = false,
+    presetEntryCount = 0
 }) {
+    const profileName = String(profile?.name || '');
+    const diagBase = {
+        taskType: String(taskType || 'chat'),
+        profileName,
+        presetApplied: Boolean(presetApplied),
+        presetEntryCount: Math.max(0, Math.floor(Number(presetEntryCount) || 0))
+    };
+
     // 模式 2 / 3：复用酒馆主 API 或酒馆 Connection Profile
     if (connectionMode === 'st_main' || connectionMode === 'st_profile') {
         const ctx = stContext || (typeof window !== 'undefined' ? window.SillyTavern?.getContext?.() : null);
-        if (connectionMode === 'st_profile' && ctx?.ConnectionManagerRequestService?.sendRequest) {
-            const resp = await ctx.ConnectionManagerRequestService.sendRequest(
-                profile?.stProfileId || '',
-                messages,
-                profile?.maxTokens || 4096
-            );
-            return readHostCompletion(resp, profile?.model || '');
+        const t0 = nowMs();
+        try {
+            if (connectionMode === 'st_profile' && ctx?.ConnectionManagerRequestService?.sendRequest) {
+                const resp = await ctx.ConnectionManagerRequestService.sendRequest(
+                    profile?.stProfileId || '',
+                    messages,
+                    profile?.maxTokens || 4096
+                );
+                const parsed = readHostCompletion(resp, profile?.model || '');
+                recordRequestDiagnostic({
+                    ...diagBase,
+                    model: parsed.model,
+                    sentResponseFormat: false,
+                    httpStatus: null,
+                    finishReason: parsed.finishReason,
+                    elapsedMs: nowMs() - t0,
+                    errorSummary: parsed.finishReason === 'length' ? '输出达到长度上限截断' : ''
+                }, { knownSecret: apiKey });
+                return parsed;
+            }
+            if (typeof ctx?.generateQuietPrompt === 'function') {
+                const flatPrompt = messages.map((m) => `[${m.role}]\n${m.content}`).join('\n\n');
+                const out = await ctx.generateQuietPrompt(flatPrompt, false, false);
+                const parsed = readHostCompletion(out, profile?.model || '');
+                recordRequestDiagnostic({
+                    ...diagBase,
+                    model: parsed.model,
+                    sentResponseFormat: false,
+                    httpStatus: null,
+                    finishReason: parsed.finishReason,
+                    elapsedMs: nowMs() - t0,
+                    errorSummary: parsed.finishReason === 'length' ? '输出达到长度上限截断' : ''
+                }, { knownSecret: apiKey });
+                return parsed;
+            }
+            throw new Error('当前宿主未暴露 SillyTavern 生成接口，请切换为“自定义 OpenAI 兼容直连”模式');
+        } catch (err) {
+            recordRequestDiagnostic({
+                ...diagBase,
+                model: profile?.model || '',
+                sentResponseFormat: false,
+                httpStatus: err?.status ?? null,
+                finishReason: err?.code === 'REASONING_TRUNCATED' ? 'length' : '',
+                elapsedMs: nowMs() - t0,
+                errorSummary: err?.message || '宿主接口调用失败'
+            }, { knownSecret: apiKey });
+            throw err;
         }
-        if (typeof ctx?.generateQuietPrompt === 'function') {
-            const flatPrompt = messages.map((m) => `[${m.role}]\n${m.content}`).join('\n\n');
-            const out = await ctx.generateQuietPrompt(flatPrompt, false, false);
-            return readHostCompletion(out, profile?.model || '');
-        }
-        throw new Error('当前宿主未暴露 SillyTavern 生成接口，请切换为“自定义 OpenAI 兼容直连”模式');
     }
 
     // 模式 1：自定义 OpenAI 兼容直连
@@ -286,8 +458,12 @@ export async function chatCompletionTurn({
     let lastErr = null;
     let downgradedProtocol = false;
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        const attemptStart = nowMs();
+        const sentResponseFormat = Boolean(payload.response_format);
+        let attemptStatus = null;
+        let attemptFinishReason = '';
         try {
-            const { json, text } = await dispatchHttp({
+            const { status, json, text } = await dispatchHttp({
                 url: `${base}/chat/completions`,
                 method: 'POST',
                 headers,
@@ -298,9 +474,11 @@ export async function chatCompletionTurn({
                 signal,
                 checkContentRefusal: true
             });
+            attemptStatus = status ?? 200;
             checkCompletionEnvelope(text, json);
             const choice = json?.choices?.[0];
             const finishReason = choice?.finish_reason || choice?.finishReason || '';
+            attemptFinishReason = finishReason;
             const rawToolCalls = Array.isArray(choice?.message?.tool_calls) ? choice.message.tool_calls : [];
             const toolCalls = [];
             for (let i = 0; i < rawToolCalls.length; i++) {
@@ -331,12 +509,23 @@ export async function chatCompletionTurn({
                 });
             }
             if (toolCalls.length > 0) {
+                const resolvedModel = json?.model || profile.model;
+                const resolvedFinish = finishReason || 'tool_calls';
+                recordRequestDiagnostic({
+                    ...diagBase,
+                    model: resolvedModel,
+                    sentResponseFormat,
+                    httpStatus: attemptStatus,
+                    finishReason: resolvedFinish,
+                    elapsedMs: nowMs() - attemptStart,
+                    errorSummary: ''
+                }, { knownSecret: apiKey });
                 return {
                     content: typeof choice?.message?.content === 'string' ? choice.message.content : '',
                     toolCalls,
                     usedNativeTools: true,
-                    finishReason: finishReason || 'tool_calls',
-                    model: json?.model || profile.model
+                    finishReason: resolvedFinish,
+                    model: resolvedModel
                 };
             }
 
@@ -353,19 +542,54 @@ export async function chatCompletionTurn({
                     code: 'EMPTY_MODEL_RESPONSE'
                 });
             }
+            const resolvedModel = json?.model || profile.model;
+            recordRequestDiagnostic({
+                ...diagBase,
+                model: resolvedModel,
+                sentResponseFormat,
+                httpStatus: attemptStatus,
+                finishReason,
+                elapsedMs: nowMs() - attemptStart,
+                errorSummary: finishReason === 'length' ? '输出达到长度上限截断' : ''
+            }, { knownSecret: apiKey });
             return {
                 content,
                 toolCalls: [],
                 usedNativeTools: hasNativeToolsInPayload,
                 finishReason,
-                model: json?.model || profile.model
+                model: resolvedModel
             };
         } catch (err) {
             lastErr = err;
+            const errStatus = err?.status ?? attemptStatus;
+            const errFinish = attemptFinishReason || (err?.code === 'REASONING_TRUNCATED' ? 'length' : '');
             // 上游明确拒绝超限请求时，重发同一载荷无法恢复；由抽取管线按楼拆分。
-            if (isInputContextLimitError(err)) throw err;
+            if (isInputContextLimitError(err)) {
+                recordRequestDiagnostic({
+                    ...diagBase,
+                    model: profile.model,
+                    sentResponseFormat,
+                    httpStatus: errStatus,
+                    finishReason: errFinish,
+                    elapsedMs: nowMs() - attemptStart,
+                    errorSummary: `输入上下文超限：${err?.message || ''}`
+                }, { knownSecret: apiKey });
+                throw err;
+            }
             // 若兼容网关不支持 response_format 或原生 tools，与 maxRetries 解耦：即便 retries===0 也保证剥离字段降级重发一次
             if (!downgradedProtocol && (payload.response_format || payload.tools) && (err.status === 400 || err.status === 422)) {
+                const stripped = [];
+                if (payload.response_format) stripped.push('response_format');
+                if (payload.tools) stripped.push('tools');
+                recordRequestDiagnostic({
+                    ...diagBase,
+                    model: profile.model,
+                    sentResponseFormat,
+                    httpStatus: errStatus,
+                    finishReason: errFinish,
+                    elapsedMs: nowMs() - attemptStart,
+                    errorSummary: `已降级剥离 ${stripped.join('/')} 重试：${err?.message || ''}`
+                }, { knownSecret: apiKey });
                 delete payload.response_format;
                 delete payload.tools;
                 delete payload.tool_choice;
@@ -374,6 +598,15 @@ export async function chatCompletionTurn({
                 attempt -= 1;
                 continue;
             }
+            recordRequestDiagnostic({
+                ...diagBase,
+                model: profile.model,
+                sentResponseFormat,
+                httpStatus: errStatus,
+                finishReason: errFinish,
+                elapsedMs: nowMs() - attemptStart,
+                errorSummary: err?.message || 'API 调用失败'
+            }, { knownSecret: apiKey });
             // 明确的鉴权/路径配置错误、内容安全拦截或畸形函数调用直接早退，交由上层立刻拆分或纠偏重试
             if (err.status === 401 || err.status === 403 || err.status === 404) {
                 throw err;

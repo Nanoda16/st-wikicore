@@ -75,7 +75,7 @@ export function createGuideTab(app) {
                 </li>
                 <li>
                     <strong>第二步，直接回去正常聊天。</strong>
-                    如果是刚开的新聊天，插件会自动帮你建好空白记忆库，默认每攒够 10 楼就会在后台悄悄整理一次，完全不打断你聊天。如果是已经聊了几百楼的老存档，点顶栏「概览调度」，按提示走一次一键补录就行。
+                    刚开的全新聊天只要楼层数在自动建库阈值内，默认 20 楼以内，插件会自动帮你无感建好空白记忆库，每攒够 10 楼就在后台悄悄整理一次，完全不打断你聊天。如果是已经超过阈值的存量老存档，插件不会擅自跑批扣费，打开顶栏「概览调度」，按提示走冷启动向导分批补录就行。
                 </li>
                 <li>
                     <strong>第三步，确认记忆已经开始工作。</strong>
@@ -221,15 +221,19 @@ export function createGuideTab(app) {
             <details class="wc-disclosure" id="wc-guide-faq" ${openFaq ? 'open' : ''}>
                 <summary>
                     <span>常见问题速查</span>
-                    <span class="wc-tag" style="margin-left:auto;">5 条排障</span>
+                    <span class="wc-tag" style="margin-left:auto;">9 条排障</span>
                 </summary>
                 <div class="wc-disclosure-body">
                     <div class="wc-guide-faq-list">
-                        <div><strong>1. 手机上测试接口老报跨域或连接失败怎么办？</strong><br /><span class="wc-muted">去「接口连接」展开底部「高级接口设置」，勾上「经酒馆后端 /proxy 转发请求」再试；如果用的是自定义兼容接口，确认地址填到 /v1 即可。</span></div>
+                        <div><strong>1. 手机上测试接口老报跨域或连接失败怎么办？</strong><br /><span class="wc-muted">去「接口连接」展开底部「全局连接方式、任务分工与配置备份」，勾上「经酒馆后端 /proxy 转发请求」再试；如果用的是自定义兼容接口，确认地址填到 /v1 即可。</span></div>
                         <div><strong>2. 自动隐藏旧楼层会不会把我的聊天记录删掉？</strong><br /><span class="wc-muted">完全不会。它只是调用酒馆自带的 /hide 折叠已整理的旧楼层，减少主模型上下文压力。去「概览调度」点一键恢复，或者在时光机回滚时，被本插件隐藏的楼层都会自动重新显示。</span></div>
                         <div><strong>3. 副模型老报错或者提示 JSON 截断怎么办？</strong><br /><span class="wc-muted">先把「概览调度」里的单批跨度调小到 5–10 楼，并确认接口高级设置里 Max Tokens 至少在 4096 以上。新版本遇拒答或截断也会自动回退纯净框架、并把一批对半拆成两小批重试，绝不跳楼漏编。</span></div>
                         <div><strong>4. 同时开外接向量和决策模型，会不会卡发送或触发接口 429 限流？</strong><br /><span class="wc-muted">不会。外接向量 2.5 秒、决策模型默认 4.5 秒没回就会自动取消并放行本地结果；而且默认勾选了「本轮触发决策时跳过前台向量请求」，避免一秒内连打两次接口撞上限流。</span></div>
-                        <div><strong>5. 怎么防止清浏览器缓存把几百楼攒出来的记忆弄丢？</strong><br /><span class="wc-muted">在「概览调度」随时可以一键导出整个记忆库压缩包，连原文和词条一起打包带走，换手机或进 Obsidian 编辑后再导入即可。若工作台顶栏出现「临时内存」警告，请务必先导出备份。</span></div>
+                        <div><strong>5. 怎么防止清浏览器缓存把几百楼攒出来的记忆弄丢？</strong><br /><span class="wc-muted">在「待审回滚」的备份与恢复区随时可以一键导出完整备份压缩包，连原文和词条一起打包带走。若工作台顶栏出现「临时内存」警告，或长档重开进入加载保护，请先导出备份，不要直接清站点数据或新建空库覆盖。</span></div>
+                        <div><strong>6. 双马尾、小猫等扩展调用计数为 0，或网关报不认识 response_format 怎么办？</strong><br /><span class="wc-muted">先打开「概览调度」确认是否真的到了编译阈值、任务是否已经发出，以及它绑定的是哪一个对话接口。第三方统计属于另一层，计数为 0 不能直接证明 WikiCore 没有发请求。若某网关不认强制 JSON 参数，去「接口连接」选中实际干活的那个接口，在主卡直接勾选「关闭强制 response_format: json_object」并点击「保存」。关闭只是不再发送该字段，插件仍通过提示词与 <code>&lt;wikicore_json&gt;</code> 约定让模型返回 JSON。若第三方扩展启用了来源白名单，也请在该扩展内检查允许范围。排查时展开「接口连接 → 最近请求诊断」，点「一键复制脱敏诊断」，里面只有最近 5 次调用的状态码、耗时、预设条目数和 finish_reason，不含 API Key 和聊天正文。</span></div>
+                        <div><strong>7. 换设备使用 TauriTavern 时，怎么把 Wiki 记忆完整搬过去？</strong><br /><span class="wc-muted">TT 同步聊天记录不等于同步该设备上的 Wiki 记忆库。请先在原设备进入「待审回滚 → 版本时光机与备份互通」，点击「导出完整备份 (.zip)」并私下传到新设备。这个包里包含原始楼层记录，不要公开分享。到新设备后，先备份目标聊天已有的 Wiki，再在同页点击「导入百科 / 备份 (.zip)」，仔细核对变更预览和编译进度后再确认。「仅导出 Wiki」和「导出脱敏配置」都不是完整迁移。</span></div>
+                        <div><strong>8. 从 GitHub 安装超时，以及桌面版 TT 便携版该放哪个目录？</strong><br /><span class="wc-muted">安装链接请填仓库根地址 <span class="wc-mono">https://github.com/Nanoda16/st-wikicore</span>。若报错里出现 <span class="wc-mono">/info/refs</span> 超时，意思是运行酒馆安装器的一端没有及时连上 GitHub，先检查那一端的网络、代理设置，再看看安装其他扩展是不是同样超时，不要凭一条超时就断定仓库坏了。原版桌面 TT 2.5.1 便携版加载扩展的目录是 <span class="wc-mono">app/data/default-user/extensions/st-wikicore/</span>，手动拷贝时不要再多套一层 <span class="wc-mono">third-party</span>。</span></div>
+                        <div><strong>9. 隐藏楼层、原文窗口、Wiki 召回预算各管什么，感觉 AI “失忆”怎么排查？</strong><br /><span class="wc-muted">自动隐藏只负责折叠酒馆历史界面里的旧楼层，不会删除 Wiki；原文窗口决定这一轮真正发给主模型的聊天正文保留多少楼；Wiki 召回预算是另一项独立额度，只限制能塞进多少百科词条。觉得 AI 忘记剧情时，不要同时把原文窗口和 Wiki 预算都压到最低。先打开「注入透视」点一次「模拟检索」或查看最近一次注入明细，确认原文窗口是不是太窄、目标词条有没有命中或被截断，再分别放宽对应额度。</span></div>
                     </div>
                 </div>
             </details>

@@ -8,8 +8,11 @@ import {
 } from '../config/profile-protocol.js';
 import { generateId } from '../storage/mini-vcs.js';
 import {
+    clearRequestDiagnostics,
     fetchDecisionModels,
     fetchModels,
+    formatDiagnosticsForCopy,
+    getRecentRequestDiagnostics,
     testConnection,
     testEmbeddingConnection,
     testGeminiDecisionsConnection
@@ -32,6 +35,9 @@ export function createApiTab(app) {
     let openEmbedPanel = false;
     let openDecisionPanel = false;
     let openAdvancedPanel = false;
+    let openDiagPanel = false;
+    let chatFormDirty = false;
+    let chatSaveNotice = '';
     let decisionUiTab = ''; // '' 自动跟随当前绑定 | 'llm' | 'gemini_decisions'
     let decFetchedModels = []; // [{ id, name, isFree, contextLength }]
 
@@ -159,11 +165,14 @@ export function createApiTab(app) {
                         </select>
                     </div>
                 ` : ''}
-                        <label class="wc-check-row">
-                            <input id="wc-chat-disable-response-format-json" type="checkbox" ${chatProfile.disableResponseFormatJson ? 'checked' : ''} />
-                            <span>关闭强制 <code>response_format: json_object</code></span>
-                        </label>
-                        <div class="wc-muted">勾选后点击本接口的「保存」。仍通过提示词与 <code>&lt;wikicore_json&gt;</code> 协议返回 JSON，兼容不支持该参数的网关及拦截 <code>fetch</code> 的酒馆扩展。</div>
+                <label class="wc-check-row">
+                    <input id="wc-chat-disable-response-format-json" type="checkbox" ${chatProfile.disableResponseFormatJson ? 'checked' : ''} />
+                    <span>关闭强制 <code>response_format: json_object</code></span>
+                </label>
+                <div class="wc-muted">勾选后点击本接口的「保存」。仍通过提示词与 <code>&lt;wikicore_json&gt;</code> 协议返回 JSON，兼容不支持该参数的网关及拦截 <code>fetch</code> 的酒馆扩展。</div>
+                <div class="wc-save-hint" id="wc-chat-save-hint" data-state="${chatFormDirty ? 'dirty' : (chatSaveNotice ? 'saved' : 'idle')}" aria-live="polite">
+                    ${chatFormDirty ? '有未保存更改，请点击「保存」' : (chatSaveNotice ? esc(chatSaveNotice) : '修改当前接口参数后请点击「保存」')}
+                </div>
                 <details class="wc-disclosure" id="wc-chat-adv-details" ${openChatAdvanced ? 'open' : ''}>
                     <summary>当前接口别名与高级参数（温度 / Max Tokens / 超时 / 重试）</summary>
                     <div class="wc-disclosure-body">
@@ -220,9 +229,37 @@ export function createApiTab(app) {
                 return draft;
             });
             await app.settingsStore.setApiKey(chatProfile.id, key);
+            chatFormDirty = false;
+            chatSaveNotice = '已保存';
             app.syncStatus();
             return { name, baseUrl, key, model, timeoutMs };
         };
+
+        const markChatDirty = () => {
+            if (!chatProfile) return;
+            chatFormDirty = true;
+            chatSaveNotice = '';
+            const hint = mainSec.querySelector('#wc-chat-save-hint');
+            if (hint) {
+                hint.dataset.state = 'dirty';
+                hint.textContent = '有未保存更改，请点击「保存」';
+            }
+        };
+
+        [
+            '#wc-chat-url',
+            '#wc-chat-key',
+            '#wc-chat-model',
+            '#wc-chat-name',
+            '#wc-chat-temp',
+            '#wc-chat-maxtok',
+            '#wc-chat-timeout',
+            '#wc-chat-retries',
+            '#wc-chat-conc'
+        ].forEach((sel) => {
+            mainSec.querySelector(sel)?.addEventListener('input', markChatDirty);
+        });
+        mainSec.querySelector('#wc-chat-disable-response-format-json')?.addEventListener('change', markChatDirty);
 
         mainSec.querySelector('#wc-chat-adv-details')?.addEventListener('toggle', (e) => {
             openChatAdvanced = e.target.open;
@@ -231,6 +268,8 @@ export function createApiTab(app) {
             selectedChatId = e.target.value;
             chatTestStatus = null;
             chatModelFilter = '';
+            chatFormDirty = false;
+            chatSaveNotice = '';
             renderApi(container);
         });
         mainSec.querySelector('#wc-new-chat-profile-btn')?.addEventListener('click', async () => {
@@ -255,6 +294,8 @@ export function createApiTab(app) {
             });
             selectedChatId = newId;
             chatTestStatus = null;
+            chatFormDirty = false;
+            chatSaveNotice = '';
             showToast('已新建对话接口，可直接在本卡片填写地址与模型并保存');
             renderApi(container);
         });
@@ -273,6 +314,8 @@ export function createApiTab(app) {
             await app.settingsStore.deleteApiKey(chatProfile.id);
             selectedChatId = '';
             chatTestStatus = null;
+            chatFormDirty = false;
+            chatSaveNotice = '';
             showToast('已删除对话接口');
             renderApi(container);
         });
@@ -350,7 +393,10 @@ export function createApiTab(app) {
                 list.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join('');
         });
         mainSec.querySelector('#wc-chat-model-picker')?.addEventListener('change', (e) => {
-            if (e.target.value) mainSec.querySelector('#wc-chat-model').value = e.target.value;
+            if (e.target.value) {
+                mainSec.querySelector('#wc-chat-model').value = e.target.value;
+                markChatDirty();
+            }
         });
         container.appendChild(mainSec);
 
@@ -912,5 +958,84 @@ export function createApiTab(app) {
             }
         });
         container.appendChild(advSec);
+
+        // ==================== 5. 最近请求诊断（默认折叠，内存保留最近 5 条脱敏元数据） ====================
+        const diagEntries = getRecentRequestDiagnostics();
+        const diagSec = document.createElement('section');
+        diagSec.className = 'wc-section';
+        diagSec.id = 'wc-api-diag-sec';
+        const diagRowsHtml = diagEntries.length === 0
+            ? '<div class="wc-muted" style="font-size:12.5px;">暂无请求记录。点击上方「测试连通」或执行一次记忆整理后，点「刷新」即可查看最近 5 次调用的脱敏元数据。</div>'
+            : `<div class="wc-diag-list">${diagEntries.map((item, idx) => {
+                const statusTone = item.errorSummary
+                    ? (item.httpStatus === 429 ? 'wc-tag-warn' : 'wc-tag-danger')
+                    : (item.httpStatus && item.httpStatus >= 200 && item.httpStatus < 300 ? 'wc-tag-ok' : '');
+                const shortTime = String(item.ts || '').replace('T', ' ').slice(0, 19);
+                return `
+                    <div class="wc-diag-item">
+                        <div class="wc-row" style="justify-content:space-between;gap:6px;">
+                            <strong class="wc-mono" style="font-size:12px;">#${idx + 1} ${esc(item.taskType || 'chat')} · ${esc(shortTime)}</strong>
+                            <span class="wc-tag ${statusTone}">${item.httpStatus ? `HTTP ${esc(item.httpStatus)}` : '宿主通道'} · ${esc(item.elapsedMs)}ms</span>
+                        </div>
+                        <div class="wc-muted wc-mono" style="font-size:11.5px;word-break:break-word;">
+                            接口 ${esc(item.profileName || '-')} · 模型 ${esc(item.model || '-')} · response_format=${item.sentResponseFormat ? '已发' : '未发'} · 预设=${item.presetApplied ? `已应用(${item.presetEntryCount}条)` : '未应用'} · finish=${esc(item.finishReason || '-')}
+                        </div>
+                        ${item.errorSummary ? `<div class="wc-diag-err">${esc(item.errorSummary)}</div>` : ''}
+                    </div>
+                `;
+            }).join('')}</div>`;
+        diagSec.innerHTML = `
+            <details class="wc-disclosure wc-diag-card" id="wc-diag-details" ${openDiagPanel ? 'open' : ''}>
+                <summary>
+                    <span>最近请求诊断（仅内存脱敏元数据）</span>
+                    <span class="wc-tag" style="margin-left:auto;">${diagEntries.length ? `最近 ${diagEntries.length} 条` : '暂无记录'}</span>
+                </summary>
+                <div class="wc-disclosure-body">
+                    <div class="wc-row" style="justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                        <span class="wc-muted" style="font-size:12px;">仅在内存保留最近 5 次请求，不落盘，不含 API Key、授权头或聊天正文。</span>
+                        <div class="wc-row" style="gap:6px;">
+                            <button type="button" class="wc-btn wc-btn-sm" id="wc-diag-refresh-btn">刷新</button>
+                            <button type="button" class="wc-btn wc-btn-sm" id="wc-diag-copy-btn" ${diagEntries.length === 0 ? 'disabled' : ''}>一键复制脱敏诊断</button>
+                            <button type="button" class="wc-btn wc-btn-sm" id="wc-diag-clear-btn" ${diagEntries.length === 0 ? 'disabled' : ''}>清空</button>
+                        </div>
+                    </div>
+                    ${diagRowsHtml}
+                </div>
+            </details>
+        `;
+        diagSec.querySelector('#wc-diag-details')?.addEventListener('toggle', (e) => {
+            openDiagPanel = e.target.open;
+        });
+        diagSec.querySelector('#wc-diag-refresh-btn')?.addEventListener('click', () => {
+            openDiagPanel = true;
+            renderApi(container);
+        });
+        diagSec.querySelector('#wc-diag-clear-btn')?.addEventListener('click', () => {
+            clearRequestDiagnostics();
+            openDiagPanel = true;
+            showToast('已清空内存中的请求诊断');
+            renderApi(container);
+        });
+        diagSec.querySelector('#wc-diag-copy-btn')?.addEventListener('click', async () => {
+            const text = formatDiagnosticsForCopy(getRecentRequestDiagnostics());
+            try {
+                if (navigator?.clipboard?.writeText) {
+                    await navigator.clipboard.writeText(text);
+                } else {
+                    const ta = document.createElement('textarea');
+                    ta.value = text;
+                    ta.style.position = 'fixed';
+                    ta.style.opacity = '0';
+                    document.body.appendChild(ta);
+                    ta.select();
+                    document.execCommand('copy');
+                    ta.remove();
+                }
+                showToast('已复制脱敏诊断信息', 'ok');
+            } catch (err) {
+                showToast(`复制失败：${err.message}`, 'danger');
+            }
+        });
+        container.appendChild(diagSec);
     };
 }

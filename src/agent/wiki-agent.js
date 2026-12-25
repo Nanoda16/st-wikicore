@@ -4,7 +4,14 @@ import { normalizePageId } from '../engine/vault-manager.js';
 // 协议：统一使用 JSON 动作协议，每轮输出纯文本或 {"tool":"...","args":{...}}。
 // 权限分三档（settings.agent.permission）：readonly / ask / auto，所有写入走独立 commit 可回滚。
 
-import { parsePageMarkdown, serializePageMarkdown, isPageLocked, createGenericEntityTemplate, createCharacterTemplate } from '../engine/markdown-ast.js';
+import { parsePageMarkdown, serializePageMarkdown, isPageLocked } from '../engine/markdown-ast.js';
+import {
+    CREATE_PAGE_DIRS,
+    buildNewPageMarkdown,
+    findConflictingEntity,
+    normalizeEntryBullets,
+    validateNewPageInput
+} from '../ui/create-page-dialog.js';
 import { stripReasoningTags, unwrapCodeFence } from '../engine/llm-output.js';
 import { parseRawSliceFloors, extractRawFloorRange as extractRawFloorRangeBase } from '../engine/raw-slice.js';
 import { estimateTokens } from '../read-path/view-renderer.js';
@@ -19,29 +26,21 @@ export const AGENT_DEFAULT_CONTEXT_BUDGET = 32000;
 const TOOL_RESULT_BUDGET = 7000;
 const PAGE_READ_BUDGET = 7000;
 
-const CREATE_DIRS = new Map(Object.entries({
-    character: 'characters', location: 'locations', item: 'items', faction: 'factions', lore: 'lore'
-}));
+export { normalizeEntryBullets, findConflictingEntity };
 
-export function createConflict(files, title) {
+export function createConflict(files, title, aliases = []) {
     if (!files || typeof files !== 'object') return '未加载当前 Wiki，不能新建';
-    const key = normalizePageId(title.normalize('NFKC'));
-    for (const [path, md] of Object.entries(files)) {
-        if (!path.startsWith('wiki/') || !path.endsWith('.md')) continue;
-        if (typeof md !== 'string') return '词条未完整加载，不能核对重名';
-        const fm = parsePageMarkdown(md).frontmatter;
-        const names = [path, fm.title, ...(fm.aliases || [])];
-        if (names.some(n => n && normalizePageId(String(n).normalize('NFKC')) === key)) return `名称或别名已存在：${path}`;
-    }
-    return '';
+    const conflict = findConflictingEntity(files, title, aliases);
+    return conflict ? conflict.reason : '';
 }
 
 export const AGENT_OPENAI_TOOLS = Object.freeze([
     { type: 'function', function: {
-        name: 'create_page', description: '按用户明确要求创建新词条，不覆盖同名词条；事实须有原文依据。',
+        name: 'create_page', description: '按用户明确要求创建新词条，不覆盖同名词条或同别名词条；事实须有原文依据。',
         parameters: { type: 'object', properties: {
-            title: { type: 'string' }, category: { type: 'string', enum: [...CREATE_DIRS.keys()] },
-            summary: { type: 'string' }, body: { type: 'string', description: '可选的已核实正文' }
+            title: { type: 'string' }, category: { type: 'string', enum: [...CREATE_PAGE_DIRS.keys()] },
+            aliases: { type: 'string', description: '可选，多个别名用逗号或中文逗号分隔' },
+            summary: { type: 'string' }, body: { type: 'string', description: '可选的已核实正文，每行一条要点' }
         }, required: ['title','category','summary'] }
     } },
     {
@@ -342,26 +341,28 @@ return { ok: false, text: `未知工具：${tool}`};
 
 async _createPage(args) {
     if (this.deps.permission === 'readonly') return { ok:false, text:'只读权限不能新建词条' };
-    const { category, body = '' } = args || {};
-    const title = typeof args?.title === 'string' ? args.title.trim().normalize('NFKC') : '';
-    const summary = typeof args?.summary === 'string' ? args.summary.trim() : '';
-    if (!CREATE_DIRS.has(category) || !normalizePageId(title) || title.length > 100 || /[\\/:*?"<>|#\x00-\x1f]/u.test(title) || /^[._]|[.]$|\.md$|^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(title))
-        return { ok:false, text:'分类或标题无效；请输入词条名称而非路径' };
-    if (!summary || summary.length > 2000 || /[\r\n]/.test(summary) || typeof body !== 'string' || body.length > 20000)
-        return { ok:false, text:'需要单行摘要（最多 2000 字），正文最多 20000 字' };
-    const relPath = `wiki/${CREATE_DIRS.get(category)}/${title.replace(/\s+/g,'-')}.md`;
+    const validated = validateNewPageInput(args);
+    if (!validated.ok) return { ok:false, text:validated.error };
+    const { title, category, summary, aliases, body, normalizedBody, relPath } = validated.value;
     const vault = this.deps.getVaultId?.();
     if (this.deps.getVaultId && !vault) return {ok:false,text:'当前 Wiki 尚未加载，请先打开或编译 Wiki'};
     const files = await this._headFiles();
     if (vault !== this.deps.getVaultId?.()) return {ok:false,text:'当前 Wiki 已切换，请重新创建'};
-    const duplicate = createConflict(files, title) || this.pendingWrites.find(p => p.tool === 'create_page' && normalizePageId(p.pageTitle) === normalizePageId(title))?.preview;
+    const checkKeys = new Set([title, ...aliases].map((v) => normalizePageId(v.normalize('NFKC'))).filter(Boolean));
+    const pendingDup = this.pendingWrites.find((p) => {
+        if (p.tool !== 'create_page') return false;
+        const pNames = [p.pageTitle, ...(p.args?.aliases ? (Array.isArray(p.args.aliases) ? p.args.aliases : String(p.args.aliases).split(/[,，]/)) : [])];
+        return pNames.some((n) => checkKeys.has(normalizePageId(String(n || '').normalize('NFKC'))));
+    })?.preview;
+    const duplicate = createConflict(files, title, aliases) || pendingDup;
     if (duplicate) return { ok:false, text:`未创建：${duplicate}` };
-    const opts = { title, category, summary, firstFloor:0, updatedThrough:0 };
-    const newContent = category === 'character' ? createCharacterTemplate({...opts, coreSetting:body}) : createGenericEntityTemplate({...opts, body});
-    const preview = `新建「${title}」→ ${relPath}：${summary}`;
+    const newContent = buildNewPageMarkdown({ title, category, summary, aliases, normalizedBody });
+    const aliasHint = aliases.length ? `，别名：${aliases.join('、')}` : '';
+    const lineHint = normalizedBody ? `，初始条目 ${normalizedBody.split('\n').length} 条` : '';
+    const preview = `新建「${title}」→ ${relPath}：${summary}${aliasHint}${lineHint}`;
     if (this.deps.permission !== 'auto') {
         const id = `pw${++this._pendingSeq}`;
-        this.pendingWrites.push({id, vault, tool:'create_page', args:{title, category, summary, body}, pageTitle:title, relPath, newContent, preview});
+        this.pendingWrites.push({id, vault, tool:'create_page', args:{title, category, summary, aliases, body}, pageTitle:title, relPath, newContent, preview});
         return { ok:true, pending:id, text:`待确认：${preview}` };
     }
     await this.deps.saveFiles({[relPath]:newContent}, preview, [title]);
@@ -548,7 +549,7 @@ if (idx < 0) return { ok: false, text: '这条待确认修改已不存在'};
 const [pending] = this.pendingWrites.splice(idx, 1);
 const headFiles = await this._headFiles();
 if (pending.tool === 'create_page') {
-    const conflict = pending.vault !== this.deps.getVaultId?.() ? '当前 Wiki 已切换，未创建' : createConflict(headFiles, pending.pageTitle);
+    const conflict = pending.vault !== this.deps.getVaultId?.() ? '当前 Wiki 已切换，未创建' : createConflict(headFiles, pending.pageTitle, pending.args?.aliases);
     if (conflict || this.deps.permission === 'readonly') return {ok:false,text:conflict || '只读权限不能创建'};
     await this.deps.saveFiles({[pending.relPath]:pending.newContent}, pending.preview, [pending.pageTitle]);
     return {ok:true,text:`已创建：${pending.preview}`};
@@ -580,7 +581,7 @@ let okCount = 0;
 const created = [];
 for (const pending of items) {
 if (pending.tool === 'create_page') {
-    const conflict = pending.vault !== this.deps.getVaultId?.() ? '当前 Wiki 已切换，未创建' : createConflict(headFiles && working, pending.pageTitle);
+    const conflict = pending.vault !== this.deps.getVaultId?.() ? '当前 Wiki 已切换，未创建' : createConflict(headFiles && working, pending.pageTitle, pending.args?.aliases);
     if (conflict || this.deps.permission === 'readonly') { results.push({ok:false,text:conflict || '只读权限不能创建'}); continue; }
     created.push(pending.pageTitle);
 }

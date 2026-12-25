@@ -15,6 +15,8 @@ import {
 } from '../agent/wiki-agent.js';
 import { esc } from './dom-utils.js';
 import { showToast } from './workspace-dialog.js';
+import { openCreatePageDialog } from './create-page-dialog.js';
+import { normalizePageId } from '../engine/vault-manager.js';
 
 const PERMISSION_LABELS = {
     readonly: '只读核查',
@@ -317,7 +319,8 @@ export function createAgentTab(app) {
                     </div>
                     <div class="wc-agent-topbar-row">
                         <div class="wc-row" style="gap:6px;">
-                            <button type="button" class="wc-btn wc-btn-sm" data-agent="new-session" ${busy ? 'disabled' : ''}>新建</button>
+                            <button type="button" class="wc-btn wc-btn-sm" data-agent="new-session" ${busy ? 'disabled' : ''}>新会话</button>
+                            <button type="button" class="wc-btn wc-btn-sm" data-agent="create-page" ${busy ? 'disabled' : ''}>+ 新建词条</button>
                             <button type="button" class="wc-btn wc-btn-sm wc-btn-ghost" data-agent="delete-session" ${busy ? 'disabled' : ''}>删除</button>
                             <button type="button" class="wc-btn wc-btn-sm" data-agent="compact-ctx" ${(busy || compacting || !session?.messages?.length) ? 'disabled' : ''}>${compacting ? '压缩中…' : '压缩上下文'}</button>
                             <button type="button" class="wc-btn wc-btn-sm ${showSettings ? 'wc-btn-primary' : ''}" data-agent="toggle-settings">助手设置</button>
@@ -362,11 +365,6 @@ export function createAgentTab(app) {
                     ` : ''}
                 </div>
 
-                <details class="wc-agent-create"><summary>手动新建词条</summary>
-                    <form data-create-form><select aria-label="分类" name="category"><option value="character">人物</option><option value="location">地点</option><option value="item">物品</option><option value="faction">势力</option><option value="lore">设定</option></select>
-                    <input name="title" aria-label="标题" placeholder="词条名称" required maxlength="100"><input name="summary" aria-label="摘要" placeholder="单行摘要" required maxlength="2000">
-                    <textarea name="body" aria-label="正文" placeholder="已知细节（可选）" maxlength="20000"></textarea>
-                    <button type="submit" class="wc-btn" ${busy || permission === 'readonly' ? 'disabled' : ''}>新建词条</button></form></details>
                 <div class="wc-agent-chat" data-agent-chat>
                     ${renderChatTimeline(session)}
                 </div>
@@ -423,17 +421,17 @@ export function createAgentTab(app) {
         const rerender = () => paint(container);
         const q = (sel) => container.querySelector(sel);
 
-        q('[data-create-form]')?.addEventListener('submit', async e => {
-            e.preventDefault();
-            const form = e.currentTarget;
-            const btn = form.querySelector('button');
-            btn.disabled = true;
-            try {
-                const result = await tools.run('create_page', Object.fromEntries(new FormData(form)));
-                showToast(result.text);
-                if (result.ok) rerender();
-            } catch (err) { showToast(String(err?.message || err)); }
-            finally { btn.disabled = false; }
+        q('[data-agent="create-page"]')?.addEventListener('click', () => {
+            openCreatePageDialog(app, {
+                closeOnCreated: false,
+                onCreated: (res) => {
+                    showToast(res.text, 'ok');
+                },
+                onOpenExisting: (relPath, info) => {
+                    const pageId = info?.title || normalizePageId(relPath);
+                    app.workspace?.open?.('wiki', { pageId });
+                }
+            });
         });
         q('[data-agent="session-select"]')?.addEventListener('change', (e) => {
             currentId = e.target.value;

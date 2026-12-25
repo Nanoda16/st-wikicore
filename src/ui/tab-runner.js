@@ -12,7 +12,15 @@ import {
 } from '../migrate/cold-start.js';
 import { esc } from './dom-utils.js';
 import { showToast } from './workspace-dialog.js';
-import { describeProfileResult } from './profile-result.js';
+import {
+    clearProfileRunResult,
+    getProfileRunState,
+    runTrackedProfileRefresh,
+    stopProfileRun,
+    subscribeProfileRunState
+} from './profile-result.js';
+import { openProfileManagerDialog } from './profile-manager-dialog.js';
+import { resolveProfileSynthConfig } from '../write-path/vault-maintenance.js';
 import { createFloorSpace } from '../engine/floors.js';
 import { resolveAutoHideKeepFloors } from '../config/defaults.js';
 
@@ -35,8 +43,94 @@ export function createRunnerTab(app) {
     let renderSeq = 0;
     let arcStatusCache = { commitId: null, at: 0, status: null };
     let synthStatusCache = { commitId: null, at: 0, status: null };
+    let unsubProfileState = null;
+    let waitTickTimer = null;
+
+    function clearSideEffects() {
+        if (unsubProfileState) {
+            unsubProfileState();
+            unsubProfileState = null;
+        }
+        if (waitTickTimer) {
+            clearInterval(waitTickTimer);
+            waitTickTimer = null;
+        }
+    }
+
+    function updateProfileCardDOM(container, vaultId, { staleCount = 0, hasApi = false } = {}) {
+        const card = container.querySelector('[data-profile-maint-row]');
+        if (!card) return;
+        const st = getProfileRunState(vaultId);
+        const isQueueBusy = Boolean(app.jobQueue.getState?.().isRunning);
+        const staleBtn = card.querySelector('#wc-synth-stale-btn');
+        const stopBtn = card.querySelector('#wc-synth-stop-btn');
+        if (staleBtn) {
+            staleBtn.hidden = st.running;
+            staleBtn.disabled = (isQueueBusy && !st.running) || !staleCount || !hasApi || st.cooldownRemainingSec > 0;
+            staleBtn.textContent = st.cooldownRemainingSec > 0
+                ? `冷却中 ${st.cooldownRemainingSec}s`
+                : `刷新过时${staleCount ? ` (${staleCount})` : ''}`;
+        }
+        if (stopBtn) {
+            stopBtn.hidden = !st.running;
+        }
+        const bar = container.querySelector('[data-profile-status-bar]');
+        if (!bar) return;
+        const lr = st.lastResult;
+        if (!st.running && !lr && st.cooldownRemainingSec <= 0) {
+            bar.hidden = true;
+            bar.innerHTML = '';
+            return;
+        }
+        bar.hidden = false;
+        if (st.running) {
+            const prog = st.total > 0 ? `${st.completed}/${st.total}` : `${st.completed}`;
+            bar.innerHTML = `
+                <span class="wc-grow">正在刷新人物画像：${esc(prog)}${st.currentName ? ` · ${esc(st.currentName)}` : ''}</span>
+                <button type="button" class="wc-btn wc-btn-sm wc-btn-danger" data-action="profile-stop">停止</button>
+            `;
+            bar.querySelector('[data-action="profile-stop"]')?.addEventListener('click', () => {
+                stopProfileRun(vaultId, app.jobQueue);
+            });
+            return;
+        }
+        const cooldownText = st.cooldownRemainingSec > 0 ? `限流冷却剩余约 ${st.cooldownRemainingSec} 秒` : '';
+        const text = lr
+            ? `${lr.summary}${cooldownText && !lr.summary.includes('限流冷却') ? `；${cooldownText}` : ''}`
+            : cooldownText;
+        const retryCount = st.retryPaths.length;
+        bar.innerHTML = `
+            <span class="wc-grow">${esc(text)}</span>
+            <div class="wc-profile-actions">
+                ${retryCount > 0 ? `
+                    <button type="button" class="wc-btn wc-btn-sm wc-btn-primary" data-action="profile-retry" ${st.cooldownRemainingSec > 0 || !hasApi || isQueueBusy ? 'disabled' : ''}>
+                        ${st.cooldownRemainingSec > 0 ? `冷却 ${st.cooldownRemainingSec}s` : `一键重试 (${retryCount})`}
+                    </button>
+                ` : ''}
+                ${lr ? '<button type="button" class="wc-btn wc-btn-sm wc-btn-ghost" data-action="profile-clear-bar" aria-label="关闭状态条">×</button>' : ''}
+            </div>
+        `;
+        bar.querySelector('[data-action="profile-clear-bar"]')?.addEventListener('click', () => {
+            clearProfileRunResult(vaultId);
+        });
+        bar.querySelector('[data-action="profile-retry"]')?.addEventListener('click', async () => {
+            const targets = getProfileRunState(vaultId).retryPaths;
+            if (!targets.length) return;
+            synthStatusCache = { commitId: null, at: 0, status: null };
+            showLogPanel = true;
+            try {
+                await runTrackedProfileRefresh(app, { relPaths: targets, requestedCount: targets.length });
+                synthStatusCache = { commitId: null, at: 0, status: null };
+                renderRunner(container);
+            } catch (err) {
+                showToast(`重试失败：${err?.message || err}`, 'warn');
+                updateProfileCardDOM(container, vaultId, { staleCount, hasApi });
+            }
+        });
+    }
 
     async function renderRunner(container) {
+        clearSideEffects();
         const mySeq = ++renderSeq;
         const settings = app.settingsStore.get();
         const head = await app.vcs.getHeadCommit();
@@ -51,24 +145,31 @@ export function createRunnerTab(app) {
         const hasApi = await app.settingsStore.hasConfiguredApi();
         if (mySeq !== renderSeq) return;
         const needsColdStart = !head && validFloors > 0;
+        const vaultId = app.vcs.activeVaultId || '';
+        const profileCfg = resolveProfileSynthConfig(settings);
 
-        // 预先并发拿齐整卷归档、人物画像与旧版归档页状态，全部 await 完成后再一次性原子挂载 DOM
+        // 预先并发拿齐整卷归档、人物画像、旧版归档页与积压诊断状态，全部 await 完成后再原子挂载 DOM
         let arcStatus = null;
         let synthStatus = null;
         let legacyArchiveCount = 0;
+        let backlogStatus = null;
         if (head) {
             const now = Date.now();
             const needArc = !(arcStatusCache.commitId === head.commitId && now - arcStatusCache.at < 60000 && arcStatusCache.status);
             const needSynth = !(synthStatusCache.commitId === head.commitId && now - synthStatusCache.at < 60000 && synthStatusCache.status);
-            const [arcRes, synthRes, legacyArcRes] = await Promise.all([
+            const [arcRes, synthRes, legacyArcRes, backlogRes] = await Promise.all([
                 needArc ? app.jobQueue.getArcStatus().catch(() => null) : Promise.resolve(arcStatusCache.status),
                 needSynth ? app.jobQueue.getProfileSynthesisStatus().catch(() => null) : Promise.resolve(synthStatusCache.status),
-                app.jobQueue.getLegacyArchiveStatus().catch(() => ({ count: 0 }))
+                app.jobQueue.getLegacyArchiveStatus().catch(() => ({ count: 0 })),
+                typeof app.jobQueue.getBacklogStatus === 'function'
+                    ? app.jobQueue.getBacklogStatus(messages).catch(() => null)
+                    : Promise.resolve(null)
             ]);
             if (mySeq !== renderSeq) return;
             arcStatus = arcRes;
             synthStatus = synthRes;
             legacyArchiveCount = Number(legacyArcRes?.count || 0);
+            backlogStatus = backlogRes;
             if (needArc && arcStatus) arcStatusCache = { commitId: head.commitId, at: now, status: arcStatus };
             if (needSynth && synthStatus) synthStatusCache = { commitId: head.commitId, at: now, status: synthStatus };
         }
@@ -172,9 +273,29 @@ export function createRunnerTab(app) {
                     <div class="wc-progress-fill" data-runner-progress style="width:${Math.max(4, qState.progress)}%"></div>
                 </div>
             ` : ''}
+            ${backlogStatus?.reason ? `
+                <div class="wc-backlog-note">
+                    <span class="wc-grow" data-backlog-reason>${esc(backlogStatus.reason)}</span>
+                    ${backlogStatus.needsCatchup && !qState.isRunning && hasApi ? '<button type="button" class="wc-btn wc-btn-sm wc-btn-primary" id="wc-catchup-now-btn">一键补编积压</button>' : ''}
+                </div>
+            ` : ''}
             ${!showLogPanel ? `<div class="wc-log-preview wc-mono" data-runner-lastlog>${esc(latestLogLine)}</div>` : ''}
             <div class="wc-log-box" data-runner-logbox aria-live="polite" ${showLogPanel ? '' : 'hidden'}>${esc(qState.logs.join('\n') || '等待任务日志…')}</div>
         `;
+        activitySec.querySelector('#wc-catchup-now-btn')?.addEventListener('click', async () => {
+            try {
+                showLogPanel = true;
+                const res = await app.jobQueue.triggerCatchupNow(app.getMessages());
+                if (!res?.triggered) {
+                    showToast(res?.reason || '暂无可补编楼层', 'warn');
+                } else {
+                    showToast(`已加入补编 F${res.startFloor}–F${res.endFloor}`);
+                }
+            } catch (err) {
+                showToast(`补编失败：${err?.message || err}`, 'warn');
+            }
+            renderRunner(container);
+        });
         activitySec.querySelector('#wc-toggle-log-btn').addEventListener('click', () => {
             showLogPanel = !showLogPanel;
             renderRunner(container);
@@ -319,6 +440,9 @@ export function createRunnerTab(app) {
                         ${[0, 2, 4, 6, 8].map((n) => `<button type="button" class="wc-ref-chip${hideKeepFloors === n ? ' is-active' : ''}" data-hide-keep-ref="${n}">${n} 楼</button>`).join('')}
                     </div>
                 </div>
+                <div class="wc-muted" style="font-size:12px;line-height:1.5;">
+                    自动隐藏折叠酒馆历史旧楼不删 Wiki；原文窗口决定主模型聊天正文长度；Wiki 召回预算独立控制百科注入量。
+                </div>
             </div>
             <details class="wc-disclosure" id="wc-adv-details" ${showAdvanced ? 'open' : ''}>
                 <summary>高级调度参数、后台静默维护与冷启动</summary>
@@ -347,8 +471,8 @@ export function createRunnerTab(app) {
                             <span>满卷时后台静默执行整卷归档与宏观伏笔清理</span>
                         </label>
                         <label class="wc-check-row" style="min-height:34px;">
-                            <input type="checkbox" id="wc-auto-profile-synth" ${settings.runner.autoProfileSynthesis ? 'checked' : ''} />
-                            <span>人物关系或状态过时时后台静默综合刷新画像</span>
+                            <input type="checkbox" id="wc-auto-profile-synth" ${profileCfg.autoEnabled ? 'checked' : ''} />
+                            <span>队列完全排空后低频自动补刷过时画像（详细限速在「名单与策略」调整）</span>
                         </label>
                     </div>
                     <div class="wc-row" style="justify-content:space-between;">
@@ -458,8 +582,20 @@ export function createRunnerTab(app) {
             showToast(e.target.checked ? '已开启：满卷时后台静默整卷归档' : '已关闭：整卷归档改为手动触发');
         });
         compileSection.querySelector('#wc-auto-profile-synth')?.addEventListener('change', async (e) => {
-            await app.settingsStore.setPath('runner.autoProfileSynthesis', e.target.checked);
-            showToast(e.target.checked ? '已开启：角色过时时后台静默刷新画像' : '已关闭：人物画像改为手动刷新');
+            const enabled = e.target.checked;
+            const nextCfg = { ...resolveProfileSynthConfig(app.settingsStore.get()), autoEnabled: enabled };
+            if (typeof app.settingsStore.update === 'function') {
+                await app.settingsStore.update((draft) => {
+                    if (!draft.runner || typeof draft.runner !== 'object') draft.runner = {};
+                    draft.runner.profileSynth = nextCfg;
+                    draft.runner.autoProfileSynthesis = enabled;
+                    return draft;
+                });
+            } else {
+                await app.settingsStore.setPath('runner.profileSynth', nextCfg);
+                await app.settingsStore.setPath('runner.autoProfileSynthesis', enabled);
+            }
+            showToast(enabled ? '已开启：队列排空后按策略低频自动补刷画像' : '已关闭：人物画像改为手动刷新');
         });
         compileSection.querySelector('#wc-auto-hide-compiled').addEventListener('change', async (e) => {
             await app.settingsStore.setPath('runner.autoHideCompiledFloors', e.target.checked);
@@ -514,6 +650,8 @@ export function createRunnerTab(app) {
         // 4. 主卡 ②：知识库定期维护（人物画像综合刷新 + 整卷归档合并进一张紧凑 1px 分割清单）
         const staleCount = synthStatus?.staleCount || 0;
         const candCount = synthStatus?.totalCandidates || 0;
+        const filteredCount = synthStatus?.filteredCount || 0;
+        const listModeLabel = synthStatus?.profileLists?.mode === 'whitelist' ? '白名单模式' : '黑名单模式';
         const staleNames = (synthStatus?.candidates || [])
             .filter((c) => c.isStale)
             .slice(0, 4)
@@ -522,10 +660,12 @@ export function createRunnerTab(app) {
         const synthSummary = !head
             ? '未建库'
             : candCount === 0
-                ? '暂无活跃角色（积累 ≥4 条事实后可刷新）'
+                ? (filteredCount > 0 ? `${listModeLabel}已过滤 ${filteredCount} 人，当前无待刷新角色` : `暂无活跃角色（积累 ≥${profileCfg.minFacts} 条事实后可刷新）`)
                 : staleCount > 0
-                    ? `${candCount} 名活跃角色中有 ${staleCount} 人需更新（${staleNames}${staleCount > 4 ? ' 等' : ''}）`
-                    : `${candCount} 名活跃角色画像均已同步最新进度`;
+                    ? `${candCount} 名活跃角色中有 ${staleCount} 人需更新（${staleNames}${staleCount > 4 ? ' 等' : ''}）${filteredCount ? ` · ${listModeLabel}跳过 ${filteredCount} 人` : ''}`
+                    : `${candCount} 名活跃角色画像均已同步${filteredCount ? ` · ${listModeLabel}跳过 ${filteredCount} 人` : ''}`;
+        const profileRunSnap = getProfileRunState(vaultId);
+        const batchCapNote = profileCfg.maxManualBatch > 0 ? Math.min(staleCount, profileCfg.maxManualBatch) : staleCount;
 
         const arcReady = arcStatus?.readyGroups?.length || 0;
         const arcTotal = arcStatus?.totalEpisodes || 0;
@@ -546,7 +686,7 @@ export function createRunnerTab(app) {
                 <span class="wc-muted">均走独立版本提交，可随时回滚</span>
             </div>
             <div class="wc-maint-list">
-                <div class="wc-maint-row">
+                <div class="wc-maint-row" data-profile-maint-row>
                     <div class="wc-maint-info">
                         <div class="wc-row" style="gap:8px;">
                             <strong>人物画像综合刷新</strong>
@@ -554,16 +694,13 @@ export function createRunnerTab(app) {
                         </div>
                         <div class="wc-muted">${esc(synthSummary)}</div>
                     </div>
-                    <div class="wc-row">
-                        <button type="button" class="wc-btn wc-btn-primary wc-btn-sm" id="wc-synth-stale-btn" ${qState.isRunning || !staleCount || !hasApi ? 'disabled' : ''}>刷新过时${staleCount ? ` (${Math.min(staleCount, 15)})` : ''}</button>
-                        <button type="button" class="wc-btn wc-btn-sm" id="wc-synth-all-btn" ${qState.isRunning || !candCount || !hasApi ? 'disabled' : ''}>刷新前 15 人</button>
+                    <div class="wc-profile-actions">
+                        <button type="button" class="wc-btn wc-btn-primary wc-btn-sm" id="wc-synth-stale-btn" ${profileRunSnap.running ? 'hidden' : ''} ${(qState.isRunning && !profileRunSnap.running) || !staleCount || !hasApi || profileRunSnap.cooldownRemainingSec > 0 ? 'disabled' : ''}>${profileRunSnap.cooldownRemainingSec > 0 ? `冷却中 ${profileRunSnap.cooldownRemainingSec}s` : `刷新过时${batchCapNote ? ` (${batchCapNote})` : ''}`}</button>
+                        <button type="button" class="wc-btn wc-btn-danger wc-btn-sm" id="wc-synth-stop-btn" ${profileRunSnap.running ? '' : 'hidden'}>停止</button>
+                        <button type="button" class="wc-btn wc-btn-sm" id="wc-synth-manage-btn" ${!head ? 'disabled' : ''}>名单与策略</button>
                     </div>
                 </div>
-                <details class="wc-maint-info"><summary>按角色选择刷新</summary>
-                    <p class="wc-muted">每人一次综合任务，串行、任务起始间隔至少 2 秒；每批最多 15 人。开启自动刷新后，编译队列完成时仅检查过时角色，每次最多 2 人。失败查看运行日志，限流后至少等待 60 秒。</p>
-                    ${(synthStatus?.candidates || []).map(c => `<label style="display:block"><input type="checkbox" data-synth-path="${esc(c.relPath)}"> ${esc(c.title)}</label>`).join('')}
-                    <button type="button" class="wc-btn" id="wc-synth-selected" ${qState.isRunning || !candCount || !hasApi ? 'disabled' : ''}>刷新勾选角色</button>
-                </details>
+                <div class="wc-profile-status-bar" data-profile-status-bar hidden></div>
                 <div class="wc-maint-row">
                     <div class="wc-maint-info">
                         <div class="wc-row" style="gap:8px;">
@@ -606,31 +743,41 @@ export function createRunnerTab(app) {
             </div>
         `;
 
-        const triggerSynth = async (onlyStale, selected = null) => {
+        maintSection.querySelector('#wc-synth-stale-btn')?.addEventListener('click', async () => {
             const st = await app.jobQueue.getProfileSynthesisStatus();
-            const list = onlyStale ? st.candidates.filter((c) => c.isStale) : st.candidates;
-            const picked = selected ? list.filter(c => selected.has(c.relPath)) : list.slice(0, 15);
-            if (picked.length > 15) { showToast('请每批最多选择 15 人'); return; }
-            if (!picked.length) { showToast('当前没有需要刷新的人物画像'); return; }
-            const names = picked.map((c) => c.title).join('、');
-            if (!window.confirm(`将为以下 ${picked.length} 名角色刷新「核心设定 / 当前状态 / 人际关系 / 未兑现约定」（调用副模型 ${picked.length} 次）：\n${names}\n\n原始事实一条不删，可去时光机回滚。确定开始？`)) return;
+            const cfgNow = resolveProfileSynthConfig(app.settingsStore.get());
+            const staleList = st.candidates.filter((c) => c.isStale);
+            const picked = cfgNow.maxManualBatch > 0 ? staleList.slice(0, cfgNow.maxManualBatch) : staleList;
+            if (!picked.length) {
+                showToast('当前没有需要刷新的过时人物画像');
+                return;
+            }
+            const names = picked.slice(0, 8).map((c) => c.title).join('、') + (picked.length > 8 ? ` 等 ${picked.length} 人` : '');
+            if (!window.confirm(`将为以下 ${picked.length} 名角色刷新综合画像（并发 ${cfgNow.concurrency}，起始间隔 ${cfgNow.requestIntervalSec}s）：\n${names}\n\n原始事实一条不删，可去时光机回滚。确定开始？`)) return;
             synthStatusCache = { commitId: null, at: 0, status: null };
             showLogPanel = true;
             try {
-                const result = await app.jobQueue.runProfileSynthesisPass({
-                    relPaths: picked.map((c) => c.relPath)
+                await runTrackedProfileRefresh(app, {
+                    relPaths: picked.map((c) => c.relPath),
+                    requestedCount: picked.length
                 });
                 synthStatusCache = { commitId: null, at: 0, status: null };
-                showToast(describeProfileResult(result, picked.length));
             } catch (err) {
-                showToast(`画像刷新失败：${err?.message || err}`);
+                showToast(`画像刷新未完成：${err?.message || err}`, 'warn');
             }
             renderRunner(container);
-        };
-        maintSection.querySelector('#wc-synth-selected').addEventListener('click', () => triggerSynth(false,
-            new Set([...maintSection.querySelectorAll('[data-synth-path]:checked')].map(el => el.dataset.synthPath))));
-        maintSection.querySelector('#wc-synth-stale-btn').addEventListener('click', () => triggerSynth(true));
-        maintSection.querySelector('#wc-synth-all-btn').addEventListener('click', () => triggerSynth(false));
+        });
+        maintSection.querySelector('#wc-synth-stop-btn')?.addEventListener('click', () => {
+            stopProfileRun(vaultId, app.jobQueue);
+        });
+        maintSection.querySelector('#wc-synth-manage-btn')?.addEventListener('click', () => {
+            openProfileManagerDialog(app, {
+                onDone: () => {
+                    synthStatusCache = { commitId: null, at: 0, status: null };
+                    renderRunner(container);
+                }
+            });
+        });
         maintSection.querySelector('#wc-arc-btn').addEventListener('click', async () => {
             const status = await app.jobQueue.getArcStatus();
             if (!status.readyGroups.length) { showToast('暂无满一卷的幕摘要'); return; }
@@ -693,6 +840,34 @@ export function createRunnerTab(app) {
         if (mySeq !== renderSeq) return;
         container.replaceChildren(frag);
 
+        // 挂载画像刷新常驻状态条与跨页签实时订阅
+        updateProfileCardDOM(container, vaultId, { staleCount: batchCapNote, hasApi });
+        unsubProfileState = subscribeProfileRunState(vaultId, () => {
+            if (!container.isConnected) {
+                clearSideEffects();
+                return;
+            }
+            updateProfileCardDOM(container, vaultId, { staleCount: batchCapNote, hasApi });
+        });
+
+        // 正在等待副模型响应时，每秒刷新等待秒数，避免用户误判卡死
+        if (qState.activeApiMeta) {
+            waitTickTimer = setInterval(() => {
+                if (!container.isConnected) {
+                    clearSideEffects();
+                    return;
+                }
+                const metaNow = app.jobQueue.getState().activeApiMeta;
+                const reasonEl = container.querySelector('[data-backlog-reason]');
+                if (metaNow && reasonEl) {
+                    reasonEl.textContent = `正在等待副模型响应（已等待 ${metaNow.waitingSeconds} 秒，接口：${metaNow.profileName}${metaNow.model ? ` / ${metaNow.model}` : ''}）。`;
+                } else if (!metaNow && waitTickTimer) {
+                    clearInterval(waitTickTimer);
+                    waitTickTimer = null;
+                }
+            }, 1000);
+        }
+
         // 初始渲染后把展开的日志框滚到底部
         const logBox = container.querySelector('[data-runner-logbox]');
         if (logBox && !logBox.hidden) {
@@ -727,6 +902,11 @@ export function createRunnerTab(app) {
         const statusVal = container.querySelector('[data-runner-status]');
         if (statusVal && ev?.isRunning) {
             statusVal.textContent = `${ev.progress ?? 0}%`;
+        }
+        const reasonEl = container.querySelector('[data-backlog-reason]');
+        if (reasonEl && ev?.activeApiMeta) {
+            const m = ev.activeApiMeta;
+            reasonEl.textContent = `正在等待副模型响应（已等待 ${m.waitingSeconds} 秒，接口：${m.profileName}${m.model ? ` / ${m.model}` : ''}）。`;
         }
     };
 

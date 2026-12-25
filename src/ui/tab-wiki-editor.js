@@ -24,8 +24,19 @@ import { commitVaultTransaction } from '../write-path/vault-transaction.js';
 import { mergeEntityPages, renameEntityPage, revealSecretInPage } from '../write-path/merger.js';
 import { esc } from './dom-utils.js';
 import { showToast } from './workspace-dialog.js';
-import { WikiAgentTools } from '../agent/wiki-agent.js';
-import { describeProfileResult } from './profile-result.js';
+import { CREATE_PAGE_DIRS, createManualPage, openCreatePageDialog } from './create-page-dialog.js';
+import {
+    openProfileManagerDialog,
+    readProfileListsFromApp,
+    toggleCharacterProfileListState
+} from './profile-manager-dialog.js';
+import {
+    describeProfileResult,
+    getProfileRunState,
+    runTrackedProfileRefresh,
+    stopProfileRun,
+    subscribeProfileRunState
+} from './profile-result.js';
 
 /** 楼号查询（并非特定历史 cite 路径）：先映射逻辑楼号，再确认当前聊天中的选中版本。 */
 export async function readWikiFloorSource(app, floorNum) {
@@ -46,51 +57,10 @@ export async function readWikiFloorSource(app, floorNum) {
     return {entry:null,reason:loc.kind==='out_of_range'&&msgs.length ? `第 F${floorNum} 楼超出当前聊天范围。` : resolved.reason};
 }
 
-/** 编辑器和维护助手共用 create_page 校验；从点击时展示的 HEAD 写入，绝不覆盖并发编译。 */
+/** 编辑器和维护助手共用新建校验与落盘逻辑；从点击时展示的 HEAD 直接写入，绝不走 AI ask 审批或覆盖并发编译。 */
 export async function createWikiEditorPage(app, displayedHead, args) {
-    const { vcs } = app;
-    const expectedHeadId = displayedHead?.commitId;
-    const expectedVaultId = displayedHead?.vaultId;
-    const isCurrent = () => Boolean(expectedHeadId && expectedVaultId &&
-        vcs.activeHeadCommitId === expectedHeadId && vcs.activeVaultId === expectedVaultId);
-    const assertCurrent = () => {
-        if (!isCurrent()) throw new Error('当前 Wiki 尚未加载、版本或聊天已变化，请刷新后重试');
-    };
-    assertCurrent();
-    const files = await vcs.readTreeFiles(displayedHead.tree);
-    assertCurrent();
-    let relPath;
-    const creator = new WikiAgentTools({
-        permission: 'auto',
-        getVaultId: () => vcs.activeVaultId,
-        getHeadFiles: async () => files,
-        saveFiles: async (partial, summary) => {
-            assertCurrent();
-            const nextFiles = {...files, ...partial};
-            relPath = Object.keys(partial)[0];
-            if (typeof app.commitFilesMutation === 'function') {
-                await app.commitFilesMutation({
-                    prevFiles: files, filesMap: nextFiles, summary, source: 'manual-edit',
-                    expectedHeadId, expectedVaultId
-                });
-            } else {
-                const tx = await commitVaultTransaction({
-                    vcs, baseHead: displayedHead, baseFiles: files, nextFiles,
-                    onHeadConflict: 'throw', isContextValid: () => vcs.activeVaultId === expectedVaultId,
-                    reconcileLedger: {enabled:true, removedPromiseMode:'delete', currentFloor: Number(displayedHead.compiledThrough || 0), onCorrupt:'preserve'},
-                    commitMeta: {vaultId:expectedVaultId, parentId:expectedHeadId,
-                        floorRange:displayedHead.floorRange || [0,0], compiledThrough:displayedHead.compiledThrough || 0, source:'manual-edit', summary},
-                    afterCommit: {
-                        onPersisted: async commit => app.persistMetadataPointer(vcs.buildMetadataPointer(commit)),
-                        onEvent: () => app.syncStatus()
-                    }
-                });
-                if (!tx.committed) throw new Error('Wiki 已变化，未创建；请刷新后重试');
-            }
-        }
-    });
-    const result = await creator.run('create_page', args);
-    return {...result, relPath: result.ok ? relPath : undefined};
+    const result = await createManualPage(app, args, { expectedHead: displayedHead });
+    return { ...result, relPath: result.ok ? result.relPath : undefined };
 }
 
 const LOCK_SVG = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="3.5" y="7" width="9" height="6.5" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg>`;
@@ -206,6 +176,119 @@ export function createWikiEditorTab(app) {
     let floorDialog = null;
     let itemDialog = null;
     let floorShowRaw = false;
+    let profileUnsub = null;
+    let subscribedVaultId = null;
+    let cooldownTimer = null;
+
+    function clearCooldownTimer() {
+        if (cooldownTimer) {
+            clearTimeout(cooldownTimer);
+            cooldownTimer = null;
+        }
+    }
+
+    function teardownProfileSub() {
+        clearCooldownTimer();
+        if (typeof profileUnsub === 'function') {
+            try { profileUnsub(); } catch { /* ignore */ }
+            profileUnsub = null;
+        }
+        subscribedVaultId = null;
+    }
+
+    function buildProfileStatusHtml(vaultId) {
+        if (!vaultId) return '';
+        const st = getProfileRunState(vaultId);
+        if (st.running) {
+            const who = st.currentName || (Array.isArray(st.currentNames) ? st.currentNames.join('、') : '');
+            const progressText = `画像刷新中 ${st.completed || 0}/${st.total || 0}${who ? `：${who}` : ''}`;
+            return `
+                <span class="wc-profile-tag">${esc(progressText)}</span>
+                <div class="wc-profile-actions">
+                    <button type="button" class="wc-btn wc-btn-sm" data-wiki-profile-stop ${st.canStop === false ? 'disabled' : ''}>停止</button>
+                </div>
+            `;
+        }
+        const retryPaths = Array.isArray(st.retryPaths) ? st.retryPaths : [];
+        const cdSec = Math.max(0, Number(st.cooldownRemainingSec) || 0);
+        let text = '';
+        if (typeof st.lastResult === 'string') {
+            text = st.lastResult;
+        } else if (st.lastResult && typeof st.lastResult === 'object') {
+            text = st.lastResult.text || st.lastResult.summary || '';
+            if (!text && (st.lastResult.report || st.lastResult.failures || st.lastResult.switchedContext || st.lastResult.conflicted)) {
+                const req = Number(st.lastResult.requested || st.total || ((st.lastResult.report?.length || 0) + (st.lastResult.failures?.length || 0) + retryPaths.length));
+                text = describeProfileResult(st.lastResult, req);
+            }
+        }
+        if (cdSec > 0 && !/冷却/.test(text)) {
+            text = text ? `${text}；限流冷却剩余约 ${cdSec} 秒` : `画像刷新限流冷却中，剩余约 ${cdSec} 秒`;
+        }
+        if (!text && !retryPaths.length) return '';
+        return `
+            <span class="wc-muted" style="font-size:12px;line-height:1.45;word-break:break-word;">${esc(text || `待重试 ${retryPaths.length} 人`)}</span>
+            ${retryPaths.length > 0 && cdSec <= 0 ? `
+                <div class="wc-profile-actions">
+                    <button type="button" class="wc-btn wc-btn-sm" data-wiki-profile-retry>重试失败与未执行 (${retryPaths.length})</button>
+                </div>
+            ` : ''}
+        `;
+    }
+
+    function updateProfileStatusSlot(container, vaultId) {
+        const slot = container?.querySelector?.('[data-wiki-profile-status]');
+        const synthBtn = container?.querySelector?.('#wc-synth-profiles-btn');
+        const st = vaultId ? getProfileRunState(vaultId) : null;
+        if (synthBtn) synthBtn.disabled = Boolean(st?.running);
+        if (!slot) return;
+        const html = buildProfileStatusHtml(vaultId);
+        slot.innerHTML = html;
+        slot.hidden = !html;
+        slot.querySelector('[data-wiki-profile-stop]')?.addEventListener('click', () => {
+            stopProfileRun(vaultId, app.jobQueue);
+            showToast('正在停止人物画像刷新…');
+        });
+        slot.querySelector('[data-wiki-profile-retry]')?.addEventListener('click', async () => {
+            const cur = getProfileRunState(vaultId);
+            const paths = Array.isArray(cur?.retryPaths) ? [...cur.retryPaths] : [];
+            if (!paths.length) return;
+            try {
+                const res = await runTrackedProfileRefresh(app, { relPaths: paths, requestedCount: paths.length });
+                showToast(describeProfileResult(res, paths.length));
+                renderWikiEditor(container);
+            } catch (err) {
+                showToast(`重试失败：${err?.message || err}`, 'warn');
+                updateProfileStatusSlot(container, vaultId);
+            }
+        });
+        clearCooldownTimer();
+        if (st && st.cooldownRemainingSec > 0 && container?.isConnected) {
+            cooldownTimer = setTimeout(() => {
+                if (!container?.isConnected) {
+                    teardownProfileSub();
+                    return;
+                }
+                updateProfileStatusSlot(container, vaultId);
+            }, 1000);
+        }
+    }
+
+    function ensureProfileSubscription(container, vaultId) {
+        if (!vaultId) {
+            teardownProfileSub();
+            return;
+        }
+        if (subscribedVaultId === vaultId && profileUnsub) return;
+        teardownProfileSub();
+        subscribedVaultId = vaultId;
+        profileUnsub = subscribeProfileRunState(vaultId, () => {
+            if (!container?.isConnected) {
+                teardownProfileSub();
+                return;
+            }
+            updateProfileStatusSlot(container, vaultId);
+        });
+    }
 
     function getScrollHost(container) {
         return container?.closest?.('.wc-body') || container?.parentElement || null;
@@ -689,17 +772,23 @@ export function createWikiEditorTab(app) {
         rootWrap.className = 'wc-wiki-shell';
         rootWrap.dataset.mobileView = (mobileView === 'detail' && selectedRelPath && !batchMode) ? 'detail' : 'list';
 
-        // 顶部分类筛选 + 实时搜索 + 新建词条
+        const currentVaultId = head?.vaultId || app.vcs.activeVaultId || '';
+        const profileStatusHtml = buildProfileStatusHtml(currentVaultId);
+        const profileRunning = Boolean(currentVaultId && getProfileRunState(currentVaultId)?.running);
+
+        // 顶部分类筛选 + 实时搜索 + 新建词条 + 画像刷新入口（与概览调度对齐）
         const topBar = document.createElement('div');
         topBar.className = 'wc-section wc-wiki-topbar';
         topBar.innerHTML = `
             <div class="wc-row">
                 <input class="wc-input wc-grow" type="search" id="wc-wiki-search" placeholder="检索词条 / 别名 / 剧情关键词（直连 wikicore.wasm）" value="${esc(searchQuery)}" />
-                <button type="button" class="wc-btn wc-btn-primary" id="wc-new-page-btn">新建词条</button>
+                <button type="button" class="wc-btn" id="wc-new-page-btn">+ 新建词条</button>
                 <button type="button" class="wc-btn" id="wc-batch-mode-btn" aria-pressed="${batchMode}">${batchMode ? '退出批量' : '批量管理'}</button>
-                <button type="button" class="wc-btn" id="wc-synth-profiles-btn">刷新画像</button>
+                <button type="button" class="wc-btn wc-btn-primary" id="wc-synth-profiles-btn" ${profileRunning ? 'disabled' : ''}>刷新过时</button>
+                <button type="button" class="wc-btn" id="wc-profile-manager-btn">名单与策略</button>
                 <button type="button" class="wc-btn wc-btn-danger" id="wc-wipe-btn">全量清理</button>
             </div>
+            <div class="wc-profile-status-bar" data-wiki-profile-status ${profileStatusHtml ? '' : 'hidden'}>${profileStatusHtml}</div>
             <div class="wc-chip-bar" role="group" aria-label="词条分类筛选">
                 ${CATEGORIES.map((c) => {
                     const cnt = catCounts[c.id] ?? 0;
@@ -720,33 +809,44 @@ export function createWikiEditorTab(app) {
                 renderWikiEditor(container);
             });
         });
-        topBar.querySelector('#wc-new-page-btn').addEventListener('click', async () => {
-            const name = window.prompt('输入新词条唯一正名（如：苏晚晴、青云峰）：');
-            if (!name || !name.trim()) return;
-            const cat = window.prompt('分类（character / location / faction / item / lore）：', 'character');
-            if (cat === null) return;
-            try {
-                const result = await createWikiEditorPage(app, head, {
-                    title: name, category: cat.trim(), summary: cat.trim() === 'character' ? '手动创建角色档案' : '手动创建词条'
-                });
-                showToast(result.text, result.ok ? 'ok' : 'danger');
-                if (result.ok && app.vcs.activeVaultId === head.vaultId) openDetailPage(container, result.relPath);
-            } catch (err) { showToast(String(err?.message || err), 'danger'); }
+        topBar.querySelector('#wc-new-page-btn').addEventListener('click', () => {
+            const initialCategory = CREATE_PAGE_DIRS.has(activeCategory) ? activeCategory : 'character';
+            openCreatePageDialog(app, {
+                initialCategory,
+                expectedHead: head,
+                closeOnCreated: true,
+                onCreated: (res) => {
+                    showToast(res.text, 'ok');
+                    if (app.vcs.activeVaultId === res.vaultId) openDetailPage(container, res.relPath);
+                },
+                onOpenExisting: (relPath) => {
+                    openDetailPage(container, relPath, { pushHistory: true });
+                }
+            });
         });
         topBar.querySelector('#wc-synth-profiles-btn').addEventListener('click', async () => {
             try {
                 const st = await app.jobQueue.getProfileSynthesisStatus();
-                const targets = (st.staleCount > 0 ? st.candidates.filter((c) => c.isStale) : st.candidates).slice(0, 15);
-                if (!targets.length) { showToast('当前没有需要刷新的人物画像'); return; }
-                const names = targets.map((c) => c.title).join('、');
-                if (!window.confirm(`将综合刷新以下 ${targets.length} 名人物的「核心设定 / 当前状态 / 人际关系 / 未兑现约定」：\n${names}\n\n原始事实一条不删，结果可去时光机一键回滚。继续吗？`)) return;
-                showToast(`正在综合刷新 ${targets.length} 名人物画像…`);
-                const result = await app.jobQueue.runProfileSynthesisPass({ relPaths: targets.map((c) => c.relPath) });
-                showToast(describeProfileResult(result, targets.length));
+                const staleCandidates = (st?.candidates || []).filter((c) => c.isStale);
+                if (!staleCandidates.length) {
+                    showToast('当前没有需要刷新的过时人物画像');
+                    return;
+                }
+                const names = staleCandidates.slice(0, 12).map((c) => c.title).join('、')
+                    + (staleCandidates.length > 12 ? ` 等 ${staleCandidates.length} 人` : '');
+                if (!window.confirm(`将按当前名单与策略综合刷新过时人物画像，候选 ${staleCandidates.length} 人：\n${names}\n\n原始事实一条不删，结果可去时光机一键回滚。继续吗？`)) return;
+                const result = await runTrackedProfileRefresh(app, { onlyStale: true });
+                showToast(describeProfileResult(result, Number(result?.requested ?? staleCandidates.length)));
                 renderWikiEditor(container);
             } catch (err) {
-                showToast(`刷新人物画像失败：${err?.message || err}`);
+                showToast(`刷新人物画像失败：${err?.message || err}`, 'warn');
+                updateProfileStatusSlot(container, app.vcs.activeVaultId);
             }
+        });
+        topBar.querySelector('#wc-profile-manager-btn').addEventListener('click', () => {
+            openProfileManagerDialog(app, {
+                onDone: () => renderWikiEditor(container)
+            });
         });
         topBar.querySelector('#wc-batch-mode-btn').addEventListener('click', () => {
             batchMode = !batchMode;
@@ -872,6 +972,8 @@ export function createWikiEditorTab(app) {
             layout.appendChild(pane);
             rootWrap.appendChild(layout);
             container.appendChild(rootWrap);
+            ensureProfileSubscription(container, currentVaultId);
+            updateProfileStatusSlot(container, currentVaultId);
             return;
         }
 
@@ -882,6 +984,25 @@ export function createWikiEditorTab(app) {
         const isCharPage = Boolean(parsed && parsed.frontmatter.category === 'character' && !selectedRelPath.endsWith('-archive.md'));
         const pageMeta = !isRawFile && main ? main.getPage(normalizePageId(selectedRelPath)) : null;
         const curPageTitle = parsed ? (parsed.frontmatter.title || selectedRelPath) : selectedRelPath;
+        let profileListMode = 'blacklist';
+        let charInProfileList = false;
+        let charSkippedByProfileList = false;
+        if (isCharPage) {
+            let lists = { mode: 'blacklist', blacklist: [], whitelist: [] };
+            try {
+                const loaded = await readProfileListsFromApp(app);
+                if (mySeq !== renderSeq) return;
+                if (loaded && typeof loaded === 'object') lists = loaded;
+            } catch { /* fallback default blacklist */ }
+            profileListMode = lists.mode === 'whitelist' ? 'whitelist' : 'blacklist';
+            const activeNames = profileListMode === 'whitelist' ? (lists.whitelist || []) : (lists.blacklist || []);
+            const charNorm = normalizePageId(curPageTitle);
+            charInProfileList = activeNames.some((n) => String(n || '').trim() === curPageTitle || (charNorm && normalizePageId(n) === charNorm));
+            charSkippedByProfileList = profileListMode === 'whitelist' ? !charInProfileList : charInProfileList;
+        }
+        const profileListToggleLabel = profileListMode === 'whitelist'
+            ? (charInProfileList ? '已在白名单' : '加入白名单')
+            : (charInProfileList ? '已跳过画像刷新' : '跳过画像刷新');
 
         // 窄屏吸顶返回导航栏 + 桌面端双链返回条
         const detailNav = document.createElement('div');
@@ -928,7 +1049,10 @@ export function createWikiEditorTab(app) {
                         <button type="button" class="wc-seg-btn" data-edmode="source" aria-pressed="${editorMode === 'source'}">源码</button>
                         <button type="button" class="wc-seg-btn" data-edmode="preview" aria-pressed="${editorMode === 'preview'}">预览</button>
                     </div>
-                    ${isCharPage ? `<button type="button" class="wc-btn wc-btn-sm" id="wc-synth-one-btn" ${pageLocked ? 'disabled' : ''}>刷新此人画像</button>` : ''}
+                    ${isCharPage ? `
+                        <button type="button" class="wc-btn wc-btn-sm ${charInProfileList ? 'wc-btn-primary' : ''}" id="wc-profile-list-toggle-btn" aria-pressed="${charInProfileList}">${esc(profileListToggleLabel)}</button>
+                        <button type="button" class="wc-btn wc-btn-sm" id="wc-synth-one-btn" ${pageLocked ? 'disabled' : ''}>刷新此人画像</button>
+                    ` : ''}
                     <button type="button" class="wc-btn wc-btn-sm ${pageLocked ? 'wc-btn-primary' : ''}" id="wc-page-lock-btn" aria-pressed="${pageLocked}">
                         ${pageLocked ? LOCK_SVG : UNLOCK_SVG}
                         <span>${pageLocked ? '整页已锁' : '锁定整页'}</span>
@@ -944,19 +1068,44 @@ export function createWikiEditorTab(app) {
                     renderWikiEditor(container);
                 });
             });
+            const profileListToggleBtn = toolbar.querySelector('#wc-profile-list-toggle-btn');
+            if (profileListToggleBtn) {
+                profileListToggleBtn.addEventListener('click', async () => {
+                    const who = parsed?.frontmatter?.title || selectedRelPath;
+                    profileListToggleBtn.disabled = true;
+                    try {
+                        const res = await toggleCharacterProfileListState(app, who);
+                        if (res?.mode === 'whitelist') {
+                            showToast(res.inList ? `已将「${who}」加入白名单` : `已将「${who}」移出白名单`, 'ok');
+                        } else {
+                            showToast(res?.inList ? `已将「${who}」设为跳过画像刷新` : `已恢复「${who}」参与画像刷新`, 'ok');
+                        }
+                        renderWikiEditor(container);
+                    } catch (err) {
+                        showToast(`更新名单失败：${err?.message || err}`, 'danger');
+                        profileListToggleBtn.disabled = false;
+                    }
+                });
+            }
             const synthOneBtn = toolbar.querySelector('#wc-synth-one-btn');
             if (synthOneBtn) {
                 synthOneBtn.addEventListener('click', async () => {
                     const who = parsed?.frontmatter?.title || selectedRelPath;
-                    if (!window.confirm(`根据全量已知事实（含归档）与双向关系，重新综合刷新「${who}」的「核心设定 / 当前状态 / 人际关系 / 未兑现约定」？\n\n原始事实一条不删，可随时在时光机回滚。`)) return;
+                    if (charSkippedByProfileList) {
+                        showToast(profileListMode === 'whitelist'
+                            ? `「${who}」不在白名单中，请先点击「加入白名单」`
+                            : `「${who}」已设为跳过画像刷新，请先解除跳过`, 'warn');
+                        return;
+                    }
+                    if (!window.confirm(`根据全量已知事实与双向关系，重新综合刷新「${who}」的「核心设定 / 当前状态 / 人际关系 / 未兑现约定」？\n\n原始事实一条不删，可随时在时光机回滚。`)) return;
                     synthOneBtn.disabled = true;
                     synthOneBtn.textContent = '刷新中…';
                     try {
-                        const result = await app.jobQueue.runProfileSynthesisPass({ relPaths: [selectedRelPath] });
+                        const result = await runTrackedProfileRefresh(app, { relPaths: [selectedRelPath], requestedCount: 1 });
                         showToast(describeProfileResult(result, 1));
                         renderWikiEditor(container);
                     } catch (err) {
-                        showToast(`刷新失败：${err?.message || err}`);
+                        showToast(`刷新失败：${err?.message || err}`, 'warn');
                         synthOneBtn.disabled = false;
                         synthOneBtn.textContent = '刷新此人画像';
                     }
@@ -995,6 +1144,8 @@ export function createWikiEditorTab(app) {
             layout.appendChild(pane);
             rootWrap.appendChild(layout);
             container.appendChild(rootWrap);
+            ensureProfileSubscription(container, currentVaultId);
+            updateProfileStatusSlot(container, currentVaultId);
             return;
         }
 
@@ -1353,6 +1504,8 @@ export function createWikiEditorTab(app) {
         layout.appendChild(pane);
         rootWrap.appendChild(layout);
         container.appendChild(rootWrap);
+        ensureProfileSubscription(container, currentVaultId);
+        updateProfileStatusSlot(container, currentVaultId);
 
         // 异步重绘完成后再恢复搜索框焦点与光标位置，彻底防止手机端和桌面端输入时频繁失焦
         if (hadSearchFocus) {

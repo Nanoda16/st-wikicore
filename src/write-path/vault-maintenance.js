@@ -444,36 +444,352 @@ export async function executeArcCompilationPass(queue, { episodesPerArc = null, 
     });
 }
 
-// ==================== 4. 人物画像综合刷新 ====================
+// ==================== 4. 人物画像综合刷新（策略配置 / 白黑名单 / 并发限速 / 429 熔断 / 分段提交） ====================
 
-export async function inspectProfileSynthesisStatus(queue, { minFacts = 4 } = {}) {
+export const PROFILE_LISTS_PATH = 'meta/profile-lists.json';
+
+export const DEFAULT_PROFILE_SYNTH_CONFIG = Object.freeze({
+    concurrency: 1,
+    requestIntervalSec: 2,
+    rateLimitCooldownSec: 60,
+    maxManualBatch: 15,
+    autoEnabled: false,
+    autoMaxPerDrain: 2,
+    minFacts: 4,
+    commitEvery: 5
+});
+
+function clampInt(raw, fallback, min, max) {
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, Math.floor(n)));
+}
+
+function clampFloat(raw, fallback, min, max) {
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, n));
+}
+
+function normalizeNameList(raw) {
+    if (!Array.isArray(raw)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const item of raw) {
+        const s = String(item || '').trim();
+        if (!s) continue;
+        const key = s.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(s);
+    }
+    return out;
+}
+
+/** 防御性解析人物画像策略配置，兼容缺少 profileSynth 字段的老存档与 autoProfileSynthesis 开关。 */
+export function resolveProfileSynthConfig(settings = null) {
+    const runner = settings?.runner || {};
+    const raw = runner.profileSynth && typeof runner.profileSynth === 'object' ? runner.profileSynth : {};
+    const autoEnabled = typeof raw.autoEnabled === 'boolean'
+        ? raw.autoEnabled
+        : Boolean(runner.autoProfileSynthesis);
+    return {
+        concurrency: clampInt(raw.concurrency, DEFAULT_PROFILE_SYNTH_CONFIG.concurrency, 1, 6),
+        requestIntervalSec: clampFloat(raw.requestIntervalSec, DEFAULT_PROFILE_SYNTH_CONFIG.requestIntervalSec, 0, 120),
+        rateLimitCooldownSec: clampFloat(raw.rateLimitCooldownSec, DEFAULT_PROFILE_SYNTH_CONFIG.rateLimitCooldownSec, 5, 600),
+        maxManualBatch: clampInt(raw.maxManualBatch, DEFAULT_PROFILE_SYNTH_CONFIG.maxManualBatch, 0, 500),
+        autoEnabled,
+        autoMaxPerDrain: clampInt(raw.autoMaxPerDrain, DEFAULT_PROFILE_SYNTH_CONFIG.autoMaxPerDrain, 1, 50),
+        minFacts: clampInt(raw.minFacts, DEFAULT_PROFILE_SYNTH_CONFIG.minFacts, 0, 100),
+        commitEvery: clampInt(raw.commitEvery, DEFAULT_PROFILE_SYNTH_CONFIG.commitEvery, 1, 50)
+    };
+}
+
+/** 规范化画像白/黑名单对象，默认黑名单模式。 */
+export function normalizeProfileLists(raw) {
+    let obj = raw;
+    if (typeof raw === 'string') {
+        try {
+            obj = JSON.parse(raw);
+        } catch {
+            obj = null;
+        }
+    }
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+        return { mode: 'blacklist', blacklist: [], whitelist: [] };
+    }
+    const mode = obj.mode === 'whitelist' ? 'whitelist' : 'blacklist';
+    return {
+        mode,
+        blacklist: normalizeNameList(obj.blacklist),
+        whitelist: normalizeNameList(obj.whitelist)
+    };
+}
+
+/** 从记忆库文件映射读取并规范化 meta/profile-lists.json，缺失或损坏时回退默认值。 */
+export function loadProfileLists(files = {}) {
+    if (!files || typeof files !== 'object') {
+        return { mode: 'blacklist', blacklist: [], whitelist: [] };
+    }
+    if (typeof files[PROFILE_LISTS_PATH] === 'string') {
+        return normalizeProfileLists(files[PROFILE_LISTS_PATH]);
+    }
+    return { mode: 'blacklist', blacklist: [], whitelist: [] };
+}
+
+function collectCandidateNameKeys(nameOrCandidate) {
+    const keys = new Set();
+    const push = (v) => {
+        const s = String(v || '').trim().toLowerCase();
+        if (s) keys.add(s);
+    };
+    if (typeof nameOrCandidate === 'string') {
+        push(nameOrCandidate);
+        if (nameOrCandidate.includes('/')) {
+            push(nameOrCandidate.split('/').pop().replace(/\.md$/i, ''));
+        }
+        return keys;
+    }
+    if (nameOrCandidate && typeof nameOrCandidate === 'object') {
+        push(nameOrCandidate.title);
+        push(nameOrCandidate.name);
+        if (typeof nameOrCandidate.relPath === 'string') {
+            push(nameOrCandidate.relPath.split('/').pop().replace(/\.md$/i, ''));
+        }
+        if (Array.isArray(nameOrCandidate.aliases)) {
+            for (const a of nameOrCandidate.aliases) push(a);
+        }
+    }
+    return keys;
+}
+
+/** 判断角色在当前白/黑名单模式下是否允许执行画像综合刷新。 */
+export function isCharacterAllowedForProfile(nameOrCandidate, rawLists = null) {
+    const lists = normalizeProfileLists(rawLists);
+    const candidateKeys = collectCandidateNameKeys(nameOrCandidate);
+    if (!candidateKeys.size) return lists.mode === 'blacklist';
+    const targetList = lists.mode === 'whitelist' ? lists.whitelist : lists.blacklist;
+    const matched = targetList.some((entry) => candidateKeys.has(entry.toLowerCase()));
+    return lists.mode === 'whitelist' ? matched : !matched;
+}
+
+function isCharacterInActiveList(nameOrCandidate, rawLists = null) {
+    const lists = normalizeProfileLists(rawLists);
+    const candidateKeys = collectCandidateNameKeys(nameOrCandidate);
+    const targetList = lists.mode === 'whitelist' ? lists.whitelist : lists.blacklist;
+    return targetList.some((entry) => candidateKeys.has(entry.toLowerCase()));
+}
+
+/** 列出画像候选角色并附加白/黑名单状态；maxCharacters=0 表示不截断。 */
+export function listProfileCandidates(files = {}, {
+    settings = null,
+    minFacts = null,
+    onlyStale = false,
+    maxCharacters = 0,
+    profileLists = null,
+    includeFiltered = false,
+    includeLocked = false,
+    ignoreMinFacts = false
+} = {}) {
+    const cfg = resolveProfileSynthConfig(settings);
+    const effMinFacts = minFacts === null || minFacts === undefined ? cfg.minFacts : clampInt(minFacts, cfg.minFacts, 0, 100);
+    const lists = profileLists !== null && profileLists !== undefined
+        ? normalizeProfileLists(profileLists)
+        : loadProfileLists(files);
+    const rawList = listSynthesisCandidates(files, {
+        minFacts: effMinFacts,
+        onlyStale: false,
+        maxCharacters: 0,
+        includeLocked,
+        ignoreMinFacts
+    });
+    const annotated = rawList.map((c) => {
+        const inList = isCharacterInActiveList(c, lists);
+        const allowed = isCharacterAllowedForProfile(c, lists);
+        const belowMinFacts = c.totalFacts < effMinFacts && !c.isStale;
+        return {
+            ...c,
+            inList,
+            allowed,
+            belowMinFacts,
+            filterReason: allowed ? '' : (lists.mode === 'whitelist' ? '不在白名单中' : '已在黑名单中')
+        };
+    });
+    const filtered = annotated.filter((c) => {
+        if (!includeFiltered && !c.allowed) return false;
+        if (onlyStale && !c.isStale) return false;
+        return true;
+    });
+    return maxCharacters > 0 ? filtered.slice(0, maxCharacters) : filtered;
+}
+
+export async function inspectProfileSynthesisStatus(queue, { minFacts = null, includeAll = false } = {}) {
     const head = await queue.vcs.getHeadCommit();
-    if (!head) return { candidates: [], staleCount: 0, totalCandidates: 0 };
+    const settings = queue.settingsStore.get();
+    const config = resolveProfileSynthConfig(settings);
+    const effMinFacts = minFacts === null || minFacts === undefined ? config.minFacts : minFacts;
+    if (!head) {
+        return {
+            candidates: [],
+            allCandidates: [],
+            staleCount: 0,
+            totalCandidates: 0,
+            filteredCount: 0,
+            profileLists: { mode: 'blacklist', blacklist: [], whitelist: [] },
+            config
+        };
+    }
     const files = await queue.vcs.readTreeFiles(head.tree);
-    const candidates = listSynthesisCandidates(files, { minFacts, onlyStale: false, maxCharacters: 0 });
-    const staleCount = candidates.filter((c) => c.isStale).length;
-    return { candidates, staleCount, totalCandidates: candidates.length };
+    const profileLists = loadProfileLists(files);
+    const allCandidates = listProfileCandidates(files, {
+        settings,
+        minFacts: effMinFacts,
+        onlyStale: false,
+        maxCharacters: 0,
+        profileLists,
+        includeFiltered: true,
+        includeLocked: includeAll,
+        ignoreMinFacts: includeAll
+    });
+    const eligible = allCandidates.filter((c) => !c.locked && !c.belowMinFacts);
+    const allowedCandidates = eligible.filter((c) => c.allowed);
+    const staleCount = allowedCandidates.filter((c) => c.isStale).length;
+    return {
+        candidates: allowedCandidates,
+        allCandidates,
+        staleCount,
+        totalCandidates: allowedCandidates.length,
+        filteredCount: eligible.length - allowedCandidates.length,
+        profileLists,
+        config
+    };
 }
 
-// One active portrait pass across all entry points; never enqueue an unbounded backlog.
-const portraitGates = new WeakMap();
-export async function executeProfileSynthesisPass(queue, options = {}) {
-    let gate = portraitGates.get(queue);
-    if (!gate) portraitGates.set(queue, gate = { busy: false, nextAt: 0, blockedUntil: 0 });
-    if (gate.busy) throw new Error('已有画像刷新进行中，请等待完成，未重复排队');
-    if (Date.now() < gate.blockedUntil) throw new Error('画像接口限流冷却中，请稍后重试');
-    gate.busy = true;
-    try { return await runPortraitPass(queue, gate, options); }
-    finally { gate.busy = false; }
+function readHeaderValue(headers, targetName) {
+    if (!headers) return null;
+    if (typeof headers.get === 'function') {
+        const val = headers.get(targetName) ?? headers.get(targetName.toLowerCase());
+        if (val !== null && val !== undefined && String(val).trim() !== '') return String(val).trim();
+    }
+    if (typeof headers === 'object') {
+        const targetLower = targetName.toLowerCase();
+        for (const [k, v] of Object.entries(headers)) {
+            if (k.toLowerCase() === targetLower && v !== null && v !== undefined && String(v).trim() !== '') {
+                return String(v).trim();
+            }
+        }
+    }
+    return null;
 }
+
+function parseRetryAfterHeaderValue(raw) {
+    if (raw === null || raw === undefined) return 0;
+    const str = String(raw).trim();
+    if (!str) return 0;
+    const sec = Number(str);
+    if (Number.isFinite(sec) && sec > 0) {
+        return Math.min(3600000, Math.round(sec * 1000));
+    }
+    const ts = Date.parse(str);
+    if (Number.isFinite(ts) && ts > Date.now()) {
+        return Math.min(3600000, ts - Date.now());
+    }
+    return 0;
+}
+
+function isRateLimitError(err) {
+    const status = Number(err?.status ?? err?.response?.status ?? 0);
+    if (status === 429) return true;
+    const msg = String(err?.message || err || '');
+    return /\b429\b|rate[\s._-]*limit|too many requests|限流/i.test(msg);
+}
+
+function resolveRateLimitCooldownMs(err, fallbackCooldownSec) {
+    const rawHeader = readHeaderValue(err?.headers, 'retry-after')
+        || readHeaderValue(err?.response?.headers, 'retry-after');
+    const fromHeader = parseRetryAfterHeaderValue(rawHeader);
+    if (fromHeader > 0) return { ms: fromHeader, fromRetryAfter: true };
+
+    if (Number.isFinite(Number(err?.retryAfterSec)) && Number(err.retryAfterSec) > 0) {
+        return { ms: Math.min(3600000, Math.round(Number(err.retryAfterSec) * 1000)), fromRetryAfter: true };
+    }
+    const fromDirect = parseRetryAfterHeaderValue(err?.retryAfter);
+    if (fromDirect > 0) return { ms: fromDirect, fromRetryAfter: true };
+
+    if (Number.isFinite(Number(err?.retryAfterMs)) && Number(err.retryAfterMs) > 0) {
+        return { ms: Math.min(3600000, Math.round(Number(err.retryAfterMs))), fromRetryAfter: true };
+    }
+    return { ms: Math.max(1000, Math.round(fallbackCooldownSec * 1000)), fromRetryAfter: false };
+}
+
+function isTransientProfileError(err) {
+    if (!err) return false;
+    if (isRateLimitError(err)) return false;
+    if (err.code === 'CONTENT_REFUSAL') return false;
+    const status = Number(err?.status ?? err?.response?.status ?? 0);
+    if (status >= 400 && status < 500) return false;
+    if (status >= 500 && status <= 599) return true;
+    const msg = String(err?.message || err || '');
+    return /timeout|timed out|超时|network|fetch failed|econnreset|etimedout|eai_again|socket hang up|temporary|502|503|504/i.test(msg);
+}
+
+function sleepAbortable(ms, signal) {
+    if (!(ms > 0)) return Promise.resolve();
+    if (signal?.aborted) return Promise.reject(signal.reason || new Error('人物画像刷新已取消'));
+    return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+            if (signal) signal.removeEventListener('abort', onAbort);
+            resolve();
+        }, ms);
+        const onAbort = () => {
+            clearTimeout(timer);
+            reject(signal.reason || new Error('人物画像刷新已取消'));
+        };
+        if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    });
+}
+
+// 同一队列实例保持单飞互斥锁与共享发车限速节流器，防止重复并发排队轰炸接口。
+const portraitGates = new WeakMap();
+function getPortraitGate(queue) {
+    let gate = portraitGates.get(queue);
+    if (!gate) {
+        gate = { busy: false, nextAt: 0, blockedUntil: 0 };
+        portraitGates.set(queue, gate);
+    }
+    return gate;
+}
+
+export async function executeProfileSynthesisPass(queue, options = {}) {
+    const gate = getPortraitGate(queue);
+    if (gate.busy) throw new Error('已有画像刷新进行中，请等待完成，未重复排队');
+    if (Date.now() < gate.blockedUntil) {
+        const leftSec = Math.max(1, Math.ceil((gate.blockedUntil - Date.now()) / 1000));
+        throw new Error(`画像接口限流冷却中（剩余约 ${leftSec} 秒），请稍后重试`);
+    }
+    gate.busy = true;
+    try {
+        return await runPortraitPass(queue, gate, options);
+    } finally {
+        gate.busy = false;
+    }
+}
+
+export async function batchSynthesizeProfiles(queue, options = {}) {
+    return executeProfileSynthesisPass(queue, options);
+}
+
 async function runPortraitPass(queue, gate, {
     relPaths = null,
-    minFacts = 4,
-    maxCharacters = 15,
+    minFacts = null,
+    maxCharacters = null,
     onlyStale = false,
     callModelOverride = null,
     onProgress = null,
-    allowNested = false
+    allowNested = false,
+    ignoreLists = false,
+    retryDelayMs = 1200,
+    signal: externalSignal = null
 } = {}) {
     const originVault = queue.vcs.activeVaultId || null;
     const originChat = queue._getCurrentChatId?.() || '';
@@ -481,19 +797,69 @@ async function runPortraitPass(queue, gate, {
     const head = await queue.vcs.getHeadCommit();
     if (!head) throw new Error('当前未初始化记忆库，请先初始化或启动冷启动向导');
     const settings = queue.settingsStore.get();
+    const config = resolveProfileSynthConfig(settings);
+    const effMinFacts = minFacts === null || minFacts === undefined ? config.minFacts : clampInt(minFacts, config.minFacts, 0, 100);
+    const effMaxBatch = maxCharacters === null || maxCharacters === undefined
+        ? config.maxManualBatch
+        : clampInt(maxCharacters, config.maxManualBatch, 0, 500);
+    const intervalMs = Math.max(0, Math.round(config.requestIntervalSec * 1000));
+    const concurrency = Math.max(1, config.concurrency);
+    const commitEvery = Math.max(1, config.commitEvery);
     const files = await queue.vcs.readTreeFiles(head.tree);
+    const profileLists = loadProfileLists(files);
 
-    let targetPaths;
+    const skippedByList = [];
+    let targetPaths = [];
     if (Array.isArray(relPaths)) {
-        targetPaths = [...new Set(relPaths)].filter((p) => typeof p === 'string' && p.startsWith('wiki/characters/') && !p.endsWith('-archive.md') && typeof files[p] === 'string' && !isPageLocked(parsePageMarkdown(files[p])));
+        const deduped = [...new Set(relPaths)].filter(
+            (p) => typeof p === 'string' && p.startsWith('wiki/characters/') && !p.endsWith('-archive.md') && typeof files[p] === 'string'
+        );
+        for (const p of deduped) {
+            const page = parsePageMarkdown(files[p]);
+            if (isPageLocked(page)) continue;
+            if (!ignoreLists) {
+                const candidateInfo = {
+                    relPath: p,
+                    title: page.frontmatter.title || p.split('/').pop().replace(/\.md$/i, ''),
+                    aliases: Array.isArray(page.frontmatter.aliases) ? page.frontmatter.aliases : []
+                };
+                if (!isCharacterAllowedForProfile(candidateInfo, profileLists)) {
+                    skippedByList.push(candidateInfo.title);
+                    continue;
+                }
+            }
+            targetPaths.push(p);
+        }
+        if (effMaxBatch > 0 && targetPaths.length > effMaxBatch) {
+            throw new Error(`每批最多刷新 ${effMaxBatch} 人，可在「名单与策略」中调整上限或设为不限`);
+        }
     } else {
-        const cands = listSynthesisCandidates(files, { minFacts, onlyStale, maxCharacters });
+        const cands = listProfileCandidates(files, {
+            settings,
+            minFacts: effMinFacts,
+            onlyStale,
+            maxCharacters: effMaxBatch,
+            profileLists,
+            includeFiltered: ignoreLists
+        });
         targetPaths = cands.map((c) => c.relPath);
     }
-    if (targetPaths.length > 15) throw new Error('每批最多刷新 15 人，请分批选择');
+
+    if (skippedByList.length > 0) {
+        queue._pushLog(`[画像综合] 按${profileLists.mode === 'whitelist' ? '白名单' : '黑名单'}策略跳过 ${skippedByList.length} 人：${skippedByList.slice(0, 6).join('、')}`);
+    }
     if (!targetPaths.length) {
         queue._pushLog('人物画像刷新：没有需要刷新的活跃人物页');
-        return { report: [], commit: null };
+        return {
+            report: [],
+            failures: [],
+            cooldownUntil: gate.blockedUntil,
+            unattempted: 0,
+            unattemptedPaths: [],
+            skippedByList,
+            commit: null,
+            commits: []
+        };
     }
 
     const needDefaultModel = !callModelOverride;
@@ -507,13 +873,48 @@ async function runPortraitPass(queue, gate, {
         apiKey = await queue.settingsStore.getApiKey(profile?.id);
     }
 
-    if (!same()) return { report: [], commit: null, switchedContext: true };
-    const failures = [];
-    const nextFiles = { ...files };
-    const report = [];
+    if (!same()) {
+        return {
+            report: [],
+            failures: [],
+            cooldownUntil: gate.blockedUntil,
+            unattempted: targetPaths.length,
+            unattemptedPaths: [...targetPaths],
+            skippedByList,
+            switchedContext: true,
+            commit: null,
+            commits: []
+        };
+    }
 
-    return await runExclusiveVaultTask(queue, `人物画像刷新 (0/${targetPaths.length})`, { allowNested }, async ({ signal, targetVaultId, targetChatId, isStillSameContext }) => {
-        const callModel = callModelOverride || (async ({ messages }) => chatCompletion({
+    const nameOf = (rp) => {
+        try {
+            const parsed = parsePageMarkdown(files[rp]);
+            return parsed.frontmatter.title || rp.split('/').pop().replace(/\.md$/i, '');
+        } catch {
+            return rp.split('/').pop().replace(/\.md$/i, '');
+        }
+    };
+
+    const emitProgress = (payload) => {
+        if (typeof onProgress === 'function') {
+            try { onProgress(payload); } catch { /* ignore */ }
+        }
+    };
+
+    return await runExclusiveVaultTask(queue, `人物画像刷新 (0/${targetPaths.length})`, { allowNested }, async ({ signal: taskSignal, targetVaultId, targetChatId, isStillSameContext }) => {
+        const localAbort = new AbortController();
+        const combinedSignal = localAbort.signal;
+        const onTaskAbort = () => localAbort.abort(taskSignal.reason || new Error('人物画像刷新已取消'));
+        const onExternalAbort = () => localAbort.abort(externalSignal.reason || new Error('人物画像刷新已取消'));
+        taskSignal.addEventListener('abort', onTaskAbort, { once: true });
+        if (externalSignal) {
+            if (externalSignal.aborted) onExternalAbort();
+            else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+        }
+
+        const callModel = callModelOverride || (async ({ messages, signal }) => chatCompletion({
+            // 统一由外层画像队列执行单次短退避重试，避免与 chatCompletion 内部重试叠加放大请求量
             profile: { ...profile, retries: 0 },
             apiKey,
             messages,
@@ -525,97 +926,312 @@ async function runPortraitPass(queue, gate, {
             signal
         }));
 
-        for (let i = 0; i < targetPaths.length; i++) {
-            if (signal.aborted) throw new Error('人物画像刷新已取消');
-            if (!isStillSameContext()) {
-                queue._pushLog('[画像综合] 检测到聊天已切换，中止刷新以防串库');
-                return { report: [], commit: null, switchedContext: true };
-            }
-            const rp = targetPaths[i];
-            const shortName = rp.split('/').pop().replace(/\.md$/, '');
-            queue.activeTaskLabel = `人物画像刷新 (${i + 1}/${targetPaths.length}) · ${shortName}`;
-            queue.activeTaskProgress = Math.round(((i + 0.5) / targetPaths.length) * 100);
-            if (typeof onProgress === 'function') {
-                try { onProgress({ index: i, total: targetPaths.length, relPath: rp }); } catch { /* ignore */ }
-            }
-            queue._pushLog(`[画像综合] (${i + 1}/${targetPaths.length}) 正在综合整理 ${shortName} …`);
-            const wait = gate.nextAt - Date.now();
-            if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
-            if (signal.aborted) throw new Error('人物画像刷新已取消');
-            if (!same()) return { report: [], commit: null, switchedContext: true };
-            gate.nextAt = Date.now() + 2000;
-            let res;
-            try { res = await synthesizeCharacterProfile({
-                relPath: rp,
-                files: nextFiles,
-                settings,
-                stContext: queue.stContextProvider ? queue.stContextProvider() : null,
-                callModel
-            }); } catch (err) {
-                if (signal.aborted) throw err;
-                const reason = String(err?.message || err).slice(0, 200);
-                failures.push({ relPath: rp, reason });
-                queue._pushLog(`[画像综合] ${shortName} 刷新失败：${reason}`);
-                if (err?.status === 429 || /429|rate.limit|too many requests|限流/i.test(reason)) {
-                    gate.blockedUntil = Date.now() + 60000;
-                    queue._pushLog('[画像综合] 服务限流，本批剩余角色未请求，至少 60 秒后可手动重试');
+        const allReport = [];
+        const committedReport = [];
+        const failures = [];
+        const commits = [];
+        const activeNames = new Set();
+        const startedSet = new Set();
+        let stopDispatch = false;
+        let rateLimited = false;
+        let switchedContext = false;
+        let aborted = false;
+        let conflicted = false;
+        let conflicts = [];
+
+        let currentBaseHead = head;
+        let currentBaseFiles = files;
+        let workingFiles = { ...files };
+        let pendingReport = [];
+        let pendingDirtyPaths = new Set();
+        let commitChain = Promise.resolve();
+        let completedCount = 0;
+
+        const flushPendingCommit = (reason = 'segment') => {
+            commitChain = commitChain.then(async () => {
+                if (!pendingReport.length || switchedContext || conflicted) return;
+                if (!isStillSameContext() || !same()) {
+                    switchedContext = true;
+                    stopDispatch = true;
+                    pendingReport = [];
+                    pendingDirtyPaths.clear();
+                    queue._pushLog('[画像综合] 落盘前检测到聊天已切换，跳过提交以防串库');
+                    return;
+                }
+                const batchReport = pendingReport;
+                const batchPaths = [...pendingDirtyPaths];
+                pendingReport = [];
+                pendingDirtyPaths = new Set();
+
+                const nextSnapshot = { ...currentBaseFiles };
+                for (const p of batchPaths) {
+                    nextSnapshot[p] = workingFiles[p];
+                }
+                const tx = await commitMaintenanceChanges(queue, {
+                    baseHead: currentBaseHead,
+                    baseFiles: currentBaseFiles,
+                    nextFiles: nextSnapshot,
+                    reconcileLedger: {
+                        enabled: true,
+                        removedPromiseMode: 'resolve',
+                        currentFloor: Number(currentBaseHead.compiledThrough || 0),
+                        preserveExistingFlags: true,
+                        onCorrupt: 'preserve'
+                    },
+                    commitMeta: {
+                        floorRange: currentBaseHead.floorRange || [0, Number(currentBaseHead.compiledThrough || 0)],
+                        compiledThrough: Number(currentBaseHead.compiledThrough || 0),
+                        source: 'profile-sync',
+                        summary: `人物画像综合刷新${reason === 'segment' ? '（分段）' : ''}：${batchReport.map((r) => r.title).slice(0, 5).join('、')}${batchReport.length > 5 ? ` 等 ${batchReport.length} 人` : ''}`
+                    },
+                    label: '画像刷新',
+                    eventName: 'profile-sync-done',
+                    targetVaultId,
+                    targetChatId,
+                    isStillSameContext
+                });
+                if (tx.conflicted) {
+                    conflicted = true;
+                    conflicts = tx.conflicts || [];
+                    stopDispatch = true;
+                    return;
+                }
+                if (tx.switchedContext || !tx.commit) {
+                    switchedContext = true;
+                    stopDispatch = true;
+                    queue._pushLog('[画像综合] 落盘前检测到聊天已切换，跳过提交以防串库');
+                    return;
+                }
+                currentBaseHead = tx.commit;
+                currentBaseFiles = tx.finalFiles || nextSnapshot;
+                commits.push(tx.commit);
+                committedReport.push(...batchReport);
+                queue._pushLog(`[画像综合] 已分段落盘 ${batchReport.length} 名角色（累计提交 ${commits.length} 笔）`);
+                emitProgress({
+                    phase: 'commit',
+                    completed: completedCount,
+                    total: targetPaths.length,
+                    committedCount: committedReport.length,
+                    currentNames: [...activeNames],
+                    commitId: tx.commit.commitId
+                });
+            });
+            return commitChain;
+        };
+
+        let nextCursor = 0;
+        const workerCount = Math.min(concurrency, targetPaths.length);
+        const runWorker = async () => {
+            while (true) {
+                if (stopDispatch || combinedSignal.aborted) {
+                    if (combinedSignal.aborted && !rateLimited && !switchedContext) aborted = true;
                     break;
                 }
-                continue;
-            }
-            if (signal.aborted) throw new Error('人物画像刷新已取消');
-            if (!same()) return { report: [], commit: null, switchedContext: true };
-            if (!res.skippedLocked) {
-                nextFiles[rp] = res.markdown;
-                report.push({
+                if (!isStillSameContext() || !same()) {
+                    switchedContext = true;
+                    stopDispatch = true;
+                    queue._pushLog('[画像综合] 检测到聊天已切换，中止刷新以防串库');
+                    break;
+                }
+                const idx = nextCursor++;
+                if (idx >= targetPaths.length) break;
+                const rp = targetPaths[idx];
+                const shortName = nameOf(rp);
+
+                // 共享发车排程器：并发 > 1 时仍严格遵守每次请求的起始间隔。
+                const scheduledAt = Math.max(Date.now(), gate.nextAt);
+                gate.nextAt = scheduledAt + intervalMs;
+                const waitMs = scheduledAt - Date.now();
+                if (waitMs > 0) {
+                    try {
+                        await sleepAbortable(waitMs, combinedSignal);
+                    } catch {
+                        if (!rateLimited && !switchedContext) aborted = true;
+                        break;
+                    }
+                }
+                if (stopDispatch || combinedSignal.aborted) {
+                    if (combinedSignal.aborted && !rateLimited && !switchedContext) aborted = true;
+                    break;
+                }
+                if (!isStillSameContext() || !same()) {
+                    switchedContext = true;
+                    stopDispatch = true;
+                    queue._pushLog('[画像综合] 检测到聊天已切换，中止刷新以防串库');
+                    break;
+                }
+
+                startedSet.add(rp);
+                activeNames.add(shortName);
+                queue.activeTaskLabel = `人物画像刷新 (${completedCount + 1}/${targetPaths.length}) · ${shortName}`;
+                queue.activeTaskProgress = Math.max(1, Math.round((completedCount / targetPaths.length) * 100));
+                emitProgress({
+                    phase: 'start',
+                    index: idx,
+                    completed: completedCount,
+                    total: targetPaths.length,
                     relPath: rp,
-                    title: res.title,
-                    maxFloor: res.maxFloor,
-                    updatedSections: res.updatedSections,
-                    promisesCount: res.synth.open_promises.length,
-                    relationsCount: res.synth.relations.length
+                    title: shortName,
+                    currentNames: [...activeNames]
                 });
-                queue.activeTaskProgress = Math.round(((i + 1) / targetPaths.length) * 100);
-                queue._pushLog(`[画像综合] ${res.title} 已刷新（${res.updatedSections.join('/')}，未兑现约定 ${res.synth.open_promises.length} 条）`);
-            } else {
-                queue._pushLog(`[画像综合] 跳过已锁定整页：${res.title}`);
+                queue._pushLog(`[画像综合] (${idx + 1}/${targetPaths.length}) 正在综合整理 ${shortName} …`);
+
+                let res = null;
+                let failedErr = null;
+                for (let attempt = 0; attempt <= 1; attempt++) {
+                    try {
+                        res = await synthesizeCharacterProfile({
+                            relPath: rp,
+                            files: workingFiles,
+                            settings,
+                            stContext: queue.stContextProvider ? queue.stContextProvider() : null,
+                            callModel,
+                            signal: combinedSignal
+                        });
+                        failedErr = null;
+                        break;
+                    } catch (err) {
+                        failedErr = err;
+                        if (combinedSignal.aborted || !same() || stopDispatch) break;
+                        if (isRateLimitError(err)) break;
+                        if (attempt === 0 && isTransientProfileError(err)) {
+                            queue._pushLog(`[画像综合] ${shortName} 遇到临时异常，短退避后重试第 1 次：${String(err?.message || err).slice(0, 120)}`);
+                            try {
+                                await sleepAbortable(retryDelayMs, combinedSignal);
+                            } catch {
+                                aborted = true;
+                                break;
+                            }
+                            if (combinedSignal.aborted || !same() || stopDispatch) break;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+
+                activeNames.delete(shortName);
+
+                if (switchedContext || !same()) {
+                    switchedContext = true;
+                    stopDispatch = true;
+                    queue._pushLog('[画像综合] 检测到聊天已切换，放弃本次未落盘结果');
+                    break;
+                }
+                if (combinedSignal.aborted && !rateLimited) {
+                    aborted = true;
+                    stopDispatch = true;
+                    break;
+                }
+
+                if (failedErr) {
+                    const reason = String(failedErr?.message || failedErr).slice(0, 200);
+                    failures.push({ relPath: rp, title: shortName, reason });
+                    completedCount += 1;
+                    queue._pushLog(`[画像综合] ${shortName} 刷新失败：${reason}`);
+                    if (isRateLimitError(failedErr)) {
+                        const cool = resolveRateLimitCooldownMs(failedErr, config.rateLimitCooldownSec);
+                        gate.blockedUntil = Math.max(gate.blockedUntil, Date.now() + cool.ms);
+                        rateLimited = true;
+                        stopDispatch = true;
+                        const coolSec = Math.ceil(cool.ms / 1000);
+                        queue._pushLog(`[画像综合] 触发 429 限流（${cool.fromRetryAfter ? '按 Retry-After' : '按配置冷却'}暂停 ${coolSec} 秒），已停止后续请求并保留未执行名单`);
+                        emitProgress({
+                            phase: 'rate-limit',
+                            index: idx,
+                            completed: completedCount,
+                            total: targetPaths.length,
+                            relPath: rp,
+                            title: shortName,
+                            currentNames: [...activeNames],
+                            cooldownUntil: gate.blockedUntil
+                        });
+                        break;
+                    }
+                    emitProgress({
+                        phase: 'fail',
+                        index: idx,
+                        completed: completedCount,
+                        total: targetPaths.length,
+                        relPath: rp,
+                        title: shortName,
+                        currentNames: [...activeNames],
+                        failuresCount: failures.length
+                    });
+                    continue;
+                }
+
+                completedCount += 1;
+                if (res && !res.skippedLocked) {
+                    workingFiles[rp] = res.markdown;
+                    const item = {
+                        relPath: rp,
+                        title: res.title,
+                        maxFloor: res.maxFloor,
+                        updatedSections: res.updatedSections,
+                        promisesCount: res.synth.open_promises.length,
+                        relationsCount: res.synth.relations.length
+                    };
+                    allReport.push(item);
+                    pendingReport.push(item);
+                    pendingDirtyPaths.add(rp);
+                    queue.activeTaskProgress = Math.round((completedCount / targetPaths.length) * 100);
+                    queue._pushLog(`[画像综合] ${res.title} 已刷新（${res.updatedSections.join('/')}，未兑现约定 ${res.synth.open_promises.length} 条）`);
+                    emitProgress({
+                        phase: 'done',
+                        index: idx,
+                        completed: completedCount,
+                        total: targetPaths.length,
+                        relPath: rp,
+                        title: res.title,
+                        currentNames: [...activeNames],
+                        failuresCount: failures.length
+                    });
+                    if (pendingReport.length >= commitEvery) {
+                        await flushPendingCommit('segment');
+                    }
+                } else {
+                    queue._pushLog(`[画像综合] 跳过已锁定整页：${res?.title || shortName}`);
+                }
             }
+        };
+
+        try {
+            await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+            await commitChain;
+            if (pendingReport.length > 0 && !switchedContext && !conflicted) {
+                await flushPendingCommit('final');
+            }
+            await commitChain;
+        } finally {
+            taskSignal.removeEventListener('abort', onTaskAbort);
+            if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
         }
 
-        if (!report.length) {
-            return { report, failures, cooldownUntil: gate.blockedUntil, unattempted: Math.max(0, targetPaths.length - report.length - failures.length), commit: null };
+        const finalReport = (switchedContext || conflicted) ? committedReport : allReport;
+        const doneSet = new Set(finalReport.map((r) => r.relPath));
+        const failSet = new Set(failures.map((f) => f.relPath));
+        const unattemptedPaths = targetPaths.filter((rp) => !doneSet.has(rp) && !failSet.has(rp));
+        const lastCommit = commits.length ? commits[commits.length - 1] : null;
+        if (finalReport.length > 0 && !switchedContext && !conflicted) {
+            queue._pushLog(`人物画像综合刷新完成：成功 ${finalReport.length}/${targetPaths.length} 人（分 ${commits.length} 笔提交，可在时光机回滚）`);
         }
-        // 保留既有置顶与休眠标记，防止画像模型简化文本时静默取消置顶或唤醒休眠约定；原账本损坏时自动保护
-        const tx = await commitMaintenanceChanges(queue, {
-            baseHead: head,
-            baseFiles: files,
-            nextFiles,
-            reconcileLedger: {
-                enabled: true,
-                removedPromiseMode: 'resolve',
-                currentFloor: Number(head.compiledThrough || 0),
-                preserveExistingFlags: true,
-                onCorrupt: 'preserve'
-            },
-            commitMeta: {
-                floorRange: head.floorRange || [0, Number(head.compiledThrough || 0)],
-                compiledThrough: Number(head.compiledThrough || 0),
-                source: 'profile-sync',
-                summary: `人物画像综合刷新：${report.map((r) => r.title).slice(0, 5).join('、')}${report.length > 5 ? ` 等 ${report.length} 人` : ''}`
-            },
-            label: '画像刷新',
-            eventName: 'profile-sync-done',
-            targetVaultId,
-            targetChatId,
-            isStillSameContext
-        });
-        if (tx.conflicted) return { ...tx, report: [], commit: null };
-        if (tx.switchedContext) {
-            queue._pushLog('[画像综合] 落盘前检测到聊天已切换，跳过提交以防串库');
-            return { report: [], commit: null, switchedContext: true };
-        }
-        queue._pushLog(`人物画像综合刷新完成：共更新 ${report.length} 名角色（独立提交，可在时光机回滚）`);
-        return { report, failures, cooldownUntil: gate.blockedUntil, unattempted: Math.max(0, targetPaths.length - report.length - failures.length), commit: tx.commit };
+
+        return {
+            report: finalReport,
+            failures,
+            cooldownUntil: gate.blockedUntil,
+            unattempted: unattemptedPaths.length,
+            unattemptedPaths,
+            unattemptedItems: unattemptedPaths.map((rp) => ({ relPath: rp, title: nameOf(rp) })),
+            skippedByList,
+            aborted,
+            rateLimited,
+            switchedContext,
+            conflicted,
+            conflicts,
+            commit: lastCommit,
+            commits
+        };
     });
 }
 
@@ -855,9 +1471,17 @@ export async function executeTimelineOrganizePass(queue, {
 export async function runAutoMaintenanceHooks(queue, { allowNested = true } = {}) {
     const settings = queue.settingsStore.get();
     const runner = settings?.runner || {};
+    const profileCfg = resolveProfileSynthConfig(settings);
     if (!settings?.enabled || runner.mode === 'frozen') return { ran: [] };
-    if (!runner.autoArcCompile && !runner.autoProfileSynthesis) return { ran: [] };
+    if (!runner.autoArcCompile && !profileCfg.autoEnabled) return { ran: [] };
     if (queue.isPaused) return { ran: [] };
+    // 严格确保当前记忆库编译队列已完全排空再执行后台低频维护
+    const activeVaultId = queue.vcs?.activeVaultId;
+    const hasPendingJobs = Array.isArray(queue.jobs) && queue.jobs.some(
+        (j) => (!j.vaultId || !activeVaultId || j.vaultId === activeVaultId)
+            && (j.status === 'pending' || j.status === 'running' || j.status === 'paused')
+    );
+    if (hasPendingJobs) return { ran: [] };
     if (!(await queue.settingsStore.hasConfiguredApi())) return { ran: [] };
 
     const ran = [];
@@ -876,17 +1500,18 @@ export async function runAutoMaintenanceHooks(queue, { allowNested = true } = {}
         }
     }
 
-    if (runner.autoProfileSynthesis && !queue.isPaused) {
+    if (profileCfg.autoEnabled && !queue.isPaused) {
         try {
-            const synthStatus = await inspectProfileSynthesisStatus(queue);
+            const synthStatus = await inspectProfileSynthesisStatus(queue, { minFacts: profileCfg.minFacts });
             if (synthStatus.staleCount > 0) {
-                queue._pushLog(`[自动维护] 检测到 ${synthStatus.staleCount} 位角色画像待刷新，开始后台静默综合整理…`);
+                queue._pushLog(`[自动维护] 队列已排空，检测到 ${synthStatus.staleCount} 位允许刷新的角色画像过时，最多自动补刷 ${profileCfg.autoMaxPerDrain} 人…`);
                 const res = await executeProfileSynthesisPass(queue, {
                     onlyStale: true,
-                    maxCharacters: 2,
+                    maxCharacters: profileCfg.autoMaxPerDrain,
+                    minFacts: profileCfg.minFacts,
                     allowNested
                 });
-                if (res?.commit) ran.push('profile-sync');
+                if (res?.commit || res?.commits?.length) ran.push('profile-sync');
                 if (res?.switchedContext) return { ran, switchedContext: true };
             }
         } catch (err) {

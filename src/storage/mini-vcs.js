@@ -326,33 +326,41 @@ export class MiniVCS {
         if (!commit) {
             throw new Error(`Commit not found: ${commitId}`);
         }
-        this.activeVaultId = commit.vaultId;
-        this.activeHeadCommitId = commit.commitId;
-
-        const snapBytes = await this.storage.get('snapshots', commit.commitId);
-        let loadRes = null;
-        if (snapBytes instanceof Uint8Array && snapBytes.byteLength > 32) {
-            await this.vaultManager.init();
-            const ok = this.vaultManager.mainVault.importSnapshot(snapBytes);
-            if (ok) {
-                loadRes = { loadedFromSnapshot: true, pageCount: this.vaultManager.mainVault.stats().page_count };
+        const prevVaultId = this.activeVaultId;
+        const prevHeadCommitId = this.activeHeadCommitId;
+        try {
+            const snapBytes = await this.storage.get('snapshots', commit.commitId);
+            let loadRes = null;
+            if (snapBytes instanceof Uint8Array && snapBytes.byteLength > 32) {
+                await this.vaultManager.init();
+                const ok = this.vaultManager.mainVault.importSnapshot(snapBytes);
+                if (ok) {
+                    loadRes = { loadedFromSnapshot: true, pageCount: this.vaultManager.mainVault.stats().page_count };
+                }
             }
-        }
-        if (!loadRes) {
-            const files = await this.readTreeFiles(commit.tree);
-            const rawHashes = {};
-            for (const [k, v] of Object.entries(commit.tree)) {
-                if (k.startsWith('raw/')) rawHashes[k] = v;
+            if (!loadRes) {
+                const files = await this.readTreeFiles(commit.tree);
+                const rawHashes = {};
+                for (const [k, v] of Object.entries(commit.tree)) {
+                    if (k.startsWith('raw/')) rawHashes[k] = v;
+                }
+                loadRes = await this.vaultManager.loadMainFromSnapshotOrFiles(null, files, rawHashes);
+                // 顺便缓存（或自愈覆盖损坏的）新活跃 HEAD 二进制快照
+                const freshSnap = this.vaultManager.mainVault.exportSnapshot();
+                await this.storage.set('snapshots', commit.commitId, freshSnap);
             }
-            loadRes = await this.vaultManager.loadMainFromSnapshotOrFiles(null, files, rawHashes);
-            // 顺便缓存（或自愈覆盖损坏的）新活跃 HEAD 二进制快照
-            const freshSnap = this.vaultManager.mainVault.exportSnapshot();
-            await this.storage.set('snapshots', commit.commitId, freshSnap);
-        }
 
-        const elapsedMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
-        this._emit({ type: 'checkout', commit, elapsedMs, loadedFromSnapshot: loadRes.loadedFromSnapshot });
-        return { commit, elapsedMs, loadedFromSnapshot: loadRes.loadedFromSnapshot };
+            this.activeVaultId = commit.vaultId;
+            this.activeHeadCommitId = commit.commitId;
+
+            const elapsedMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
+            this._emit({ type: 'checkout', commit, elapsedMs, loadedFromSnapshot: loadRes.loadedFromSnapshot });
+            return { commit, elapsedMs, loadedFromSnapshot: loadRes.loadedFromSnapshot };
+        } catch (err) {
+            this.activeVaultId = prevVaultId;
+            this.activeHeadCommitId = prevHeadCommitId;
+            throw err;
+        }
     }
 
     // 检测当前聊天是否因删楼或切平行分支与当前 HEAD 失步，并给出两级对齐计划（有备份回滚祖先 / 无备份按楼摘除）

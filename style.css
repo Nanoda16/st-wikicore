@@ -9,7 +9,8 @@
 
 .wc-root,
 .wc-send-status,
-dialog.wc-workspace {
+dialog.wc-workspace,
+dialog.wc-dialog {
     color-scheme: light dark;
     /* 静态浅色兜底，防止旧版 iOS Safari / WKWebView 与旧版安卓 WebView 不支持 light-dark() 导致弹窗全透明 */
     --wc-bg: #ffffff;
@@ -44,7 +45,8 @@ dialog.wc-workspace {
 @media (prefers-color-scheme: dark) {
     .wc-root,
     .wc-send-status,
-    dialog.wc-workspace {
+    dialog.wc-workspace,
+    dialog.wc-dialog {
         --wc-bg: #0a0a0c;
         --wc-surface: #141518;
         --wc-surface-alt: #191a20;
@@ -74,14 +76,18 @@ dialog.wc-workspace {
 .wc-send-status *::after,
 dialog.wc-workspace *,
 dialog.wc-workspace *::before,
-dialog.wc-workspace *::after {
+dialog.wc-workspace *::after,
+dialog.wc-dialog *,
+dialog.wc-dialog *::before,
+dialog.wc-dialog *::after {
     box-sizing: border-box;
 }
 
 [data-wc-theme="light"],
 .wc-root[data-wc-theme="light"],
 .wc-send-status[data-wc-theme="light"],
-dialog.wc-workspace[data-wc-theme="light"] {
+dialog.wc-workspace[data-wc-theme="light"],
+dialog.wc-dialog[data-wc-theme="light"] {
     color-scheme: light !important;
     --wc-bg: #ffffff;
     --wc-surface: #f5f5f7;
@@ -106,7 +112,8 @@ dialog.wc-workspace[data-wc-theme="light"] {
 [data-wc-theme="dark"],
 .wc-root[data-wc-theme="dark"],
 .wc-send-status[data-wc-theme="dark"],
-dialog.wc-workspace[data-wc-theme="dark"] {
+dialog.wc-workspace[data-wc-theme="dark"],
+dialog.wc-dialog[data-wc-theme="dark"] {
     color-scheme: dark !important;
     --wc-bg: #0a0a0c;
     --wc-surface: #141518;
@@ -135,7 +142,8 @@ dialog.wc-workspace[data-wc-theme="dark"] {
 @supports (color: light-dark(#ffffff, #000000)) {
     .wc-root,
     .wc-send-status,
-    dialog.wc-workspace {
+    dialog.wc-workspace,
+    dialog.wc-dialog {
         --wc-bg: light-dark(#ffffff, #0a0a0c);
         --wc-surface: light-dark(#f5f5f7, #141518);
         --wc-surface-alt: light-dark(#f0f0f3, #191a20);
@@ -310,6 +318,7 @@ dialog.wc-workspace::backdrop {
     }
 
     dialog.wc-workspace::backdrop,
+    dialog.wc-dialog::backdrop,
     dialog.wc-floor-popover::backdrop,
     dialog.wc-item-modal::backdrop {
         backdrop-filter: none;
@@ -497,6 +506,7 @@ dialog.wc-workspace::backdrop {
 
 .wc-tab-count[hidden],
 dialog.wc-workspace [hidden]:not([hidden="until-found"]),
+dialog.wc-dialog [hidden]:not([hidden="until-found"]),
 .wc-root [hidden]:not([hidden="until-found"]) {
     display: none !important;
 }
@@ -2243,6 +2253,7 @@ dialog.wc-workspace .wc-agent-perm-select {
 }
 
 dialog.wc-workspace .wc-num-input,
+dialog.wc-dialog .wc-num-input,
 .wc-root .wc-num-input {
     width: 118px;
     min-width: 96px;
@@ -2252,6 +2263,7 @@ dialog.wc-workspace .wc-num-input,
 }
 
 dialog.wc-workspace .wc-num-input-sm,
+dialog.wc-dialog .wc-num-input-sm,
 .wc-root .wc-num-input-sm {
     width: 78px;
     min-width: 68px;
@@ -2270,6 +2282,7 @@ dialog.wc-workspace .wc-num-input-sm,
 }
 
 dialog.wc-workspace .wc-ref-chip,
+dialog.wc-dialog .wc-ref-chip,
 .wc-root .wc-ref-chip {
     display: inline-flex;
     align-items: center;
@@ -2288,6 +2301,7 @@ dialog.wc-workspace .wc-ref-chip,
 }
 
 dialog.wc-workspace .wc-ref-chip:hover,
+dialog.wc-dialog .wc-ref-chip:hover,
 .wc-root .wc-ref-chip:hover {
     background: var(--wc-hover);
     color: var(--wc-ink);
@@ -2295,6 +2309,7 @@ dialog.wc-workspace .wc-ref-chip:hover,
 }
 
 dialog.wc-workspace .wc-ref-chip.is-active,
+dialog.wc-dialog .wc-ref-chip.is-active,
 .wc-root .wc-ref-chip.is-active {
     background: var(--wc-btn-bg);
     color: var(--wc-btn-ink);
@@ -2512,7 +2527,500 @@ dialog.wc-workspace .wc-ref-chip.is-active,
     }
 
     dialog.wc-workspace .wc-num-input,
+    dialog.wc-dialog .wc-num-input,
     .wc-root .wc-num-input {
         width: 108px;
+    }
+}
+
+/* ===========================
+ * 通用原生 <dialog> 弹窗（人物画像管理 / 新建词条等复用）
+ * =========================== */
+dialog.wc-dialog,
+.wc-dialog {
+    margin: auto;
+    padding: 0;
+    border: 1px solid var(--wc-border-strong);
+    border-radius: 16px;
+    background: var(--wc-bg);
+    color: var(--wc-ink);
+    width: min(680px, 94vw);
+    max-width: 94vw;
+    max-height: 86vh;
+    max-height: 86dvh;
+    overflow: hidden;
+    display: none;
+    flex-direction: column;
+    font-family: var(--wc-font);
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.24);
+}
+
+dialog.wc-dialog[open],
+.wc-dialog[open] {
+    display: flex;
+}
+
+.wc-dialog::backdrop {
+    background: rgba(0, 0, 0, 0.45);
+    backdrop-filter: blur(5px);
+    -webkit-backdrop-filter: blur(5px);
+}
+
+.wc-dialog-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 13px 16px;
+    border-bottom: 1px solid var(--wc-border);
+    background: var(--wc-bg);
+    flex-shrink: 0;
+    min-width: 0;
+}
+
+.wc-dialog-head .wc-title {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.wc-dialog-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.wc-dialog-foot {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 12px 16px;
+    border-top: 1px solid var(--wc-border);
+    background: var(--wc-surface);
+    flex-shrink: 0;
+}
+
+@media (max-width: 600px) {
+    dialog.wc-dialog,
+    .wc-dialog {
+        width: 100vw;
+        max-width: 100vw;
+        max-height: 92vh;
+        max-height: 92dvh;
+        margin: auto 0 0 0;
+        border-radius: 18px 18px 0 0;
+        border-bottom: none;
+        border-left: none;
+        border-right: none;
+    }
+
+    .wc-dialog-body {
+        padding: 12px 14px;
+    }
+
+    .wc-dialog-foot {
+        padding: 10px 14px max(12px, env(safe-area-inset-bottom));
+        justify-content: stretch;
+    }
+
+    .wc-dialog-foot > .wc-btn {
+        flex: 1 1 auto;
+    }
+}
+
+/* ===========================
+ * 人物画像二级管理弹窗与卡片状态条
+ * =========================== */
+dialog.wc-profile-dialog,
+.wc-profile-dialog {
+    width: min(740px, 94vw);
+    max-height: 88vh;
+    max-height: 88dvh;
+}
+
+@media (max-width: 600px) {
+    dialog.wc-profile-dialog,
+    .wc-profile-dialog {
+        width: 100vw;
+        max-width: 100vw;
+        max-height: 92vh;
+        max-height: 92dvh;
+    }
+}
+
+.wc-profile-status-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--wc-border);
+    background: var(--wc-surface-alt);
+    font-size: 12.5px;
+    line-height: 1.5;
+    min-width: 0;
+}
+
+.wc-profile-status-bar[data-tone="ok"] {
+    border-color: var(--wc-ok);
+    background: var(--wc-ok-bg);
+}
+
+.wc-profile-status-bar[data-tone="warn"] {
+    border-color: var(--wc-warn);
+    background: var(--wc-warn-bg);
+}
+
+.wc-profile-status-bar[data-tone="danger"] {
+    border-color: var(--wc-danger);
+    background: var(--wc-danger-bg);
+}
+
+.wc-profile-sticky-bar {
+    position: sticky;
+    top: 0;
+    z-index: 4;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 10px 12px;
+    border: 1px solid var(--wc-border-strong);
+    border-radius: 10px;
+    background: var(--wc-bg);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
+}
+
+.wc-profile-chips {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+}
+
+.wc-profile-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-height: 28px;
+    padding: 2px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--wc-border-strong);
+    background: var(--wc-surface-alt);
+    color: var(--wc-ink);
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1.3;
+    max-width: 100%;
+}
+
+.wc-profile-tag button {
+    border: none;
+    background: transparent;
+    color: var(--wc-ink-muted);
+    cursor: pointer;
+    padding: 0 2px;
+    font-size: 13px;
+    line-height: 1;
+}
+
+.wc-profile-tag button:hover {
+    color: var(--wc-danger);
+}
+
+.wc-profile-list {
+    display: flex;
+    flex-direction: column;
+    max-height: min(44vh, 340px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+    border: 1px solid var(--wc-border);
+    border-radius: 10px;
+    background: var(--wc-bg);
+}
+
+.wc-profile-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--wc-border);
+    min-width: 0;
+}
+
+.wc-profile-row:last-child {
+    border-bottom: none;
+}
+
+.wc-profile-row:hover {
+    background: var(--wc-hover);
+}
+
+.wc-profile-actions {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    flex-shrink: 0;
+}
+
+/* ===========================
+ * 统一新建词条弹窗与冲突提示
+ * =========================== */
+dialog.wc-create-dialog,
+.wc-create-dialog {
+    width: min(560px, 94vw);
+}
+
+.wc-conflict-inline {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--wc-warn);
+    background: var(--wc-warn-bg);
+    color: var(--wc-ink);
+    font-size: 12.5px;
+    line-height: 1.5;
+    word-break: break-word;
+}
+
+/* ===========================
+ * 提示约束快捷胶囊
+ * =========================== */
+.wc-quick-chips {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-top: 2px;
+}
+
+dialog.wc-workspace .wc-quick-chip,
+.wc-root .wc-quick-chip,
+.wc-quick-chip {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 32px;
+    padding: 4px 11px;
+    border-radius: 999px;
+    border: 1px solid var(--wc-border-strong);
+    background: var(--wc-surface-elevated);
+    color: var(--wc-ink);
+    font-family: var(--wc-font);
+    font-size: 12.5px;
+    font-weight: 500;
+    line-height: 1.2;
+    cursor: pointer;
+    transition: background-color 140ms var(--wc-ease), border-color 140ms var(--wc-ease);
+}
+
+dialog.wc-workspace .wc-quick-chip:hover,
+dialog.wc-dialog .wc-quick-chip:hover,
+.wc-root .wc-quick-chip:hover,
+.wc-quick-chip:hover {
+    background: var(--wc-hover);
+    border-color: var(--wc-ink);
+}
+
+dialog.wc-workspace .wc-quick-chip.is-active,
+dialog.wc-dialog .wc-quick-chip.is-active,
+.wc-root .wc-quick-chip.is-active,
+.wc-quick-chip.is-active,
+dialog.wc-workspace .wc-quick-chip[aria-pressed="true"],
+dialog.wc-dialog .wc-quick-chip[aria-pressed="true"],
+.wc-root .wc-quick-chip[aria-pressed="true"],
+.wc-quick-chip[aria-pressed="true"] {
+    background: var(--wc-btn-bg);
+    color: var(--wc-btn-ink);
+    border-color: var(--wc-btn-bg);
+    font-weight: 600;
+}
+
+/* ===========================
+ * 待审冲突高亮卡
+ * =========================== */
+.wc-conflict-card {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px 14px;
+    border-radius: 12px;
+    border: 1px solid var(--wc-danger);
+    background: var(--wc-danger-bg);
+    color: var(--wc-ink);
+    font-size: 13px;
+    line-height: 1.55;
+    min-width: 0;
+}
+
+.wc-conflict-item {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 9px;
+    border: 1px solid var(--wc-border);
+    background: var(--wc-bg);
+    font-size: 12.5px;
+    line-height: 1.5;
+    word-break: break-word;
+    min-width: 0;
+}
+
+/* ===========================
+ * 长档恢复引导卡
+ * =========================== */
+.wc-recovery-card {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 16px;
+    border-radius: 14px;
+    border: 1px solid var(--wc-warn);
+    background: var(--wc-warn-bg);
+    color: var(--wc-ink);
+    min-width: 0;
+}
+
+.wc-recovery-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+}
+
+.wc-recovery-diag {
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--wc-border-strong);
+    background: var(--wc-bg);
+    color: var(--wc-ink-muted);
+    font-family: var(--wc-mono);
+    font-size: 12px;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    max-height: 220px;
+    overflow-y: auto;
+}
+
+/* ===========================
+ * API 保存提示与脱敏诊断卡
+ * =========================== */
+.wc-save-hint {
+    font-size: 12.5px;
+    line-height: 1.45;
+    padding: 6px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--wc-border);
+    background: var(--wc-surface-alt);
+    color: var(--wc-ink-muted);
+}
+
+.wc-save-hint[data-state="dirty"] {
+    border-color: var(--wc-warn);
+    background: var(--wc-warn-bg);
+    color: var(--wc-warn);
+    font-weight: 500;
+}
+
+.wc-save-hint[data-state="saved"] {
+    border-color: var(--wc-ok);
+    background: var(--wc-ok-bg);
+    color: var(--wc-ok);
+    font-weight: 500;
+}
+
+.wc-diag-card {
+    min-width: 0;
+}
+
+.wc-diag-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
+}
+
+.wc-diag-item {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--wc-border);
+    background: var(--wc-bg);
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.wc-diag-err {
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--wc-danger);
+    word-break: break-word;
+}
+
+/* ===========================
+ * 自动增量积压状态条
+ * =========================== */
+.wc-backlog-note {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 9px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--wc-border);
+    background: var(--wc-surface-alt);
+    color: var(--wc-ink-muted);
+    font-size: 12.5px;
+    line-height: 1.5;
+    min-width: 0;
+}
+
+.wc-backlog-note[data-tone="warn"] {
+    border-color: var(--wc-warn);
+    background: var(--wc-warn-bg);
+    color: var(--wc-ink);
+}
+
+@media (max-width: 480px) {
+    .wc-profile-row {
+        align-items: flex-start;
+    }
+
+    .wc-profile-actions {
+        width: 100%;
+    }
+
+    .wc-recovery-actions > .wc-btn {
+        flex: 1 1 100%;
     }
 }

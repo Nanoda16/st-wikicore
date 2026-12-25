@@ -97,7 +97,7 @@ export function projectHistoryStart(full, outgoing, start) {
     return count;
 }
 
-// 阶梯式原文窗口裁剪：在同批次编译之间 windowStart 钉死不变，仅超过 historyCap 时按实际超额后移
+// 阶梯式原文窗口裁剪：在同批次编译之间 windowStart 钉死不变，仅超过 historyCap 时按 4 楼步长后移
 export function computeSteppedWindow(chatMessages, {
     compiledThrough = 0,
     overlap = 4,
@@ -131,10 +131,18 @@ export function computeSteppedWindow(chatMessages, {
     }
 
     let stepShifted = false;
-    // 超预算仅移除最少数量的旧消息，始终保留最后一条，即使单条超预算。
-    while (windowTokens > historyCap && windowStart + 1 < totalFloors) {
-        windowTokens -= tokenAt[windowStart++];
+    // 若超出硬上限，按 4 楼固定步长后移起点，保护主模型 Prompt Cache 不因逐楼移动失效；
+    // 当下一步会裁光全部消息时停住，兜底至少保留最后一条，避免单条超长消息被裁空。
+    while (windowTokens > historyCap && windowStart + 4 < totalFloors) {
+        for (let j = windowStart; j < windowStart + 4 && j < totalFloors; j++) {
+            windowTokens -= tokenAt[j];
+        }
+        windowStart += 4;
         stepShifted = true;
+    }
+    if (windowStart >= totalFloors) {
+        windowStart = Math.max(0, totalFloors - 1);
+        windowTokens = tokenAt[windowStart] || 0;
     }
 
     return {
@@ -1030,7 +1038,11 @@ export class ReadPipeline {
                 windowEnd: windowInfo.windowEnd,
                 trimmedCount: windowInfo.trimmedCount,
                 windowTokens: windowInfo.windowTokens,
-                stepShifted: windowInfo.stepShifted
+                stepShifted: windowInfo.stepShifted,
+                keptCount: Math.max(0, windowInfo.windowEnd - windowInfo.windowStart),
+                overlap,
+                historyCap: Number(inj.historyCap ?? 28000),
+                takeoverWindow: Boolean(inj.takeoverWindow)
             },
             pinnedText: assembled.pinnedText,
             pinnedTokens: assembled.pinnedTokens,

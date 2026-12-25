@@ -217,7 +217,7 @@ test('formatDiagnosticsForCopy 对空记录与含敏感字段的脏对象均安�
             apiKey: 'sk-must-not-appear-1234',
             authorization: 'Bearer secret-hdr-token',
             messages: [{ role: 'user', content: '聊天秘密文本' }],
-            errorSummary: '网关异常 Bearer abcdefg sk-inline-key-999 原始片段：这里有聊天正文'
+            errorSummary: 'Authorization=Bearer sk-secret-should-hide-999 rate limit exceeded api_key=abc123 原始片段：这里有聊天正文'
         }
     ]);
 
@@ -226,10 +226,14 @@ test('formatDiagnosticsForCopy 对空记录与含敏感字段的脏对象均安�
     assert.match(text, /preset=on\(6\)/);
     assert.match(text, /http=500/);
     assert.match(text, /elapsed=321ms/);
+    assert.match(text, /Authorization=\[REDACTED\]/);
+    assert.match(text, /api_key=\[REDACTED\]/);
+    assert.equal(text.includes('$1'), false);
+    assert.equal(text.includes('[REDACTED]]'), false);
     assert.equal(text.includes('sk-must-not-appear-1234'), false);
     assert.equal(text.includes('secret-hdr-token'), false);
-    assert.equal(text.includes('abcdefg'), false);
-    assert.equal(text.includes('sk-inline-key-999'), false);
+    assert.equal(text.includes('sk-secret-should-hide-999'), false);
+    assert.equal(text.includes('abc123'), false);
     assert.equal(text.includes('聊天秘密文本'), false);
     assert.equal(text.includes('这里有聊天正文'), false);
 });

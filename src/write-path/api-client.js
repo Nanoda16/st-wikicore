@@ -28,8 +28,8 @@ function redactSecretText(raw, knownSecret = '') {
         text = text.split(secret).join('[REDACTED]');
     }
     text = text
+        .replace(/\b(authorization|x-goog-api-key|api[_-]?key)\s*[:=]\s*(?:Bearer\s+)?[^\s"',;)\]]+/gi, '$1=[REDACTED]')
         .replace(/\bBearer\s+[^\s"',;)\]]+/gi, 'Bearer [REDACTED]')
-        .replace(/\b(?:authorization|x-goog-api-key|api[_-]?key)\s*[:=]\s*[^\s"',;)\]]+/gi, '$1=[REDACTED]')
         .replace(/\bsk-[A-Za-z0-9._-]{4,}/g, '[REDACTED]')
         .replace(/\bAIza[A-Za-z0-9_-]{8,}/g, '[REDACTED]')
         .replace(/\s+/g, ' ')

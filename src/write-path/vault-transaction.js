@@ -59,7 +59,17 @@ function parseFloor(value) {
     return /^\d*$/.test(text) && Number.isSafeInteger(floor) ? floor : NaN;
 }
 
-function mergeFrontmatter(base, current, incoming, respectWriteLocks, reasons, coCreatedEntity) {
+const CONFLICT_REASON_LABELS = {
+    'frontmatter-conflict': '前置元数据两边修改不一致',
+    'line-conflict': '同一小节内容存在冲突修改，无法自动合并',
+    'page-locked': '整页已锁定，禁止自动覆盖',
+    'section-locked': '该小节已锁定，禁止自动覆盖',
+    'corrupt-json': '账本或索引 JSON 已损坏，已保护原文件',
+    'file-conflict': '非 Markdown 文件存在并发冲突，无法自动合并',
+    'head-conflict': '提交期间版本 HEAD 已变化，请基于最新版本重试'
+};
+
+function mergeFrontmatter(base, current, incoming, respectWriteLocks, reasons, coCreatedEntity, addDetail = null) {
     const frontmatter = { ...current, extra: { ...current.extra } };
     let changed = false;
     let destructive = false;
@@ -69,15 +79,22 @@ function mergeFrontmatter(base, current, incoming, respectWriteLocks, reasons, c
         else target[key] = value;
         changed = true;
     };
-    const mergeValue = (before, live, proposed) => {
+    const mergeValue = (before, live, proposed, fieldLabel = '') => {
         if (proposed === before || proposed === live) return live;
         if (live === before) return proposed;
         reasons.add('frontmatter-conflict');
+        if (addDetail) {
+            const sec = fieldLabel ? `frontmatter.${fieldLabel}` : 'frontmatter';
+            const reason = fieldLabel
+                ? `前置元数据字段「${fieldLabel}」两边修改不一致`
+                : CONFLICT_REASON_LABELS['frontmatter-conflict'];
+            addDetail(sec, reason, 'frontmatter-conflict');
+        }
         return live;
     };
-    const mergeScalar = (target, key, before, live, proposed) => {
+    const mergeScalar = (target, key, before, live, proposed, fieldLabel = key) => {
         destructive ||= proposed !== before;
-        set(target, key, mergeValue(before, live, proposed));
+        set(target, key, mergeValue(before, live, proposed, fieldLabel));
     };
     const mergeList = (key) => {
         const before = base[key];
@@ -92,6 +109,9 @@ function mergeFrontmatter(base, current, incoming, respectWriteLocks, reasons, c
         }
         if (removed.length && lineDiff(before, live).length) {
             reasons.add('frontmatter-conflict');
+            if (addDetail) {
+                addDetail(`frontmatter.${key}`, `前置元数据列表「${key}」同时存在删除与修改`, 'frontmatter-conflict');
+            }
             return;
         }
         const kept = removed.length ? lineDiff(live, removed) : live;
@@ -116,7 +136,7 @@ function mergeFrontmatter(base, current, incoming, respectWriteLocks, reasons, c
     }
     for (const key of new Set([...Object.keys(base.extra), ...Object.keys(incoming.extra)])) {
         const read = (extra) => Object.hasOwn(extra, key) ? extra[key] : undefined;
-        mergeScalar(frontmatter.extra, key, read(base.extra), read(current.extra), read(incoming.extra));
+        mergeScalar(frontmatter.extra, key, read(base.extra), read(current.extra), read(incoming.extra), `extra.${key}`);
     }
     for (const key of ['aliases', 'sources', 'tags']) mergeList(key);
 
@@ -131,7 +151,7 @@ function mergeFrontmatter(base, current, incoming, respectWriteLocks, reasons, c
         destructive ||= !advances;
         const mergedFloor = live !== before && advances && liveFloor >= baselineFloor
             ? String(Math.max(liveFloor, proposedFloor))
-            : mergeValue(before, live, proposed);
+            : mergeValue(before, live, proposed, 'updated_through');
         set(frontmatter, 'updated_through', mergedFloor);
     }
 
@@ -154,10 +174,16 @@ export function threeWayMergeFile(base, current, incoming, relPath = '', options
 export function threeWayMergeFileDetailed(base, current, incoming, relPath = '', { respectWriteLocks = true, orderedScene = false } = {}) {
     const reasons = new Set();
     const lockedSections = new Set();
+    const details = [];
+    const addDetail = (section, reason, code) => {
+        if (!details.some((d) => d.path === relPath && d.section === section && d.code === code)) {
+            details.push({ path: relPath, section, reason, code });
+        }
+    };
     let hasDestructiveChange = incoming === null && base != null;
     const finish = (content = current, atomicAborted = false) => {
         const hasConflictReason = [...reasons].some((reason) => reason !== 'section-locked');
-        return {
+        const out = {
             content,
             changed: content !== current,
             conflict: atomicAborted || hasConflictReason,
@@ -166,6 +192,9 @@ export function threeWayMergeFileDetailed(base, current, incoming, relPath = '',
             lockedSections: [...lockedSections],
             hasDestructiveChange
         };
+        // 将结构化冲突定位挂为不可枚举属性，兼顾精确属性契约与向后兼容
+        Object.defineProperty(out, 'details', { value: details, enumerable: false, configurable: true });
+        return out;
     };
 
     if (incoming === undefined || incoming === base) return finish();
@@ -179,6 +208,7 @@ export function threeWayMergeFileDetailed(base, current, incoming, relPath = '',
             const inspect = isLedger ? inspectLedger : inspectEventLinks;
             if (inspect(current ?? undefined).status === 'corrupt' || inspect(incoming ?? undefined).status === 'corrupt') {
                 reasons.add('corrupt-json');
+                addDetail('JSON 内容', CONFLICT_REASON_LABELS['corrupt-json'], 'corrupt-json');
                 return finish();
             }
             if (incoming !== null) {
@@ -187,6 +217,7 @@ export function threeWayMergeFileDetailed(base, current, incoming, relPath = '',
             }
         } catch {
             reasons.add('corrupt-json');
+            addDetail('JSON 内容', CONFLICT_REASON_LABELS['corrupt-json'], 'corrupt-json');
             return finish();
         }
     }
@@ -194,6 +225,7 @@ export function threeWayMergeFileDetailed(base, current, incoming, relPath = '',
         if (current == null && incoming === null) return finish();
         if (fastForward || current === incoming) return finish(incoming);
         reasons.add('file-conflict');
+        addDetail('文件全文', CONFLICT_REASON_LABELS['file-conflict'], 'file-conflict');
         return finish();
     }
 
@@ -211,7 +243,7 @@ export function threeWayMergeFileDetailed(base, current, incoming, relPath = '',
         && curPage.frontmatter.title && curPage.frontmatter.title === inPage.frontmatter.title
         && curPage.frontmatter.category === inPage.frontmatter.category;
     const metadata = incoming === null ? null
-        : mergeFrontmatter(basePage.frontmatter, currentMetadata, inPage.frontmatter, respectWriteLocks, reasons, coCreatedEntity);
+        : mergeFrontmatter(basePage.frontmatter, currentMetadata, inPage.frontmatter, respectWriteLocks, reasons, coCreatedEntity, addDetail);
     hasDestructiveChange ||= Boolean(metadata?.destructive);
     const changes = [];
     for (const key of new Set([...baseSecs.keys(), ...inSecs.keys()])) {
@@ -227,11 +259,17 @@ export function threeWayMergeFileDetailed(base, current, incoming, relPath = '',
 
     if (respectWriteLocks && isPageLocked(curPage)) {
         reasons.add('page-locked');
+        addDetail('整页', CONFLICT_REASON_LABELS['page-locked'], 'page-locked');
         return finish(current, true);
     }
     if (current === incoming || (current == null && incoming === null)) return finish();
     if (!fastForward && (incoming === null || (base != null && current == null))) {
         reasons.add('line-conflict');
+        addDetail(
+            '整页',
+            incoming === null ? '传入版本试图删除该文件，但当前库已有新修改' : '该文件在当前库已被删除，无法直接合入变更',
+            'line-conflict'
+        );
         if (incoming !== null) return finish(current, hasDestructiveChange);
     }
 
@@ -239,9 +277,11 @@ export function threeWayMergeFileDetailed(base, current, incoming, relPath = '',
     for (const { key, baseSec, inSec, baseLines, inLines, removed } of changes) {
         const curSec = curSecs.get(key);
         const heading = inSec?.heading ?? baseSec?.heading;
+        const sectionLabel = heading || '页首正文';
         if (respectWriteLocks && (curSec?.locked ?? hasAbsentSectionLock(curPage, heading))) {
             reasons.add('section-locked');
             lockedSections.add(heading);
+            addDetail(sectionLabel, '该小节已锁定，已跳过自动覆盖', 'section-locked');
             continue;
         }
         // Only a contiguous sibling approval may replace generated snapshot fields.
@@ -263,6 +303,15 @@ export function threeWayMergeFileDetailed(base, current, incoming, relPath = '',
         const curLines = sectionLines(curSec);
         if ((!inSec || removed.length) && (!curSec || lineDiff(baseLines, curLines).length)) {
             reasons.add('line-conflict');
+            addDetail(
+                sectionLabel,
+                !inSec
+                    ? '当前库该小节已有新内容，传入版本试图删除整节'
+                    : (!curSec
+                        ? '当前库已删除该小节，传入版本仍包含对应修改'
+                        : '两侧同时修改或删减了本小节内容，无法自动合并'),
+                'line-conflict'
+            );
             continue;
         }
         // 当前侧保留了所有基准行时，摘除旧行并保留其新增内容。
@@ -324,9 +373,149 @@ function setMergedFile(files, relPath, content) {
     else files[relPath] = content;
 }
 
+// 统一把底层冲突记录规整为可读结构化条目：{ path, section, reason, code }
+export function normalizeConflictDetails(conflicts = []) {
+    const out = [];
+    const seen = new Set();
+    const pushItem = (path, section, reason, code = 'conflict') => {
+        const p = String(path || '').trim() || '未知文件';
+        const s = String(section || '').trim() || '未指明小节';
+        const r = String(reason || '').trim() || '存在合并冲突';
+        const c = String(code || '').trim() || 'conflict';
+        const key = `${p}|${s}|${c}|${r}`;
+        if (seen.has(key)) return;
+        seen.add(key);
+        out.push({ path: p, section: s, reason: r, code: c });
+    };
+    for (const item of Array.isArray(conflicts) ? conflicts : []) {
+        if (!item || typeof item !== 'object') continue;
+        if (Array.isArray(item.details) && item.details.length > 0) {
+            for (const d of item.details) {
+                pushItem(d.path || item.path || item.relPath, d.section, d.reason, d.code);
+            }
+            continue;
+        }
+        if (item.path && item.reason && !item.reasons) {
+            pushItem(item.path, item.section, item.reason, item.code);
+            continue;
+        }
+        const relPath = item.path || item.relPath || '';
+        const reasons = Array.isArray(item.reasons) ? item.reasons : [];
+        const lockedSecs = Array.isArray(item.lockedSections) ? item.lockedSections : [];
+        if (lockedSecs.length > 0) {
+            for (const sec of lockedSecs) {
+                pushItem(relPath, sec, CONFLICT_REASON_LABELS['section-locked'], 'section-locked');
+            }
+        }
+        for (const r of reasons) {
+            if (r === 'section-locked' && lockedSecs.length > 0) continue;
+            const sec = r === 'frontmatter-conflict'
+                ? 'frontmatter'
+                : (r === 'page-locked' ? '整页' : (r === 'head-conflict' ? '版本 HEAD' : (r === 'corrupt-json' ? 'JSON 内容' : '正文小节')));
+            pushItem(relPath, sec, CONFLICT_REASON_LABELS[r] || r, r);
+        }
+        if (reasons.length === 0 && lockedSecs.length === 0) {
+            pushItem(relPath, '未指明小节', '存在合并冲突', 'conflict');
+        }
+    }
+    return out;
+}
+
+// 从冲突报错字符串解析出结构化冲突列表，兼容旧版仅抛出文本的调用链
+export function parseConflictMessage(message = '') {
+    const raw = String(message || '').trim();
+    if (!raw) return [];
+    const body = raw.replace(/^审批合入冲突，待审项已保留[：:]\s*/, '').replace(/^写入冲突[：:]\s*/, '');
+    if (!body) return [];
+    const parts = body.split(/[；;]+/).map((s) => s.trim()).filter(Boolean);
+    const items = [];
+    for (const part of parts) {
+        const mRich = part.match(/^(.+?)[（(]([^）)]+)[）)]\s+\[([^\]]+)\]\s*(.+)$/);
+        if (mRich) {
+            const path = mRich[1].trim();
+            const codes = mRich[2].split(/[、,]/).map((s) => s.trim()).filter(Boolean);
+            const rest = `[${mRich[3]}] ${mRich[4]}`;
+            for (const seg of rest.split(/，(?=\[)/)) {
+                const ms = seg.match(/^\[([^\]]+)\]\s*[：:]?\s*(.+)$/);
+                if (ms) {
+                    items.push({
+                        path,
+                        section: ms[1].trim(),
+                        reason: ms[2].trim(),
+                        code: codes[0] || 'conflict'
+                    });
+                }
+            }
+            continue;
+        }
+        const mBracket = part.match(/^(.+?)\s*\[([^\]]+)\]\s*[：:]\s*(.+)$/);
+        if (mBracket) {
+            items.push({
+                path: mBracket[1].trim(),
+                section: mBracket[2].trim(),
+                reason: mBracket[3].trim(),
+                code: 'conflict'
+            });
+            continue;
+        }
+        const mParen = part.match(/^(.+?)[（(]([^）)]+)[）)]$/);
+        if (mParen) {
+            const path = mParen[1].trim();
+            const inner = mParen[2].split(/[、,]/).map((s) => s.trim()).filter(Boolean);
+            for (const tok of inner) {
+                const label = CONFLICT_REASON_LABELS[tok];
+                items.push({
+                    path,
+                    section: tok === 'frontmatter-conflict' ? 'frontmatter' : (label ? '正文小节' : tok),
+                    reason: label || tok,
+                    code: label ? tok : 'conflict'
+                });
+            }
+            continue;
+        }
+        items.push({ path: '当前批次', section: '批次合入', reason: part, code: 'conflict' });
+    }
+    return items;
+}
+
+// 只读预检某条待审记录与当前库文件之间的结构化冲突详情
+export function inspectReviewConflicts(review, currentFiles = {}, { orderedScene = false, editedSelection = false } = {}) {
+    const pendingDiffs = Array.isArray(review?.fileDiffs) ? review.fileDiffs : [];
+    const collected = [];
+    for (const d of pendingDiffs) {
+        if (!d?.relPath) continue;
+        const before = d.status === 'added' ? undefined : d.before;
+        const incoming = d.status === 'removed' ? null : d.after;
+        const res = threeWayMergeFileDetailed(before, currentFiles[d.relPath], incoming, d.relPath, {
+            orderedScene: orderedScene && !editedSelection
+        });
+        if (res.conflict || res.atomicAborted) {
+            collected.push({
+                relPath: d.relPath,
+                reasons: res.reasons,
+                lockedSections: res.lockedSections,
+                details: res.details
+            });
+        }
+    }
+    return normalizeConflictDetails(collected);
+}
+
 export function formatMergeConflicts(conflicts) {
-    return conflicts.map(({ relPath, reasons, lockedSections }) =>
-        relPath + '（' + [...reasons, ...lockedSections].join('、') + '）').join('；');
+    return (Array.isArray(conflicts) ? conflicts : []).map((c) => {
+        if (!c || typeof c !== 'object') return '';
+        const relPath = c.relPath || c.path || '未知文件';
+        const tags = [...(Array.isArray(c.reasons) ? c.reasons : []), ...(Array.isArray(c.lockedSections) ? c.lockedSections : [])];
+        const base = tags.length > 0 ? `${relPath}（${tags.join('、')}）` : relPath;
+        if (Array.isArray(c.details) && c.details.length > 0) {
+            const extra = c.details.map((d) => `[${d.section}] ${d.reason}`).join('，');
+            return `${base} ${extra}`;
+        }
+        if (c.section || c.reason) {
+            return `${base} [${c.section || '正文小节'}] ${c.reason || ''}`.trim();
+        }
+        return base;
+    }).filter(Boolean).join('；');
 }
 export async function commitVaultTransaction({
     vcs,
@@ -422,9 +611,22 @@ export async function commitVaultTransaction({
         const previous = conflictByPath.get(relPath);
         const reasons = [...new Set([...(previous?.reasons || []), ...result.reasons])];
         const sections = [...new Set([...(previous?.lockedSections || []), ...result.lockedSections])];
-        conflictByPath.set(relPath, {
-            relPath, reasons, atomicAborted: result.atomicAborted || Boolean(previous?.atomicAborted), lockedSections: sections
-        });
+        const details = [...(previous?.details || [])];
+        for (const d of (result.details || [])) {
+            if (!details.some((x) => x.path === d.path && x.section === d.section && x.code === d.code)) {
+                details.push(d);
+            }
+        }
+        const entry = {
+            relPath,
+            reasons,
+            atomicAborted: result.atomicAborted || Boolean(previous?.atomicAborted),
+            lockedSections: sections
+        };
+        // 挂接不可枚举的结构化定位信息，不改变原有冲突对象可枚举键契约
+        Object.defineProperty(entry, 'path', { value: relPath, enumerable: false, configurable: true });
+        Object.defineProperty(entry, 'details', { value: details, enumerable: false, configurable: true });
+        conflictByPath.set(relPath, entry);
     };
     const enforceWriteLocks = (referenceFiles) => {
         if (!respectWriteLocks) return;
@@ -545,7 +747,11 @@ export async function commitVaultTransaction({
                     .filter((key) => parentFiles[key] !== finalFiles[key]);
                 for (const relPath of changedPaths.length ? changedPaths : ['HEAD']) {
                     recordConflict(relPath, {
-                        conflict: true, reasons: ['head-conflict'], atomicAborted: true, lockedSections: []
+                        conflict: true,
+                        reasons: ['head-conflict'],
+                        atomicAborted: true,
+                        lockedSections: [],
+                        details: [{ path: relPath, section: '版本 HEAD', reason: CONFLICT_REASON_LABELS['head-conflict'], code: 'head-conflict' }]
                     });
                 }
                 return abort();

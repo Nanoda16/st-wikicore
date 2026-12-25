@@ -3,6 +3,7 @@
 import { buildLegacyConflictChecklist, detectLegacyXiaoBaiXData } from '../migrate/cold-start.js';
 import { exportObsidianZipWithMeta, importObsidianZip, previewObsidianZipImport } from '../storage/obsidian-zip.js';
 import { runCombinedLint } from '../write-path/rp-lint.js';
+import { inspectReviewConflicts, normalizeConflictDetails, parseConflictMessage } from '../write-path/vault-transaction.js';
 import {
     canShareFile,
     createKeptBlobUrl,
@@ -60,8 +61,56 @@ export function buildLintAgentPrompt(issues = [], { maxItems = 15 } = {}) {
     return lines.join('\n');
 }
 
+function resolveConflictItems(err, fallbackReview = null, liveItems = null) {
+    if (Array.isArray(liveItems) && liveItems.length > 0) {
+        return normalizeConflictDetails(liveItems);
+    }
+    if (Array.isArray(err?.conflicts) && err.conflicts.length > 0) {
+        return normalizeConflictDetails(err.conflicts);
+    }
+    const parsed = parseConflictMessage(err?.message || String(err || ''));
+    if (parsed.length > 0) return parsed;
+    return [{
+        path: fallbackReview?.batchId || '当前批次',
+        section: '批次合入',
+        reason: String(err?.message || err || '发生冲突'),
+        code: 'conflict'
+    }];
+}
+
+function renderConflictCardHtml(conflictEntry, availablePaths = new Set()) {
+    const items = Array.isArray(conflictEntry?.items) ? conflictEntry.items : [];
+    const listHtml = items.map((item) => {
+        const canFocus = item.path && availablePaths.has(item.path);
+        return `
+            <div class="wc-conflict-item">
+                <div class="wc-grow" style="min-width:0;">
+                    <div class="wc-row" style="gap:6px;">
+                        <span class="wc-mono" style="font-size:12.5px;font-weight:600;overflow-wrap:anywhere;">${esc(item.path)}</span>
+                        <span class="wc-tag wc-tag-danger">${esc(item.section)}</span>
+                    </div>
+                    <div style="font-size:12.5px;margin-top:2px;line-height:1.45;">${esc(item.reason)}</div>
+                </div>
+                ${canFocus ? `<button type="button" class="wc-btn wc-btn-sm" data-focus-conflict-file="${esc(item.path)}">展开冲突文件微调</button>` : ''}
+            </div>
+        `;
+    }).join('');
+    return `
+        <div class="wc-conflict-card" role="alert">
+            <div class="wc-row" style="justify-content:space-between;align-items:flex-start;">
+                <div class="wc-grow">
+                    <strong>合并冲突，已停在此批次</strong>
+                    <div class="wc-muted" style="font-size:12px;margin-top:2px;">未静默覆盖任何文件；当前批次及后续批次均已保留待审。</div>
+                </div>
+                <button type="button" class="wc-btn wc-btn-sm wc-btn-ghost" data-dismiss-conflict>收起提示</button>
+            </div>
+            <div class="wc-list" style="margin-top:6px;gap:6px;">${listHtml}</div>
+        </div>
+    `;
+}
+
 // 只处理点按时明确列入确认的批次，不追赶运行期间产生的新待审。
-export async function approveReviewSequence(queue, reviews, sameVault = () => true) {
+export async function approveReviewSequence(queue, reviews, sameVault = () => true, options = {}) {
     const applied = [];
     for (const review of reviews) {
         try {
@@ -69,10 +118,25 @@ export async function approveReviewSequence(queue, reviews, sameVault = () => tr
             await queue.approveReview(review.id);
             applied.push(review.batchId);
         } catch (err) {
-            return { applied, stopped: review.batchId, error: String(err?.message || err) };
+            let liveItems = null;
+            if (typeof options?.inspectConflicts === 'function') {
+                try {
+                    liveItems = await options.inspectConflicts(review, err);
+                } catch {
+                    liveItems = null;
+                }
+            }
+            const conflicts = resolveConflictItems(err, review, liveItems);
+            return {
+                applied,
+                stopped: review.batchId,
+                stoppedReviewId: review.id,
+                error: String(err?.message || err),
+                conflicts
+            };
         }
     }
-    return { applied, stopped: null, error: '' };
+    return { applied, stopped: null, stoppedReviewId: null, error: '', conflicts: [] };
 }
 
 export function createReviewHistoryTab(app) {
@@ -80,26 +144,72 @@ export function createReviewHistoryTab(app) {
     let lastLintMeta = { vaultId: null, commitId: null, checkedAt: 0 };
     let dismissedIssueKeys = new Set();
     let lastExportArtifact = null; // { filename, blob, url, byteLength, fileCount, wikiCount, rawCount }
+    let conflictState = { vaultId: null, byReviewId: new Map() };
 
     const issueKey = (iss) => `${iss?.severity || ''}|${iss?.code || ''}|${iss?.page_id || ''}|${String(iss?.detail || '').slice(0, 60)}`;
+
+    const inspectLiveReviewConflicts = async (review, editedSelection = false) => {
+        if (!review?.fileDiffs?.length || !app.vcs?.getHeadCommit || !app.vcs?.readTreeFiles) return null;
+        const headNow = await app.vcs.getHeadCommit();
+        if (!headNow?.tree) return null;
+        const curFiles = await app.vcs.readTreeFiles(headNow.tree);
+        const sibling = Boolean(review.parentCommitId && headNow?.reviewBaseCommitId === review.parentCommitId);
+        const liveFloor = Number(headNow?.compiledThrough || 0);
+        const adjacent = sibling && Number(review.floorRange?.[0]) === liveFloor + 1;
+        const details = inspectReviewConflicts(review, curFiles, { orderedScene: adjacent, editedSelection });
+        return details.length > 0 ? details : null;
+    };
 
     return async function renderReviewHistory(container) {
         const settings = app.settingsStore.get();
         const revPolicy = settings.review.policy;
         const flags = settings.review.riskFlags;
-        const qState = app.jobQueue.getState();
-        const head = await app.vcs.getHeadCommit();
-        const history = head ? await app.vcs.getHistory(head.commitId, 40) : [];
+        const qState = app.jobQueue?.getState?.() || { reviews: [] };
+        const loadStatus = app.getChatLoadStatus?.() || null;
+        const loadBlocked = Boolean(loadStatus?.blocked);
 
-        // 切换聊天记忆库后自动清空旧聊天的体检报告与忽略列表
-        const curVaultId = head?.vaultId || app.vcs.activeVaultId || null;
+        let head = null;
+        let history = [];
+        let readError = '';
+        if (app.vcs?.getHeadCommit) {
+            try {
+                head = await app.vcs.getHeadCommit();
+                history = head && app.vcs.getHistory ? await app.vcs.getHistory(head.commitId, 40) : [];
+            } catch (err) {
+                readError = String(err?.message || err);
+            }
+        }
+
+        // 切换聊天记忆库后自动清空旧聊天的体检报告、忽略列表与冲突提示
+        const curVaultId = head?.vaultId || app.vcs?.activeVaultId || null;
         if (lastLintMeta.vaultId && curVaultId && lastLintMeta.vaultId !== curVaultId) {
             lastLintReport = null;
             lastLintMeta = { vaultId: null, commitId: null, checkedAt: 0 };
             dismissedIssueKeys = new Set();
         }
+        if (conflictState.vaultId && curVaultId && conflictState.vaultId !== curVaultId) {
+            conflictState = { vaultId: curVaultId, byReviewId: new Map() };
+        } else if (!conflictState.vaultId && curVaultId) {
+            conflictState.vaultId = curVaultId;
+        }
+        const liveReviewIds = new Set((qState.reviews || []).map((r) => r.id));
+        for (const rid of [...conflictState.byReviewId.keys()]) {
+            if (!liveReviewIds.has(rid)) conflictState.byReviewId.delete(rid);
+        }
 
         container.innerHTML = '';
+
+        if (loadBlocked || readError) {
+            const protectNote = document.createElement('div');
+            protectNote.className = 'wc-callout wc-callout-warn';
+            protectNote.style.marginBottom = '10px';
+            protectNote.style.fontSize = '12.5px';
+            protectNote.style.lineHeight = '1.5';
+            protectNote.textContent = loadBlocked
+                ? '当前处于加载保护态，已暂停待审合入、体检与版本回滚等写入操作。下方完整备份导出、导入与配置恢复区仍可直接使用。'
+                : `读取当前记忆库版本历史失败：${readError}。下方备份导出、导入与配置恢复区仍可直接使用。`;
+            container.appendChild(protectNote);
+        }
 
         // 1. 审核拦截风控策略
         const policySec = document.createElement('section');
@@ -149,29 +259,63 @@ export function createReviewHistoryTab(app) {
         // 按楼层从早到晚展示：审批有强制顺序（见 approveReview），界面顺序必须与之一致，
         // 不能再用队列的 unshift 倒序诱导用户先批晚批次
         const sortedReviews = [...qState.reviews].sort((a, b) => Number(a.floorRange?.[0] ?? 0) - Number(b.floorRange?.[0] ?? 0));
-        const vault = app.vcs.activeVaultId;
+        const vault = app.vcs?.activeVaultId;
         const localReviews = sortedReviews.filter(r => vault && r.vaultId === vault);
+        let scrollToReviewId = '';
         if (localReviews.length > 1) {
             const btn = document.createElement('button');
             btn.type = 'button'; btn.className = 'wc-btn wc-btn-sm';
             btn.textContent = '按顺序批量审批（遇冲突停止）';
+            btn.disabled = loadBlocked;
             btn.onclick = async () => {
+                if (app.getChatLoadStatus?.()?.blocked) {
+                    showToast('当前处于加载保护态，暂不可审批'); return;
+                }
                 if (revSec.querySelector('.wc-diff-pick:not(:checked)') ||
                     [...revSec.querySelectorAll('.wc-diff-edit')].some(e => e.value !== e.defaultValue)) {
                     showToast('请先逐批合入或撤销已勾选/微调的修改'); return;
                 }
                 if (!window.confirm('按楼层顺序审批当前库的 ' + localReviews.length + ' 个完整批次？遇冲突保留该批及后续批次，不强制覆盖。')) return;
                 btn.disabled = true;
-                const result = await approveReviewSequence(app.jobQueue, localReviews, () => app.vcs.activeVaultId === vault);
+                const result = await approveReviewSequence(
+                    app.jobQueue,
+                    localReviews,
+                    () => app.vcs?.activeVaultId === vault,
+                    {
+                        inspectConflicts: async (review) => inspectLiveReviewConflicts(review, false)
+                    }
+                );
+                if (result.stopped && result.stoppedReviewId) {
+                    conflictState.byReviewId.set(result.stoppedReviewId, {
+                        batchId: result.stopped,
+                        message: result.error,
+                        items: result.conflicts || []
+                    });
+                    scrollToReviewId = result.stoppedReviewId;
+                }
+                for (const batchId of result.applied) {
+                    const hit = localReviews.find((r) => r.batchId === batchId);
+                    if (hit) conflictState.byReviewId.delete(hit.id);
+                }
                 app.syncStatus();
-                showToast('已合入 ' + result.applied.length + ' 批' + (result.error ? '；停止于 ' + result.stopped + '：' + result.error : ''));
-                renderReviewHistory(container);
+                showToast(
+                    result.error
+                        ? `已合入 ${result.applied.length} 批，已停在 ${result.stopped}，请在卡片顶部查看冲突详情`
+                        : `已合入 ${result.applied.length} 批`
+                );
+                await renderReviewHistory(container);
+                if (scrollToReviewId) {
+                    const target = [...container.querySelectorAll('[data-review-id]')].find((el) => el.dataset.reviewId === scrollToReviewId);
+                    target?.querySelector('.wc-conflict-card')?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+                }
             };
             revSec.appendChild(btn);
         }
         for (const rev of sortedReviews) {
             const box = document.createElement('div');
             box.className = 'wc-section-block';
+            box.dataset.reviewId = rev.id;
+            const availablePaths = new Set((rev.fileDiffs || []).map((d) => d.relPath).filter(Boolean));
             const reasonsHtml = (rev.reasons || []).length > 0
                 ? `<div class="wc-review-reasons">${(rev.reasons || []).map((r) => `<div class="wc-review-reason">${esc(r)}</div>`).join('')}</div>`
                 : '';
@@ -182,8 +326,8 @@ export function createReviewHistoryTab(app) {
                         ${reasonsHtml}
                     </div>
                     <div class="wc-row">
-                        <button type="button" class="wc-btn wc-btn-sm wc-btn-primary" data-approve="${esc(rev.id)}">合入已勾选变更</button>
-                        <button type="button" class="wc-btn wc-btn-sm wc-btn-danger" data-reject="${esc(rev.id)}">驳回整批</button>
+                        <button type="button" class="wc-btn wc-btn-sm wc-btn-primary" data-approve="${esc(rev.id)}" ${loadBlocked ? 'disabled' : ''}>合入已勾选变更</button>
+                        <button type="button" class="wc-btn wc-btn-sm wc-btn-danger" data-reject="${esc(rev.id)}" ${loadBlocked ? 'disabled' : ''}>驳回整批</button>
                     </div>
                 </div>
                 <div class="wc-row">
@@ -192,15 +336,16 @@ export function createReviewHistoryTab(app) {
                 <div class="wc-list" data-diff-list hidden></div>
             `;
 
-            // 懒渲染：Diff 与全文编辑框只在用户展开这一条待审时才生成 DOM。
+            // 懒渲染：Diff 与全文编辑框只在用户展开这一条待审或点击定位冲突文件时才生成 DOM。
             // 以前一次性渲染全部待审的全部文件全文，囤十几条就能把手机页面拖死。
             let diffsRendered = false;
-            box.querySelector('[data-expand-diffs]').addEventListener('click', (ev) => {
+            const expandBtn = box.querySelector('[data-expand-diffs]');
+            const ensureDiffsExpanded = () => {
                 const list = box.querySelector('[data-diff-list]');
                 if (!diffsRendered) {
                     diffsRendered = true;
                     list.innerHTML = (rev.fileDiffs || []).map((d, idx) => `
-                        <div class="wc-section-block" style="border-top:none;padding-top:8px;">
+                        <div class="wc-section-block" data-diff-row="${esc(d.relPath)}" style="border-top:none;padding-top:8px;">
                             <div class="wc-row">
                                 <label class="wc-check-row" style="min-height:34px;">
                                     <input type="checkbox" class="wc-diff-pick" data-rel="${esc(d.relPath)}" checked />
@@ -221,11 +366,60 @@ export function createReviewHistoryTab(app) {
                         });
                     });
                 }
-                list.hidden = !list.hidden;
-                ev.currentTarget.textContent = list.hidden ? `展开 ${(rev.fileDiffs || []).length} 个文件变更` : '收起文件变更';
+                list.hidden = false;
+                if (expandBtn) expandBtn.textContent = '收起文件变更';
+                return list;
+            };
+
+            const mountConflictCard = (conflictEntry) => {
+                box.querySelector('.wc-conflict-card')?.remove();
+                if (!conflictEntry || !conflictEntry.items?.length) return;
+                const holder = document.createElement('div');
+                holder.innerHTML = renderConflictCardHtml(conflictEntry, availablePaths);
+                const card = holder.firstElementChild;
+                if (!card) return;
+                card.querySelector('[data-dismiss-conflict]')?.addEventListener('click', () => {
+                    conflictState.byReviewId.delete(rev.id);
+                    card.remove();
+                });
+                card.querySelectorAll('[data-focus-conflict-file]').forEach((focusBtn) => {
+                    focusBtn.addEventListener('click', () => {
+                        const targetPath = focusBtn.dataset.focusConflictFile;
+                        const list = ensureDiffsExpanded();
+                        const editor = [...list.querySelectorAll('.wc-diff-edit')].find((el) => el.dataset.rel === targetPath);
+                        if (editor) {
+                            editor.hidden = false;
+                            editor.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+                            editor.focus?.();
+                        } else {
+                            const row = [...list.querySelectorAll('[data-diff-row]')].find((el) => el.dataset.diffRow === targetPath);
+                            row?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+                        }
+                    });
+                });
+                box.insertBefore(card, box.firstChild);
+            };
+
+            const existingConflict = conflictState.byReviewId.get(rev.id);
+            if (existingConflict) {
+                mountConflictCard(existingConflict);
+            }
+
+            expandBtn.addEventListener('click', () => {
+                const list = box.querySelector('[data-diff-list]');
+                if (list.hidden) {
+                    ensureDiffsExpanded();
+                } else {
+                    list.hidden = true;
+                    expandBtn.textContent = `展开 ${(rev.fileDiffs || []).length} 个文件变更`;
+                }
             });
 
             box.querySelector('[data-approve]').addEventListener('click', async () => {
+                if (app.getChatLoadStatus?.()?.blocked) {
+                    showToast('当前处于加载保护态，暂不可审批');
+                    return;
+                }
                 // 未展开 Diff 时传 null = 整批按三方合并合入；展开后才按勾选/微调合入
                 const checks = box.querySelectorAll('.wc-diff-pick');
                 let approvedMap = null;
@@ -241,16 +435,33 @@ export function createReviewHistoryTab(app) {
                 try {
                     await app.jobQueue.approveReview(rev.id, approvedMap);
                 } catch (err) {
-                    showToast(String(err?.message || err));
+                    let liveItems = null;
+                    try {
+                        liveItems = await inspectLiveReviewConflicts(rev, Boolean(approvedMap));
+                    } catch {
+                        liveItems = null;
+                    }
+                    const items = resolveConflictItems(err, rev, liveItems);
+                    const entry = { batchId: rev.batchId, message: String(err?.message || err), items };
+                    conflictState.byReviewId.set(rev.id, entry);
+                    mountConflictCard(entry);
+                    box.querySelector('.wc-conflict-card')?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+                    showToast(`批处理冲突，已在卡片顶部展示定位详情`);
                     return;
                 }
+                conflictState.byReviewId.delete(rev.id);
                 app.syncStatus();
                 showToast(`已合入待审批次 ${rev.batchId}`);
                 renderReviewHistory(container);
             });
 
             box.querySelector('[data-reject]').addEventListener('click', async () => {
+                if (app.getChatLoadStatus?.()?.blocked) {
+                    showToast('当前处于加载保护态，暂不可驳回');
+                    return;
+                }
                 await app.jobQueue.rejectReview(rev.id);
+                conflictState.byReviewId.delete(rev.id);
                 app.syncStatus();
                 showToast(`已驳回 ${rev.batchId}`);
                 renderReviewHistory(container);
@@ -279,7 +490,7 @@ export function createReviewHistoryTab(app) {
                 <h3 class="wc-section-title">全库健康体检</h3>
                 <div class="wc-row">
                     ${lastLintReport ? '<button type="button" class="wc-btn wc-btn-sm wc-btn-ghost" id="wc-clear-lint-btn">清空列表</button>' : ''}
-                    <button type="button" class="wc-btn wc-btn-primary wc-btn-sm" id="wc-run-lint-btn">${lintOutdated ? '重新全库体检' : '一键全库体检'}</button>
+                    <button type="button" class="wc-btn wc-btn-primary wc-btn-sm" id="wc-run-lint-btn" ${loadBlocked ? 'disabled' : ''}>${lintOutdated ? '重新全库体检' : '一键全库体检'}</button>
                 </div>
             </div>
             ${lintOutdated ? `
@@ -452,9 +663,10 @@ export function createReviewHistoryTab(app) {
         });
         container.appendChild(lintSec);
 
-        // 4. 版本时光机与 Obsidian .zip / 脱敏配置导入导出
+        // 4. 版本时光机与 Obsidian .zip / 脱敏配置导入导出（加载保护态下保持备份恢复区可用）
         const histSec = document.createElement('section');
         histSec.className = 'wc-section';
+        histSec.setAttribute('data-section', 'backup-restore');
         histSec.innerHTML = `
             <div class="wc-section-head">
                 <h3 class="wc-section-title">版本时光机与备份互通</h3>
@@ -491,13 +703,13 @@ export function createReviewHistoryTab(app) {
                                 <div class="wc-muted" style="font-size:12px;">${esc(dt)}</div>
                             </div>
                             <div class="wc-row wc-history-actions">
-                                <button type="button" class="wc-btn wc-btn-sm" data-star="${esc(c.commitId)}">${c.starTag ? '取消星标' : '星标'}</button>
-                                <button type="button" class="wc-btn wc-btn-sm ${isHead ? '' : 'wc-btn-primary'}" data-rollback="${esc(c.commitId)}" ${isHead ? 'disabled' : ''}>回滚至此</button>
-                                <button type="button" class="wc-btn wc-btn-sm wc-btn-danger" data-del-commit="${esc(c.commitId)}" ${isHead ? 'disabled' : ''}>删除备份</button>
+                                <button type="button" class="wc-btn wc-btn-sm" data-star="${esc(c.commitId)}" ${loadBlocked ? 'disabled' : ''}>${c.starTag ? '取消星标' : '星标'}</button>
+                                <button type="button" class="wc-btn wc-btn-sm ${isHead ? '' : 'wc-btn-primary'}" data-rollback="${esc(c.commitId)}" ${isHead || loadBlocked ? 'disabled' : ''}>回滚至此</button>
+                                <button type="button" class="wc-btn wc-btn-sm wc-btn-danger" data-del-commit="${esc(c.commitId)}" ${isHead || loadBlocked ? 'disabled' : ''}>删除备份</button>
                             </div>
                         </div>
                     `;
-                }).join('') || '<div class="wc-muted" style="padding:10px 0;">暂无版本历史</div>'}
+                }).join('') || `<div class="wc-muted" style="padding:10px 0;">${loadBlocked ? '当前处于加载保护态，暂不展示版本回滚列表；上方备份导出与导入仍可操作。' : '暂无版本历史'}</div>`}
             </div>
         `;
 
@@ -527,8 +739,8 @@ export function createReviewHistoryTab(app) {
         cleanBtn.className = 'wc-row';
         cleanBtn.style.marginTop = '10px';
         cleanBtn.innerHTML = `
-            <button type="button" class="wc-btn wc-btn-danger" id="wc-clean-backups">清理未星标的旧备份（保留当前版本与星标）</button>
-            <button type="button" class="wc-btn" id="wc-gc-blobs">清理孤立存储块 (GC)</button>
+            <button type="button" class="wc-btn wc-btn-danger" id="wc-clean-backups" ${loadBlocked ? 'disabled' : ''}>清理未星标的旧备份（保留当前版本与星标）</button>
+            <button type="button" class="wc-btn" id="wc-gc-blobs" ${loadBlocked ? 'disabled' : ''}>清理孤立存储块 (GC)</button>
         `;
         histSec.appendChild(cleanBtn);
         cleanBtn.querySelector('#wc-clean-backups').addEventListener('click', async () => {
@@ -712,7 +924,7 @@ export function createReviewHistoryTab(app) {
             const file = zipInput.files?.[0];
             zipInput.value = '';
             if (!file) return;
-            if (app.jobQueue.getState().isRunning || app.vcs.isWriting()) {
+            if (app.jobQueue?.getState?.()?.isRunning || app.vcs?.isWriting?.()) {
                 showToast('编译或写入任务进行中，请暂停或完成后再导入备份', 'warn');
                 return;
             }

@@ -166,6 +166,12 @@ export function createInjectionTab(app) {
                 <input type="checkbox" id="wc-takeover-win" ${inj.takeoverWindow ? 'checked' : ''} />
                 <span>接管阶梯式原文窗口裁剪，保护主模型 Prompt Cache</span>
             </label>
+            <div class="wc-callout" style="font-size:12.5px;line-height:1.55;">
+                <strong>三项边界说明：</strong>
+                自动隐藏只折叠酒馆聊天历史里的旧楼层，不删 Wiki 词条；
+                原文窗口上限决定发给主模型的聊天正文长度；
+                Wiki 召回预算独立控制百科注入量，彼此互不挤占。
+            </div>
             <label class="wc-check-row" style="min-height:32px;">
                 <input type="checkbox" id="wc-character-only-mode" ${inj.injectEpisodeSummaries === false ? 'checked' : ''} />
                 <span>仅注入人物状态与设定，跳过剧情摘要、进行中事件与人物历史流水账，适合搭配其他记忆插件</span>
@@ -219,6 +225,31 @@ export function createInjectionTab(app) {
         const hardTruncHits = allViewHits.filter((h) => h.trimmedBy === 'hard_truncate' || h.truncatedBy === 'charTokenBudget' || h.charBudgetTruncated);
         const hasRecallTrunc = Boolean(droppedHits.length > 0 || recallTruncHits.length > 0);
         const hasCharTrim = Boolean(smartPrunedHits.length > 0 || hardTruncHits.length > 0);
+        const hasHeavyRecallTrunc = Boolean(
+            droppedHits.length >= 2
+            || recallTruncHits.length >= 2
+            || (droppedHits.length + recallTruncHits.length > 0 && droppedHits.length + recallTruncHits.length >= Math.max(1, allViewHits.length / 2))
+        );
+
+        const winMeta = viewInspect?.windowInfo || null;
+        const winStart = Number(winMeta?.windowStart ?? 0);
+        const winEnd = Number(winMeta?.windowEnd ?? 0);
+        const winKept = Number.isFinite(Number(winMeta?.keptCount)) ? Number(winMeta.keptCount) : Math.max(0, winEnd - winStart);
+        const winTrimmed = Number(winMeta?.trimmedCount ?? winStart);
+        const winTokens = Number(winMeta?.windowTokens ?? 0);
+        const winOverlap = Number(winMeta?.overlap ?? inj.overlap ?? 4);
+        const winHistoryCap = Number(winMeta?.historyCap ?? inj.historyCap ?? 28000);
+        const winTakeover = winMeta?.takeoverWindow !== undefined ? Boolean(winMeta.takeoverWindow) : Boolean(inj.takeoverWindow);
+        const narrowWindowReasons = [];
+        if (viewInspect && winTakeover && winEnd > 0) {
+            if (winTrimmed > 0 && (winKept <= 2 || (winOverlap >= 2 && winKept < winOverlap))) {
+                narrowWindowReasons.push(`本轮已裁掉前 ${winTrimmed} 楼，仅保留最近 ${winKept} 楼，低于重叠缓冲 ${winOverlap} 楼或仅剩极少对话，当前约 ${winTokens} tok。`);
+            }
+            if (winTokens > winHistoryCap) {
+                narrowWindowReasons.push(`当前保留楼层已达 ${winTokens} tok，超出原文窗口上限 ${winHistoryCap} tok，可能存在单条超长消息，已触发兜底保留至少最后一条。`);
+            }
+        }
+        const hasNarrowWindow = narrowWindowReasons.length > 0;
 
         const formatTrimDetail = (h) => {
             const rawT = Number(h.rawTokens || 0);
@@ -322,9 +353,16 @@ export function createInjectionTab(app) {
                             : ''}
                     </div>
                 ` : ''}
+                ${hasNarrowWindow ? `
+                    <div class="wc-callout wc-callout-warn" style="margin:6px 0;font-size:12.5px;line-height:1.55;">
+                        <strong>原文窗口极窄，主模型可能出现“失忆”：</strong>
+                        ${narrowWindowReasons.map((line) => `<div>${esc(line)}</div>`).join('')}
+                        <div class="wc-muted" style="margin-top:4px;">请先调大下方「原文窗口硬上限 historyCap」，并确认没有把近期对话误隐藏；Wiki 召回预算与原文窗口相互独立。</div>
+                    </div>
+                ` : ''}
                 ${(hasRecallTrunc || hasCharTrim) ? `
                     <div class="wc-callout ${hardTruncHits.length > 0 || hasRecallTrunc ? 'wc-callout-warn' : ''}" style="margin:6px 0;font-size:12.5px;line-height:1.55;">
-                        <strong>${hardTruncHits.length > 0 || hasRecallTrunc ? '预算截断明细：' : '单页预算智能瘦身：'}</strong>
+                        <strong>${hasHeavyRecallTrunc ? '动态召回大量超预算被砍：' : (hardTruncHits.length > 0 || hasRecallTrunc ? '预算截断明细：' : '单页预算智能瘦身：')}</strong>
                         ${trimNoticeLines.map((line) => `<div>${esc(line)}</div>`).join('')}
                         <div class="wc-muted" style="margin-top:4px;">${esc(trimAdvice)}</div>
                     </div>

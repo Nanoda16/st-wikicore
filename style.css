@@ -26,9 +26,9 @@ dialog.wc-dialog {
     --wc-btn-ink: #ffffff;
     --wc-accent: #1d1d1f;
     --wc-hover: rgba(0, 0, 0, 0.045);
-    --wc-ok: #15803d;
+    --wc-ok: #166534;
     --wc-ok-bg: rgba(21, 128, 61, 0.09);
-    --wc-warn: #b45309;
+    --wc-warn: #92400e;
     --wc-warn-bg: rgba(180, 83, 9, 0.09);
     --wc-danger: #b91c1c;
     --wc-danger-bg: rgba(185, 28, 28, 0.09);
@@ -101,9 +101,9 @@ dialog.wc-dialog[data-wc-theme="light"] {
     --wc-btn-ink: #ffffff;
     --wc-accent: #1d1d1f;
     --wc-hover: rgba(0, 0, 0, 0.045);
-    --wc-ok: #15803d;
+    --wc-ok: #166534;
     --wc-ok-bg: rgba(21, 128, 61, 0.09);
-    --wc-warn: #b45309;
+    --wc-warn: #92400e;
     --wc-warn-bg: rgba(180, 83, 9, 0.09);
     --wc-danger: #b91c1c;
     --wc-danger-bg: rgba(185, 28, 28, 0.09);
@@ -156,9 +156,9 @@ dialog.wc-dialog[data-wc-theme="dark"] {
         --wc-btn-ink: light-dark(#ffffff, #1d1d1f);
         --wc-accent: light-dark(#1d1d1f, #e5e5ea);
         --wc-hover: light-dark(rgba(0, 0, 0, 0.045), rgba(255, 255, 255, 0.06));
-        --wc-ok: light-dark(#15803d, #4ade80);
+        --wc-ok: light-dark(#166534, #4ade80);
         --wc-ok-bg: light-dark(rgba(21, 128, 61, 0.09), rgba(74, 222, 128, 0.12));
-        --wc-warn: light-dark(#b45309, #fbbf24);
+        --wc-warn: light-dark(#92400e, #fbbf24);
         --wc-warn-bg: light-dark(rgba(180, 83, 9, 0.09), rgba(251, 191, 36, 0.12));
         --wc-danger: light-dark(#b91c1c, #f87171);
         --wc-danger-bg: light-dark(rgba(185, 28, 28, 0.09), rgba(248, 113, 113, 0.13));
@@ -2719,13 +2719,16 @@ dialog.wc-profile-dialog,
     min-height: 28px;
     padding: 2px 9px;
     border-radius: 999px;
-    border: 1px solid var(--wc-border-strong);
-    background: var(--wc-surface-alt);
-    color: var(--wc-ink);
     font-size: 12px;
     font-weight: 500;
     line-height: 1.3;
     max-width: 100%;
+}
+
+.wc-profile-tag:not(.wc-tag-ok):not(.wc-tag-warn):not(.wc-tag-danger) {
+    border: 1px solid var(--wc-border-strong);
+    background: var(--wc-surface-alt);
+    color: var(--wc-ink);
 }
 
 .wc-profile-tag button {
@@ -2787,6 +2790,22 @@ dialog.wc-profile-dialog,
 dialog.wc-create-dialog,
 .wc-create-dialog {
     width: min(560px, 94vw);
+}
+
+@media (max-width: 600px) {
+    dialog.wc-create-dialog,
+    .wc-create-dialog {
+        width: 100vw;
+        max-width: 100vw;
+        max-height: 92vh;
+        max-height: 92dvh;
+    }
+}
+
+.wc-create-fields {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
 }
 
 .wc-conflict-inline {
@@ -2873,6 +2892,10 @@ dialog.wc-dialog .wc-quick-chip[aria-pressed="true"],
     font-size: 13px;
     line-height: 1.55;
     min-width: 0;
+}
+
+.wc-conflict-card .wc-muted {
+    color: var(--wc-ink);
 }
 
 .wc-conflict-item {

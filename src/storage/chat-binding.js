@@ -135,9 +135,63 @@ export function createChatBinding({
         return tail;
     }
 
+    async function rebindRecovered(pointer, { expectedMeta = null, expectedGen = undefined, getCurrentGen = null } = {}) {
+        if (state.status !== 'recovery-required') {
+            throw new Error('当前不在待恢复保护态，拒绝强制重绑指针');
+        }
+        const live = captureChat(getCtx);
+        if (!live || !expectedMeta || live.meta !== expectedMeta) {
+            throw new Error('聊天已切换或尚未就绪，拒绝替换原指针');
+        }
+        if (expectedGen !== undefined && typeof getCurrentGen === 'function' && getCurrentGen() !== expectedGen) {
+            throw new Error('切聊代次已变化，拒绝替换新聊天指针');
+        }
+        if (
+            !pointer
+            || typeof pointer !== 'object'
+            || !pointer.head_commit
+            || !pointer.vault_id
+            || pointer.head_commit !== vcs.activeHeadCommitId
+            || pointer.vault_id !== vcs.activeVaultId
+        ) {
+            throw new Error('待绑定的备份指针无效或与当前本地提交不一致');
+        }
+        if (typeof live.ctx.saveMetadata !== 'function') {
+            throw new Error('宿主没有 saveMetadata 接口');
+        }
+
+        // 递增绑定代次，让此前在途的自动绑定请求全部失效
+        gen += 1;
+        const previousPointer = live.meta.wikicore;
+        owner = live;
+        live.meta.wikicore = pointer;
+        try {
+            await live.ctx.saveMetadata();
+            if (!sameChat(live, captureChat(getCtx))) {
+                throw new Error('保存期间聊天已切换');
+            }
+            if (expectedGen !== undefined && typeof getCurrentGen === 'function' && getCurrentGen() !== expectedGen) {
+                throw new Error('保存期间切聊代次已变化');
+            }
+        } catch (err) {
+            if (sameChat(live, captureChat(getCtx))) {
+                report(
+                    'save-failed',
+                    `备份已写入本地，宿主指针未确认保存：${err.message}。请重试，不要新建库。`,
+                    true,
+                    'SAVE_FAILED'
+                );
+            }
+            throw err;
+        }
+        report('bound', '', false);
+        return { status: 'bound', previousPointer, pointer };
+    }
+
     return {
         request,
         persist,
+        rebindRecovered,
         getStatus: () => state,
         canUse: () => !state.blocked && current()
     };

@@ -6,7 +6,7 @@ import { VaultManager } from './src/engine/vault-manager.js';
 import { ReadPipeline } from './src/read-path/interceptor.js';
 import { DecisionRouter } from './src/read-path/decision-router.js';
 import { createStorageAdapter } from './src/storage/adapter.js';
-import { createChatBinding } from './src/storage/chat-binding.js';
+import { captureChat, createChatBinding } from './src/storage/chat-binding.js';
 import { MiniVCS } from './src/storage/mini-vcs.js';
 import { createApiTab } from './src/ui/tab-api.js';
 import { createInjectionTab } from './src/ui/tab-injection.js';
@@ -75,7 +75,7 @@ export async function bootstrapWikiCoreApp({
         getCtx,
         vcs,
         countFloors: totalFloors,
-        getAutoInitThreshold: () => Math.max(1, Number(settingsStore.get().runner.batchSize || 20)),
+        getAutoInitThreshold: () => 20,
         onStatus(state) {
             if (state.status === 'recovery-required' || state.status === 'save-failed') {
                 jobQueue._pushLog(`⚠ ${state.message}`);
@@ -132,6 +132,25 @@ export async function bootstrapWikiCoreApp({
         getStContext: () => (jobQueue.stContextProvider ? jobQueue.stContextProvider() : null),
         persistMetadataPointer,
         getChatLoadStatus: binding.getStatus,
+        captureChatBindContext() {
+            const captured = captureChat(getCtx);
+            return {
+                gen: chatBindGen,
+                meta: captured?.meta || null,
+                loadStatus: binding.getStatus()
+            };
+        },
+        async rebindRecoveredVault(pointer, guard = {}) {
+            const expectedMeta = guard?.meta ?? guard?.expectedMeta ?? null;
+            const expectedGen = guard?.gen ?? guard?.expectedGen;
+            const res = await binding.rebindRecovered(pointer, {
+                expectedMeta,
+                expectedGen,
+                getCurrentGen: () => chatBindGen
+            });
+            await app.syncStatus();
+            return res;
+        },
         openBackupRestoreTab() {
             if (app.workspace?.dialog && !app.workspace.dialog.open && typeof app.workspace.open === 'function') {
                 app.workspace.open('review');

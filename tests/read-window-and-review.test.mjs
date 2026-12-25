@@ -19,6 +19,7 @@ import { VaultManager } from '../src/engine/vault-manager.js';
 import { MiniVCS } from '../src/storage/mini-vcs.js';
 import { createDefaultSettings } from '../src/config/defaults.js';
 import { SettingsStore } from '../src/config/settings-store.js';
+import { exportObsidianZipWithMeta } from '../src/storage/obsidian-zip.js';
 import { CompileJobQueue } from '../src/write-path/job-queue.js';
 
 // ======================== 轻量假 DOM 工具（无浏览器验证 UI 契约） ========================
@@ -214,6 +215,13 @@ class FakeElement {
         const ev = { currentTarget: this, target: this, preventDefault() {} };
         if (typeof this.onclick === 'function') await this.onclick(ev);
         for (const fn of (this.listeners.get('click') || [])) {
+            await fn(ev);
+        }
+    }
+
+    async dispatchChange() {
+        const ev = { currentTarget: this, target: this, preventDefault() {} };
+        for (const fn of (this.listeners.get('change') || [])) {
             await fn(ev);
         }
     }
@@ -868,5 +876,135 @@ test('tab-injection 明确展示三项边界说明并在窗口极窄或大量截
         assert.ok(warns.length >= 2, '极窄窗口与大量截断都应渲染 .wc-callout-warn');
         assert.match(warns.map((w) => w.textContent).join('\n'), /原文窗口极窄/);
         assert.match(warns.map((w) => w.textContent).join('\n'), /动态召回大量超预算被砍/);
+    });
+});
+
+test('recovery-required 保护态 ZIP 导入：取消或切聊零写入，确认后受控重绑并解除保护态', async (t) => {
+    // 用真实 MiniVCS 打包一份合法备份 ZIP
+    const srcStorage = new MemoryStorageAdapter();
+    const srcVm = new VaultManager();
+    await srcVm.init();
+    t.after(() => srcVm.dispose());
+    const srcVcs = new MiniVCS(srcStorage, srcVm);
+    await srcVcs.initializeNewVault();
+    const srcHead = await srcVcs.getHeadCommit();
+    const srcFiles = await srcVcs.readTreeFiles(srcHead.tree);
+    await commitVaultTransaction({
+        vcs: srcVcs,
+        baseHead: srcHead,
+        baseFiles: srcFiles,
+        nextFiles: {
+            ...srcFiles,
+            'wiki/locations/渡口.md': '---\ntitle: 渡口\ncategory: location\nsummary: 城南石渡口\nupdated_through: 5\n---\n## 核心设定\n- 系着三条旧木船 [F5]'
+        },
+        commitMeta: { vaultId: srcHead.vaultId, floorRange: [1, 5], compiledThrough: 5, source: 'auto', summary: '源备份', activate: true }
+    });
+    const packed = await exportObsidianZipWithMeta(srcVcs, srcVm, { includeRaw: true });
+    const makeZipFile = (name = 'backup.zip') => ({
+        name,
+        arrayBuffer: async () => packed.bytes.buffer.slice(packed.bytes.byteOffset, packed.bytes.byteOffset + packed.bytes.byteLength)
+    });
+
+    await withFakeDom(async () => {
+        const dstStorage = new MemoryStorageAdapter();
+        const dstVm = new VaultManager();
+        await dstVm.init();
+        t.after(() => dstVm.dispose());
+        const dstVcs = new MiniVCS(dstStorage, dstVm);
+
+        const chatMeta = { wikicore: { vault_id: 'broken-vault', head_commit: 'missing-commit' } };
+        let bindGen = 7;
+        let loadStatus = { blocked: true, status: 'recovery-required', message: '找不到提交' };
+        let persistCalled = 0;
+        let rebindCalls = [];
+        let rebindShouldThrow = false;
+        let confirmMessages = [];
+        let nextConfirm = false;
+
+        const makeApp = (opts = {}) => ({
+            settingsStore: { get: () => createDefaultSettings(), setPath: async () => {} },
+            jobQueue: { getState: () => ({ reviews: [], isRunning: false }) },
+            vcs: dstVcs,
+            vaultManager: dstVm,
+            getMessages: () => [],
+            getChatLoadStatus: () => loadStatus,
+            captureChatBindContext: opts.noRebind ? undefined : () => ({ gen: bindGen, meta: chatMeta, loadStatus }),
+            rebindRecoveredVault: opts.noRebind ? undefined : async (pointer, guard) => {
+                rebindCalls.push({ pointer, guard });
+                if (rebindShouldThrow) throw new Error('保存期间聊天已切换');
+                chatMeta.wikicore = pointer;
+                loadStatus = { blocked: false, status: 'ready', message: '' };
+            },
+            persistMetadataPointer: async () => {
+                persistCalled += 1;
+                throw new Error('不应走 persistMetadataPointer');
+            },
+            syncStatus: () => {}
+        });
+
+        // 1. 残缺指针无 HEAD：展示无法直接打包导出提示，但备份区入口保持可用
+        const host = new FakeElement('div');
+        await createReviewHistoryTab(makeApp())(host);
+        assert.ok(host.querySelector('[data-recovery-export-note]'), '无活跃提交时应显示导出说明提示');
+        assert.equal(host.querySelector('#wc-import-zip').disabled, false);
+
+        // 2. 缺少 rebindRecoveredVault 能力时：写入前直接拦截，零 commit
+        const hostNoRebind = new FakeElement('div');
+        await createReviewHistoryTab(makeApp({ noRebind: true }))(hostNoRebind);
+        const inputNoRebind = hostNoRebind.querySelector('#wc-zip-file');
+        inputNoRebind.files = [makeZipFile()];
+        await inputNoRebind.dispatchChange();
+        assert.equal(dstVcs.activeHeadCommitId, null);
+        assert.equal((await dstStorage.keys('commits')).length, 0);
+
+        // 3. 用户取消确认：零 commit，原异常指针完好无损
+        globalThis.window.confirm = (msg) => {
+            confirmMessages.push(msg);
+            return nextConfirm;
+        };
+        const zipInput = host.querySelector('#wc-zip-file');
+        nextConfirm = false;
+        zipInput.files = [makeZipFile()];
+        await zipInput.dispatchChange();
+        assert.match(confirmMessages.at(-1), /恢复替换确认/);
+        assert.equal(dstVcs.activeHeadCommitId, null);
+        assert.equal((await dstStorage.keys('commits')).length, 0);
+        assert.equal(chatMeta.wikicore.vault_id, 'broken-vault');
+
+        // 4. 确认弹窗期间切聊（gen 变化）：写入前再次校验拦截，零 commit
+        globalThis.window.confirm = (msg) => {
+            confirmMessages.push(msg);
+            bindGen += 1;
+            return true;
+        };
+        zipInput.files = [makeZipFile()];
+        await zipInput.dispatchChange();
+        assert.equal(dstVcs.activeHeadCommitId, null);
+        assert.equal((await dstStorage.keys('commits')).length, 0);
+
+        // 5. 落盘后切聊：rebindRecoveredVault 拒绝覆盖新聊天指针，且未误调 persistMetadataPointer
+        bindGen = 10;
+        rebindShouldThrow = true;
+        globalThis.window.confirm = () => true;
+        zipInput.files = [makeZipFile()];
+        await zipInput.dispatchChange();
+        assert.equal(persistCalled, 0);
+        assert.equal(rebindCalls.length, 1);
+        assert.equal(rebindCalls[0].guard.expectedMeta, chatMeta);
+        assert.equal(rebindCalls[0].guard.expectedGen, 10);
+        assert.equal(chatMeta.wikicore.vault_id, 'broken-vault');
+        assert.equal(loadStatus.blocked, true);
+
+        // 6. 正常确认恢复：完成导入并受控重绑，解除保护态
+        rebindShouldThrow = false;
+        rebindCalls = [];
+        zipInput.files = [makeZipFile()];
+        await zipInput.dispatchChange();
+        assert.equal(persistCalled, 0);
+        assert.equal(rebindCalls.length, 1);
+        assert.equal(rebindCalls[0].pointer.head_commit, dstVcs.activeHeadCommitId);
+        assert.equal(chatMeta.wikicore.head_commit, dstVcs.activeHeadCommitId);
+        assert.equal(loadStatus.blocked, false);
+        assert.equal(host.querySelector('[data-recovery-export-note]'), null);
     });
 });

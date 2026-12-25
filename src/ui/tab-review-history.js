@@ -664,6 +664,7 @@ export function createReviewHistoryTab(app) {
         container.appendChild(lintSec);
 
         // 4. 版本时光机与 Obsidian .zip / 脱敏配置导入导出（加载保护态下保持备份恢复区可用）
+        const noExportHead = Boolean(loadBlocked && !app.vcs?.activeHeadCommitId);
         const histSec = document.createElement('section');
         histSec.className = 'wc-section';
         histSec.setAttribute('data-section', 'backup-restore');
@@ -683,6 +684,11 @@ export function createReviewHistoryTab(app) {
             <div class="wc-muted" style="font-size:12px;margin:-4px 0 8px;line-height:1.5;">
                 完整备份包含词条与原始楼层记录，适合防丢备份、跨设备迁移和换新聊天搬家续写；仅导出 Wiki 跳过原始楼层，体积更轻，适合进 Obsidian 浏览编辑，改完导回时会自动保留当前库内原文。
             </div>
+            ${noExportHead ? `
+                <div class="wc-callout wc-callout-warn" style="margin:6px 0 8px;font-size:12.5px;line-height:1.5;" data-recovery-export-note>
+                    当前聊天的记忆库指针尚未成功载入，暂无法直接打包导出 .zip；脱敏配置导出与导入仍可使用，导入完整备份 .zip 可替换异常指针并恢复绑定。
+                </div>
+            ` : ''}
             <div id="wc-export-ready-box" hidden></div>
             <div class="wc-list">
                 ${history.map((c) => {
@@ -928,6 +934,36 @@ export function createReviewHistoryTab(app) {
                 showToast('编译或写入任务进行中，请暂停或完成后再导入备份', 'warn');
                 return;
             }
+            // 保护态守卫：绝不在必败的 persistMetadataPointer 路径上先写入孤立 commit
+            const liveLoadStatus = app.getChatLoadStatus?.() || null;
+            const isBlocked = Boolean(liveLoadStatus?.blocked);
+            const isRecovery = liveLoadStatus?.status === 'recovery-required';
+            let recoveryCtx = null;
+            if (isBlocked) {
+                if (!isRecovery) {
+                    showToast('当前聊天仍在加载或指针未确认保存，暂不可导入备份', 'warn');
+                    return;
+                }
+                if (typeof app.captureChatBindContext !== 'function' || typeof app.rebindRecoveredVault !== 'function') {
+                    showToast('当前宿主尚未就绪恢复重绑能力，已阻止写入孤立备份提交', 'warn');
+                    return;
+                }
+                recoveryCtx = app.captureChatBindContext();
+                if (!recoveryCtx || !recoveryCtx.meta || recoveryCtx.loadStatus?.status !== 'recovery-required') {
+                    showToast('当前聊天状态已变化，已取消导入以防误覆盖指针', 'warn');
+                    return;
+                }
+            }
+            const isSameRecoveryCtx = () => {
+                if (!isRecovery) return true;
+                const nowCtx = app.captureChatBindContext?.();
+                return Boolean(
+                    nowCtx
+                    && nowCtx.gen === recoveryCtx.gen
+                    && nowCtx.meta === recoveryCtx.meta
+                    && nowCtx.loadStatus?.status === 'recovery-required'
+                );
+            };
             try {
                 const buf = new Uint8Array(await file.arrayBuffer());
                 const currentChatFloors = typeof app.getMessages === 'function' ? (app.getMessages()?.length || 0) : null;
@@ -942,10 +978,14 @@ export function createReviewHistoryTab(app) {
                     return;
                 }
                 const packTypeLabel = preview.importMode === 'wiki-only' ? '仅 Wiki 包' : '完整 Obsidian 含原文包';
-                const lines = [
+                const lines = [];
+                if (isRecovery) {
+                    lines.push('【恢复替换确认】当前聊天处于加载保护态。继续操作将导入此备份，并把当前聊天的异常记忆库指针替换为这份新导入备份以解除保护态。若只是想重试读取旧库，请点击取消。');
+                }
+                lines.push(
                     `确认导入「${file.name}」（识别为：${packTypeLabel}）？`,
                     `变更预览：新增 +${preview.diff.added.length} / 修改 ~${preview.diff.modified.length} / 删除 -${preview.diff.removed.length}`
-                ];
+                );
                 if (preview.migrationApplied && preview.appliedFloorOffset > 0) {
                     lines.push(`已自动识别为「新聊天搬家继承模式」：导入前史归档为 F1–F${preview.appliedFloorOffset}，新聊天的后续楼层将从 F${preview.appliedFloorOffset + 1} 起无缝自动编译，绝不覆盖前史或误报删楼。`);
                 }
@@ -965,6 +1005,11 @@ export function createReviewHistoryTab(app) {
                 }
                 if (!window.confirm(lines.join('\n\n'))) return;
 
+                if (isRecovery && !isSameRecoveryCtx()) {
+                    showToast('确认期间聊天已切换或状态变化，已取消导入，未写入任何数据', 'warn');
+                    return;
+                }
+
                 // 直接复用已预演的 preview，避免二次解压与重复计算全树 SHA-256
                 const res = await importObsidianZip(buf, app.vcs, app.vaultManager, {
                     preserveExistingRaw: 'auto',
@@ -972,16 +1017,30 @@ export function createReviewHistoryTab(app) {
                     migrateToNewChat: preview.migrationApplied,
                     preview
                 });
-                await app.persistMetadataPointer(app.vcs.buildMetadataPointer(res.commit));
+                const nextPointer = app.vcs.buildMetadataPointer(res.commit);
+                if (isRecovery) {
+                    try {
+                        await app.rebindRecoveredVault(nextPointer, {
+                            expectedMeta: recoveryCtx.meta,
+                            expectedGen: recoveryCtx.gen
+                        });
+                    } catch (rebindErr) {
+                        showToast(`恢复绑定未完成：${rebindErr?.message || rebindErr}。已阻止覆盖其他聊天指针`, 'danger');
+                        return;
+                    }
+                } else {
+                    await app.persistMetadataPointer(nextPointer);
+                }
                 app.jobQueue?._syncEmbeddingsBackground?.(res.commit.vaultId, res.finalFiles, 'ZIP导入');
                 app.syncStatus();
                 const toastNotes = [];
+                if (isRecovery) toastNotes.push('已替换异常指针并解除保护态');
                 if (res.migrationApplied && res.appliedFloorOffset > 0) toastNotes.push(`搬家继承前史 F1–F${res.appliedFloorOffset}`);
                 if (res.preservedRawCount) toastNotes.push(`保留 ${res.preservedRawCount} 份 raw`);
                 if (res.preservedMetaPaths?.length) toastNotes.push(`保留 ${res.preservedMetaPaths.length} 份 _meta`);
                 if (res.restoredCompiledThrough > 0) toastNotes.push(`进度 F${res.restoredCompiledThrough}`);
                 showToast(`导入成功：+${res.diff.added.length} / ~${res.diff.modified.length} / -${res.diff.removed.length}${toastNotes.length ? `（${toastNotes.join('，')}）` : ''}`);
-                renderReviewHistory(container);
+                await renderReviewHistory(container);
             } catch (err) {
                 showToast(`导入失败：${err.message}`, 'danger');
             }

@@ -224,8 +224,27 @@ export async function openProfileManagerDialog(app, { onDone = null } = {}) {
     };
 
     const updateStickyBarAndStatus = () => {
-        const sticky = dialog.querySelector('[data-profile-sticky]');
         const runState = getProfileRunState(vaultId);
+        const barEl = dialog.querySelector('[data-pm-run-status]');
+        if (barEl) {
+            if (runState.running) {
+                barEl.hidden = false;
+                barEl.textContent = `正在刷新 ${runState.completed}/${runState.total || selectedPaths.size}${runState.currentName ? ` · ${runState.currentName}` : ''}`;
+            } else if (runState.lastResult) {
+                barEl.hidden = false;
+                barEl.textContent = runState.lastResult.summary + (runState.cooldownRemainingSec > 0 ? `（冷却剩余 ${runState.cooldownRemainingSec} 秒）` : '');
+            } else if (runState.cooldownRemainingSec > 0) {
+                barEl.hidden = false;
+                barEl.textContent = `限流冷却中，剩余 ${runState.cooldownRemainingSec} 秒`;
+            } else {
+                barEl.hidden = true;
+                barEl.textContent = '';
+            }
+        }
+        const hintEl = dialog.querySelector('[data-pm-save-hint]');
+        if (hintEl) hintEl.textContent = saveHintText;
+
+        const sticky = dialog.querySelector('[data-profile-sticky]');
         if (!sticky) return;
         const limitLabel = config.maxManualBatch > 0 ? `${config.maxManualBatch} 人` : '不限';
         const overLimit = config.maxManualBatch > 0 && selectedPaths.size > config.maxManualBatch;
@@ -246,23 +265,6 @@ export async function openProfileManagerDialog(app, { onDone = null } = {}) {
         if (stopBtn) {
             stopBtn.hidden = !runState.running;
         }
-        const barEl = dialog.querySelector('[data-pm-run-status]');
-        if (barEl) {
-            if (runState.running) {
-                barEl.hidden = false;
-                barEl.textContent = `正在刷新 ${runState.completed}/${runState.total || selectedPaths.size}${runState.currentName ? ` · ${runState.currentName}` : ''}`;
-            } else if (runState.lastResult) {
-                barEl.hidden = false;
-                barEl.textContent = runState.lastResult.summary + (runState.cooldownRemainingSec > 0 ? `（冷却剩余 ${runState.cooldownRemainingSec} 秒）` : '');
-            } else if (runState.cooldownRemainingSec > 0) {
-                barEl.hidden = false;
-                barEl.textContent = `限流冷却中，剩余 ${runState.cooldownRemainingSec} 秒`;
-            } else {
-                barEl.hidden = true;
-            }
-        }
-        const hintEl = dialog.querySelector('[data-pm-save-hint]');
-        if (hintEl) hintEl.textContent = saveHintText;
     };
 
     const renderBody = () => {
@@ -326,7 +328,7 @@ export async function openProfileManagerDialog(app, { onDone = null } = {}) {
                     </div>
 
                     <div class="wc-row" style="gap:8px;flex-wrap:wrap;">
-                        <input type="search" class="wc-input wc-grow" id="wc-pm-search" placeholder="搜索角色正名或别名…" value="${esc(searchText)}" style="min-width:160px;" />
+                        <input type="search" class="wc-input wc-grow" id="wc-pm-search" placeholder="搜索正名或别名…" value="${esc(searchText)}" style="min-width:160px;" />
                         <div class="wc-segmented" role="group" aria-label="筛选条件">
                             <button type="button" class="wc-seg-btn" data-pm-filter="all" aria-pressed="${filterMode === 'all'}">全部 (${allRows.length})</button>
                             <button type="button" class="wc-seg-btn" data-pm-filter="stale" aria-pressed="${filterMode === 'stale'}">仅过时 (${allRows.filter((r) => r.isStale).length})</button>

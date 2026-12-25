@@ -2837,10 +2837,25 @@ dialog.wc-workspace .wc-quick-chip,
 }
 
 dialog.wc-workspace .wc-quick-chip:hover,
+dialog.wc-dialog .wc-quick-chip:hover,
 .wc-root .wc-quick-chip:hover,
 .wc-quick-chip:hover {
     background: var(--wc-hover);
     border-color: var(--wc-ink);
+}
+
+dialog.wc-workspace .wc-quick-chip.is-active,
+dialog.wc-dialog .wc-quick-chip.is-active,
+.wc-root .wc-quick-chip.is-active,
+.wc-quick-chip.is-active,
+dialog.wc-workspace .wc-quick-chip[aria-pressed="true"],
+dialog.wc-dialog .wc-quick-chip[aria-pressed="true"],
+.wc-root .wc-quick-chip[aria-pressed="true"],
+.wc-quick-chip[aria-pressed="true"] {
+    background: var(--wc-btn-bg);
+    color: var(--wc-btn-ink);
+    border-color: var(--wc-btn-bg);
+    font-weight: 600;
 }
 
 /* ===========================

@@ -2641,6 +2641,23 @@ dialog.wc-dialog[open],
 /* ===========================
  * 人物画像二级管理弹窗与卡片状态条
  * =========================== */
+dialog.wc-profile-dialog,
+.wc-profile-dialog {
+    width: min(740px, 94vw);
+    max-height: 88vh;
+    max-height: 88dvh;
+}
+
+@media (max-width: 600px) {
+    dialog.wc-profile-dialog,
+    .wc-profile-dialog {
+        width: 100vw;
+        max-width: 100vw;
+        max-height: 92vh;
+        max-height: 92dvh;
+    }
+}
+
 .wc-profile-status-bar {
     display: flex;
     align-items: center;

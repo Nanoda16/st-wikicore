@@ -1,3 +1,14 @@
+export function planProfileSelection(rows, selected, limit) {
+    const available = rows.filter(r => r.allowed && !r.locked && !selected.has(r.relPath));
+    const remaining = limit > 0 ? Math.max(0, limit - selected.size) : Infinity;
+    const paths = available.slice(0, remaining).map(r => r.relPath);
+    const label = !remaining ? '已达上限'
+        : !available.length ? '无更多可选人物'
+        : paths.length < available.length ? `按顺序选前 ${paths.length} 人`
+        : `全选剩余 ${paths.length} 人`;
+    return { paths, label };
+}
+
 // 独立二级原生 <dialog>「人物画像管理」及白/黑名单读写辅助模块
 // 注意：模块顶层绝不访问 document/window，以便 Node 单测直接引入数据与持久化逻辑。
 
@@ -246,6 +257,12 @@ export async function openProfileManagerDialog(app, { onDone = null } = {}) {
 
         const sticky = dialog.querySelector('[data-profile-sticky]');
         if (!sticky) return;
+        const selectButton = sticky.querySelector('#wc-pm-select-visible');
+        if (selectButton) {
+            const plan = planProfileSelection(getVisibleRows(), selectedPaths, config.maxManualBatch);
+            selectButton.textContent = plan.label;
+            selectButton.disabled = !plan.paths.length;
+        }
         const limitLabel = config.maxManualBatch > 0 ? `${config.maxManualBatch} 人` : '不限';
         const overLimit = config.maxManualBatch > 0 && selectedPaths.size > config.maxManualBatch;
         const countEl = sticky.querySelector('[data-selected-count]');
@@ -272,7 +289,6 @@ export async function openProfileManagerDialog(app, { onDone = null } = {}) {
         const activeListName = lists.mode === 'whitelist' ? 'whitelist' : 'blacklist';
         const activeItems = lists[activeListName];
         const visibleRows = getVisibleRows();
-        const selectableVisible = visibleRows.filter((r) => !r.locked && r.allowed);
         const runState = getProfileRunState(vaultId);
         const limitLabel = config.maxManualBatch > 0 ? `${config.maxManualBatch} 人` : '不限';
 
@@ -320,7 +336,7 @@ export async function openProfileManagerDialog(app, { onDone = null } = {}) {
                     <div class="wc-profile-sticky-bar" data-profile-sticky>
                         <span data-selected-count class="wc-muted" style="font-size:13px;">已选 ${selectedPaths.size} 人（单次上限 ${limitLabel}）</span>
                         <div class="wc-profile-actions">
-                            <button type="button" class="wc-btn wc-btn-sm" id="wc-pm-select-visible" ${selectableVisible.length ? '' : 'disabled'}>全选筛选结果</button>
+                            <button type="button" class="wc-btn wc-btn-sm" id="wc-pm-select-visible" disabled>选择人物</button>
                             <button type="button" class="wc-btn wc-btn-sm wc-btn-ghost" id="wc-pm-clear-sel">清空选择</button>
                             <button type="button" class="wc-btn wc-btn-sm wc-btn-danger" id="wc-pm-stop-btn" ${runState.running ? '' : 'hidden'}>停止</button>
                             <button type="button" class="wc-btn wc-btn-sm wc-btn-primary" id="wc-pm-run-selected" ${runState.running ? 'hidden' : ''}>立即刷新所选</button>
@@ -569,12 +585,8 @@ export async function openProfileManagerDialog(app, { onDone = null } = {}) {
             });
 
             dialog.querySelector('#wc-pm-select-visible')?.addEventListener('click', () => {
-                const max = config.maxManualBatch > 0 ? config.maxManualBatch : Infinity;
-                for (const row of getVisibleRows()) {
-                    if (row.locked || !row.allowed) continue;
-                    if (selectedPaths.size >= max) break;
-                    selectedPaths.add(row.relPath);
-                }
+                const { paths } = planProfileSelection(getVisibleRows(), selectedPaths, config.maxManualBatch);
+                for (const path of paths) selectedPaths.add(path);
                 renderBody();
             });
 

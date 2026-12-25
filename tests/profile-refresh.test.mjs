@@ -13,6 +13,7 @@ import {
 } from '../src/write-path/vault-maintenance.js';
 import { CompileJobQueue } from '../src/write-path/job-queue.js';
 import {
+    planProfileSelection,
     readProfileListsFromApp,
     saveProfileListsToApp,
     toggleCharacterProfileListState
@@ -190,6 +191,16 @@ function makeFakeApp(initialFiles = {}) {
     };
     return { app, vcs, calls };
 }
+
+test('批选文案与实际名单一致，跨筛选保留已选并排除锁定和名单外角色', () => {
+    const rows = ['A', 'B', 'C', 'D', 'E'].map(relPath => ({
+        relPath, allowed: relPath !== 'B', locked: relPath === 'C'
+    }));
+    const selected = new Set(['A', 'X']);
+    assert.deepEqual(planProfileSelection(rows, selected, 3), { label: '按顺序选前 1 人', paths: ['D'] });
+    assert.deepEqual(planProfileSelection(rows, selected, 2), { label: '已达上限', paths: [] });
+    assert.deepEqual(planProfileSelection(rows, selected, 0), { label: '全选剩余 2 人', paths: ['D', 'E'] });
+});
 
 test('resolveProfileSynthConfig 读取自定义策略、允许 0 并兼容旧 autoProfileSynthesis', () => {
     const fallback = resolveProfileSynthConfig({ runner: { autoProfileSynthesis: true } });

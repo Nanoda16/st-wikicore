@@ -517,3 +517,116 @@ test('bootstrapWikiCoreApp 诊断接口脱敏不泄露 secrets 表 API Key，且
         app.vaultManager.dispose();
     });
 });
+
+test('默认自动建库阈值为 20 楼，且 recovery-required 受控重绑接口防切聊/正常态误覆写', async () => {
+    await withMockDocument(async () => {
+        // 1. 15 楼新聊天在默认阈值 20 楼内自动建库
+        let saves15 = 0;
+        const ctx15 = {
+            chatId: 'auto-15',
+            chat: Array.from({ length: 15 }, (_, i) => ({ mes: `开局第${i + 1}楼` })),
+            chatMetadata: {},
+            saveMetadata: async () => { saves15 += 1; }
+        };
+        const app15 = await bootstrapWikiCoreApp({ stContextOverride: ctx15, forceMemoryStorage: true });
+        assert.equal(app15.getChatLoadStatus().status, 'auto-initialized');
+        assert.equal(saves15, 1);
+        assert.ok(ctx15.chatMetadata.wikicore?.head_commit);
+
+        // 正常已绑定态下拒绝调用 rebindRecoveredVault
+        await assert.rejects(
+            app15.rebindRecoveredVault(ctx15.chatMetadata.wikicore, app15.captureChatBindContext()),
+            /不在待恢复保护态/
+        );
+        app15.workspace.destroy();
+        app15.vaultManager.dispose();
+
+        // 2. 21 楼无指针老档进入冷启动向导
+        let saves21 = 0;
+        const ctx21 = {
+            chatId: 'legacy-21',
+            chat: Array.from({ length: 21 }, (_, i) => ({ mes: `旧楼${i + 1}` })),
+            chatMetadata: {},
+            saveMetadata: async () => { saves21 += 1; }
+        };
+        const app21 = await bootstrapWikiCoreApp({ stContextOverride: ctx21, forceMemoryStorage: true });
+        assert.equal(app21.getChatLoadStatus().status, 'needs-cold-start');
+        assert.equal(saves21, 0);
+        app21.workspace.destroy();
+        app21.vaultManager.dispose();
+
+        // 3. recovery-required 保护态：切聊或代次变化拒绝替换；匹配时成功重绑并解除保护态；保存失败抛错不吞错
+        let failSave = false;
+        let savesRec = 0;
+        const oldPtr = { vault_id: 'lost-vault', head_commit: 'lost-commit', compiled_through: 100 };
+        const stCtx = {
+            chatId: 'rec-chat',
+            chat: [{ mes: '老档消息' }],
+            chatMetadata: { wikicore: oldPtr },
+            saveMetadata: async () => {
+                savesRec += 1;
+                if (failSave) throw new Error('disk full');
+            }
+        };
+        const app = await bootstrapWikiCoreApp({ stContextOverride: stCtx, forceMemoryStorage: true });
+        assert.equal(app.getChatLoadStatus().status, 'recovery-required');
+        const guard = app.captureChatBindContext();
+        assert.equal(guard.meta, stCtx.chatMetadata);
+
+        const newCommit = await app.vcs.initializeNewVault();
+        const newPtr = app.vcs.buildMetadataPointer(newCommit);
+
+        // 切聊/元对象不一致拒绝覆写
+        await assert.rejects(
+            app.rebindRecoveredVault(newPtr, { meta: {}, gen: guard.gen }),
+            /聊天已切换/
+        );
+        assert.equal(stCtx.chatMetadata.wikicore, oldPtr);
+        assert.equal(app.getChatLoadStatus().status, 'recovery-required');
+
+        // 切聊代次不一致拒绝覆写
+        await assert.rejects(
+            app.rebindRecoveredVault(newPtr, { meta: guard.meta, gen: guard.gen - 1 }),
+            /切聊代次已变化/
+        );
+        assert.equal(stCtx.chatMetadata.wikicore, oldPtr);
+
+        // saveMetadata 失败抛错且转入 save-failed，不静默吞错
+        failSave = true;
+        await assert.rejects(app.rebindRecoveredVault(newPtr, guard), /disk full/);
+        assert.equal(app.getChatLoadStatus().status, 'save-failed');
+        assert.equal(app.workspace.headerMeta.textContent, '指针未确认');
+
+        // 重新测试正常成功重绑（先重置回 recovery-required）
+        failSave = false;
+        stCtx.chatMetadata.wikicore = oldPtr;
+        const reLocked = await app.handleChatChanged();
+        assert.equal(reLocked.status, 'recovery-required');
+        const guard2 = app.captureChatBindContext();
+        const recoveredCommit = await app.vcs.initializeNewVault();
+        const recoveredPtr = app.vcs.buildMetadataPointer(recoveredCommit);
+        const rebound = await app.rebindRecoveredVault(recoveredPtr, guard2);
+        assert.equal(rebound.status, 'bound');
+        assert.equal(rebound.previousPointer, oldPtr);
+        assert.equal(stCtx.chatMetadata.wikicore.head_commit, recoveredPtr.head_commit);
+        assert.equal(app.getChatLoadStatus().blocked, false);
+        assert.match(app.workspace.headerMeta.textContent, /MEM · F0\/1/);
+
+        // 无 saveMetadata 接口时拒绝重绑且不污染原指针
+        const ctxNoSave = { chatId: 'nosave', chat: [{ mes: 'x' }], chatMetadata: { wikicore: oldPtr } };
+        const appNoSave = await bootstrapWikiCoreApp({ stContextOverride: ctxNoSave, forceMemoryStorage: true });
+        assert.equal(appNoSave.getChatLoadStatus().status, 'recovery-required');
+        const guardNoSave = appNoSave.captureChatBindContext();
+        const commitNoSave = await appNoSave.vcs.initializeNewVault();
+        await assert.rejects(
+            appNoSave.rebindRecoveredVault(appNoSave.vcs.buildMetadataPointer(commitNoSave), guardNoSave),
+            /没有 saveMetadata 接口/
+        );
+        assert.equal(ctxNoSave.chatMetadata.wikicore, oldPtr);
+
+        appNoSave.workspace.destroy();
+        appNoSave.vaultManager.dispose();
+        app.workspace.destroy();
+        app.vaultManager.dispose();
+    });
+});

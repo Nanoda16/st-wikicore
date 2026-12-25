@@ -62,7 +62,7 @@ export const LOCKED_EXTRACTION_SCHEMA = `{
     }
   ],
   "entity_ops": [
-    { "entity": "实体正名", "category": "character | location | item | faction | lore", "op": "set_state | set_status | set_core | set_relation | add_hearsay | update_hearsay | retire_hearsay | add_secret | evolve_secret | retire_secret | reveal_secret | add_promise | resolve_promise | supersede_fact", "field": "set_state：状态/身体状况/所在地/目标/进度；非人物set_core：简短细节维度（如布局/陈设/外观/规则/限制）", "target": "关系对象，或 update_hearsay/retire_hearsay/evolve_secret/retire_secret 待替换核销的旧条目关键词", "from": "仅add_hearsay/update_hearsay用：转述人", "scope": "仅add_promise可选：immediate/arc/long_term", "value": "更新值；非人物带field的set_core必须逐字摘录本批floor原文中连续片段，不臆造；先核实该细节确属entity，优先摘取包含正名或别名的完整句，省略主语时结合紧邻前文消歧，场景切换后不得混挂，归属不能确定则不写。括号中的用户设定纠偏不是角色动作，应以纠偏后的世界事实为准；文献、出处和专名保持原文，不省为笼统摘要；set_status只填alive/dead/missing/sealed；add_secret填新秘密；evolve_secret填更新后的新秘密；retire_secret填因和解或过时而自行消解的旧秘密关键词；reveal_secret填已曝光或已坦白的旧秘密关键词；add_promise填新约定；resolve_promise填已兑现或作废的旧约定关键词；supersede_fact填已被推翻或痊愈的单条旧事实精准关键词", "floor": 12 }
+    { "entity": "实体正名", "category": "character | location | item | faction | lore", "op": "set_state | set_status | set_core | set_relation | add_hearsay | update_hearsay | retire_hearsay | add_secret | evolve_secret | retire_secret | reveal_secret | add_promise | resolve_promise | supersede_fact", "field": "set_state：状态、身体状况、所在地、目标或进度；非人物set_core：简短细节维度，如布局、陈设、外观、用途、规则或限制", "target": "关系对象，或 update_hearsay/retire_hearsay/evolve_secret/retire_secret 待替换核销的旧条目关键词", "from": "仅add_hearsay/update_hearsay用：转述人", "scope": "仅add_promise可选：immediate/arc/long_term", "value": "更新值；非人物带field的set_core与set_state需基于本批floor原文客观凝练提取要点，保留方位、陈设、数量、归属与专名，严禁脑补原文未提及内容；先核实该细节确属entity，省略主语时结合紧邻前文消歧，场景切换后不得混挂，归属不能确定则不写。括号中的用户设定纠偏不是角色动作，应以纠偏后的世界事实为准；文献、出处和专名保持原文，不省为笼统摘要；set_status只填alive/dead/missing/sealed；add_secret填新秘密；evolve_secret填更新后的新秘密；retire_secret填因和解或过时而自行消解的旧秘密关键词；reveal_secret填已曝光或已坦白的旧秘密关键词；add_promise填新约定；resolve_promise填已兑现或作废的旧约定关键词；supersede_fact填已被推翻或痊愈的单条旧事实精准关键词", "floor": 12 }
   ],
   "new_entities": [
     { "name": "唯一正名", "category": "character | location | faction | item | lore", "aliases": ["别名"], "summary": "一句话摘要", "first_floor": 12 }
@@ -249,6 +249,16 @@ export function createDefaultSettings() {
             autoHideKeepFloors: 4,
             autoArcCompile: false,
             autoProfileSynthesis: false,
+            profileSynth: {
+                concurrency: 1,
+                requestIntervalSec: 2,
+                rateLimitCooldownSec: 60,
+                maxManualBatch: 15,
+                autoEnabled: false,
+                autoMaxPerDrain: 2,
+                minFacts: 4,
+                commitEvery: 5
+            },
             wakeLock: false
         },
 

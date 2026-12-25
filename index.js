@@ -15,7 +15,7 @@ import { createRunnerTab } from './src/ui/tab-runner.js';
 import { createAgentTab } from './src/ui/tab-agent.js';
 import { createReviewHistoryTab } from './src/ui/tab-review-history.js';
 import { createWikiEditorTab } from './src/ui/tab-wiki-editor.js';
-import { guardVaultTab } from './src/ui/chat-load-gate.js';
+import { formatHeaderLoadBadge, guardVaultTab } from './src/ui/chat-load-gate.js';
 import { createGuideTab } from './src/ui/tab-guide.js';
 import { mountExtensionDrawer } from './src/ui/extension-drawer.js';
 import { mountSendStatusBar } from './src/ui/send-status-bar.js';
@@ -72,12 +72,22 @@ export async function bootstrapWikiCoreApp({
     let retryTimer = null;
     let retryCount = 0;
     const binding = createChatBinding({
-        getCtx, vcs, countFloors:totalFloors,
+        getCtx,
+        vcs,
+        countFloors: totalFloors,
+        getAutoInitThreshold: () => Math.max(1, Number(settingsStore.get().runner.batchSize || 20)),
         onStatus(state) {
             if (state.status === 'recovery-required' || state.status === 'save-failed') {
                 jobQueue._pushLog(`⚠ ${state.message}`);
-                showToast(state.message, 'warn');
+                showToast(
+                    state.status === 'recovery-required'
+                        ? '记忆库未能完整载入，已进入保护模式并保留原指针'
+                        : '宿主指针未确认保存，请在恢复卡中重试',
+                    'warn'
+                );
             }
+            const badge = formatHeaderLoadBadge(state);
+            if (badge) app.workspace?.setHeaderMeta(badge);
         }
     });
     const persistMetadataPointer = pointer => binding.persist(pointer);
@@ -121,7 +131,103 @@ export async function bootstrapWikiCoreApp({
         getCharacterInfo,
         getStContext: () => (jobQueue.stContextProvider ? jobQueue.stContextProvider() : null),
         persistMetadataPointer,
-        getChatLoadStatus:binding.getStatus,
+        getChatLoadStatus: binding.getStatus,
+        openBackupRestoreTab() {
+            if (app.workspace?.dialog && !app.workspace.dialog.open && typeof app.workspace.open === 'function') {
+                app.workspace.open('review');
+            } else {
+                app.workspace?.selectTab?.('review');
+            }
+            const scrollToBackup = (attempt = 0) => {
+                if (typeof document === 'undefined') return;
+                const target = document.querySelector('[data-section="backup-restore"]')
+                    || document.querySelector('#wc-export-zip')?.closest?.('.wc-section');
+                if (target) {
+                    target.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+                    if (!target.hasAttribute?.('tabindex')) target.setAttribute?.('tabindex', '-1');
+                    target.focus?.({ preventScroll: true });
+                    return;
+                }
+                if (attempt < 8) {
+                    setTimeout(() => scrollToBackup(attempt + 1), 60);
+                }
+            };
+            scrollToBackup();
+        },
+        async getLocalVaultDiagnostics() {
+            const loadStatus = binding.getStatus();
+            const rawPtr = getChatMetadata()?.wikicore;
+            const ptr = rawPtr && typeof rawPtr === 'object' && !Array.isArray(rawPtr) ? rawPtr : null;
+            const diag = {
+                status: loadStatus?.status || 'unknown',
+                blocked: Boolean(loadStatus?.blocked),
+                errorSummary: String(loadStatus?.message || '').slice(0, 300),
+                backend: storage.getBackendName?.() || 'unknown',
+                pointer: {
+                    vault_id: ptr?.vault_id || '',
+                    head_commit: ptr?.head_commit || '',
+                    compiled_through: ptr?.compiled_through ?? null,
+                    floor_offset: ptr?.floor_offset ?? null
+                },
+                storageCounts: {
+                    commits: 0,
+                    blobs: 0,
+                    snapshots: 0,
+                    jobs_reviews: 0
+                },
+                headCommitExists: false,
+                headVaultMatched: null,
+                headTreeFileCount: 0,
+                missingBlobCount: 0,
+                missingBlobSamples: [],
+                diagnosticError: ''
+            };
+            try {
+                // 仅读取表键名做数量与存在性校验，绝不读取 secrets 表或聊天正文
+                const safeKeys = async (table) => {
+                    try {
+                        const list = await storage.keys(table);
+                        return Array.isArray(list) ? list : [];
+                    } catch {
+                        return [];
+                    }
+                };
+                const [commitKeys, blobKeys, snapshotKeys, reviewKeys] = await Promise.all([
+                    safeKeys('commits'),
+                    safeKeys('blobs'),
+                    safeKeys('snapshots'),
+                    safeKeys('jobs_reviews')
+                ]);
+                diag.storageCounts = {
+                    commits: commitKeys.length,
+                    blobs: blobKeys.length,
+                    snapshots: snapshotKeys.length,
+                    jobs_reviews: reviewKeys.length
+                };
+                if (ptr?.head_commit) {
+                    const targetCommit = await vcs.getCommit(ptr.head_commit);
+                    if (targetCommit) {
+                        diag.headCommitExists = true;
+                        diag.headVaultMatched = !ptr.vault_id || targetCommit.vaultId === ptr.vault_id;
+                        const entries = Object.entries(targetCommit.tree || {});
+                        diag.headTreeFileCount = entries.length;
+                        const blobKeySet = new Set(blobKeys);
+                        for (const [relPath, sha] of entries) {
+                            if (!sha) continue;
+                            if (!blobKeySet.has(String(sha))) {
+                                diag.missingBlobCount += 1;
+                                if (diag.missingBlobSamples.length < 5) {
+                                    diag.missingBlobSamples.push(`${relPath} (${String(sha).slice(0, 8)})`);
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (err) {
+                diag.diagnosticError = String(err?.message || err).slice(0, 200);
+            }
+            return diag;
+        },
         async initializeEmptyWiki() {
             const meta = getChatMetadata(), gen = chatBindGen;
             const same = () => binding.canUse() && chatBindGen === gen && meta && meta === getChatMetadata() && !Object.keys(meta.wikicore || {}).length;
@@ -247,9 +353,12 @@ export async function bootstrapWikiCoreApp({
                 theme: settings.theme
             });
 
+            const loadStatus = binding.getStatus();
             app.workspace?.setReviewCount(qState.pendingReviewCount);
             app.workspace?.setHeaderMeta(
-                binding.getStatus().blocked ? `⚠ ${binding.getStatus().message}` : `${backendShort} · F${compiledThrough}/${validFloors}`
+                loadStatus.blocked
+                    ? formatHeaderLoadBadge(loadStatus)
+                    : (head ? `${backendShort} · F${compiledThrough}/${validFloors}` : `${backendShort} · 未绑定`)
             );
             app.workspace?.applyTheme(settings.theme);
         },
@@ -321,13 +430,13 @@ export async function bootstrapWikiCoreApp({
     const workspace = new WorkspaceDialog({
         settingsStore,
         tabRenderers: {
-            runner: guardVaultTab(app, createRunnerTab(app)),
-            wiki: guardVaultTab(app, createWikiEditorTab(app)),
+            runner: guardVaultTab(app, createRunnerTab(app), { mode: 'block' }),
+            wiki: guardVaultTab(app, createWikiEditorTab(app), { mode: 'block' }),
             api: createApiTab(app),
             prompts: createPromptsTab(app),
-            injection: guardVaultTab(app, createInjectionTab(app)),
-            review: guardVaultTab(app, createReviewHistoryTab(app)),
-            agent: guardVaultTab(app, createAgentTab(app)),
+            injection: guardVaultTab(app, createInjectionTab(app), { mode: 'banner' }),
+            review: guardVaultTab(app, createReviewHistoryTab(app), { mode: 'banner' }),
+            agent: guardVaultTab(app, createAgentTab(app), { mode: 'block' }),
             guide: createGuideTab(app)
         }
     });

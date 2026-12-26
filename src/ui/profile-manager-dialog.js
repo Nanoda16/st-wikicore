@@ -284,7 +284,12 @@ export async function openProfileManagerDialog(app, { onDone = null } = {}) {
         }
     };
 
+    let listOptionsOpen = !window.matchMedia('(max-width: 600px)').matches;
     const renderBody = () => {
+        const oldBody = dialog.querySelector('.wc-dialog-body');
+        const bodyScroll = oldBody?.dataset.pane === activePane ? oldBody.scrollTop : 0;
+        const oldOptions = dialog.querySelector('[data-pm-list-options]');
+        if (oldOptions) listOptionsOpen = oldOptions.open;
         const listScroll = dialog.querySelector('.wc-profile-list')?.scrollTop || 0;
         const activeListName = lists.mode === 'whitelist' ? 'whitelist' : 'blacklist';
         const activeItems = lists[activeListName];
@@ -300,7 +305,7 @@ export async function openProfileManagerDialog(app, { onDone = null } = {}) {
                 </div>
                 <button type="button" class="wc-icon-btn" data-pm-close aria-label="关闭弹窗">${CLOSE_SVG}</button>
             </div>
-            <div class="wc-dialog-body">
+            <div class="wc-dialog-body" data-pane="${activePane}">
                 <div class="wc-segmented" role="group" aria-label="管理分区">
                     <button type="button" class="wc-seg-btn" data-pm-pane="lists" aria-pressed="${activePane === 'lists'}">名单与手动批量</button>
                     <button type="button" class="wc-seg-btn" data-pm-pane="policy" aria-pressed="${activePane === 'policy'}">限速与策略</button>
@@ -309,6 +314,9 @@ export async function openProfileManagerDialog(app, { onDone = null } = {}) {
                 <div class="wc-profile-status-bar" data-pm-run-status ${runState.running || runState.lastResult || runState.cooldownRemainingSec > 0 ? '' : 'hidden'}></div>
 
                 ${activePane === 'lists' ? `
+                    <details class="wc-disclosure wc-profile-list-options" data-pm-list-options ${listOptionsOpen ? 'open' : ''}>
+                      <summary>名单设置 · ${lists.mode === 'whitelist' ? '白名单' : '黑名单'}（${activeItems.length}）</summary>
+                      <div class="wc-disclosure-body">
                     <div class="wc-row" style="justify-content:space-between;flex-wrap:wrap;gap:8px;">
                         <div class="wc-segmented" role="group" aria-label="黑白名单模式">
                             <button type="button" class="wc-seg-btn" data-pm-list-mode="blacklist" aria-pressed="${lists.mode === 'blacklist'}">黑名单模式（默认）</button>
@@ -333,6 +341,8 @@ export async function openProfileManagerDialog(app, { onDone = null } = {}) {
                             : '<span class="wc-muted" style="font-size:12px;">暂无</span>'}
                     </div>
 
+                      </div>
+                    </details>
                     <div class="wc-profile-sticky-bar" data-profile-sticky>
                         <span data-selected-count class="wc-muted" style="font-size:13px;">已选 ${selectedPaths.size} 人（单次上限 ${limitLabel}）</span>
                         <div class="wc-profile-actions">
@@ -351,7 +361,7 @@ export async function openProfileManagerDialog(app, { onDone = null } = {}) {
                         </div>
                     </div>
 
-                    <div class="wc-profile-list" role="list">
+                    <div class="wc-profile-list" role="list" tabindex="0" aria-label="可滚动的人物名单">
                         ${visibleRows.length ? visibleRows.map((row) => {
                             const disabledCheck = row.locked || !row.allowed;
                             const checked = selectedPaths.has(row.relPath) && !disabledCheck;
@@ -478,6 +488,7 @@ export async function openProfileManagerDialog(app, { onDone = null } = {}) {
 
         // 恢复列表滚动与搜索焦点
         const listEl = dialog.querySelector('.wc-profile-list');
+        if (bodyScroll) dialog.querySelector('.wc-dialog-body').scrollTop = bodyScroll;
         if (listEl && listScroll > 0) listEl.scrollTop = listScroll;
 
         dialog.querySelectorAll('[data-pm-close]').forEach((btn) => {

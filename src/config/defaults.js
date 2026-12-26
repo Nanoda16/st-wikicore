@@ -1,5 +1,8 @@
 // ST-WikiCore 全量默认参数、题材预设库与分阶段 Prompt 模板
 
+// New direct-chat profiles only; never migrate a saved per-profile choice.
+export const DEFAULT_CHAT_TIMEOUT_MS = 300_000;
+
 export const GENRE_PRESETS = {
     xianxia: {
         id: 'xianxia',
@@ -284,7 +287,7 @@ export function createDefaultSettings() {
                     disableResponseFormatJson: false,
                     temperature: 0.2,
                     maxTokens: 8192,
-                    timeoutMs: 90000,
+                    timeoutMs: DEFAULT_CHAT_TIMEOUT_MS,
                     retries: 2,
                     concurrency: 1
                 }

@@ -3047,3 +3047,23 @@ dialog.wc-dialog .wc-quick-chip[aria-pressed="true"],
         flex: 1 1 100%;
     }
 }
+
+/* Let settings scroll off the mobile sheet instead of shrinking the list to one row. */
+@media (max-width: 600px) {
+    .wc-profile-dialog .wc-dialog-body > * { flex-shrink: 0; }
+    .wc-profile-dialog .wc-profile-sticky-bar { position: static; padding: 6px 8px; gap: 4px; }
+    .wc-profile-dialog .wc-profile-list {
+        max-height: 68vh;
+        max-height: 68dvh;
+        overscroll-behavior-y: auto;
+    }
+    .wc-profile-dialog .wc-profile-row { flex: 0 0 auto; padding: 7px 8px; gap: 5px; }
+    .wc-profile-dialog .wc-profile-row .wc-check-row { flex: 1 1 145px; }
+    .wc-profile-dialog .wc-profile-row .wc-profile-actions { width: auto; margin-inline-start: auto; }
+}
+
+/* On short screens show names before the batch toolbar; scrolling the sheet reveals the actions. */
+@media (max-width: 600px) and (max-height: 720px) {
+    .wc-profile-dialog .wc-profile-list { order: 1; }
+    .wc-profile-dialog .wc-profile-sticky-bar { order: 2; }
+}

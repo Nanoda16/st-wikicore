@@ -1,6 +1,6 @@
 // 页签：接口连接（渐进披露版：首屏只放主力副模型必填 4 项，外接向量、前台决策路由与多接口高级项收进带状态摘要的折叠面板）
 
-import { classifyApiProfile } from '../config/defaults.js';
+import { DEFAULT_CHAT_TIMEOUT_MS, classifyApiProfile } from '../config/defaults.js';
 import {
     detectDecisionsVendor,
     normalizeDecisionsUrl as normalizeGeminiDecisionsUrl,
@@ -165,6 +165,17 @@ export function createApiTab(app) {
                         </select>
                     </div>
                 ` : ''}
+                <div class="wc-grid-2">
+                    <label class="wc-field">
+                        <span class="wc-label">单次请求超时（秒）</span>
+                        <input class="wc-input" id="wc-chat-timeout" type="number" step="any" min="5" max="2147483.647" value="${(chatProfile.timeoutMs ?? DEFAULT_CHAT_TIMEOUT_MS) / 1000}" />
+                    </label>
+                    <label class="wc-field">
+                        <span class="wc-label">失败后重试次数</span>
+                        <input class="wc-input" id="wc-chat-retries" type="number" step="1" min="0" max="5" value="${chatProfile.retries ?? 2}" />
+                    </label>
+                </div>
+                <div class="wc-muted">自定义对话接口从发出请求到接收完整响应的单次时限，不是整个任务的时限。慢模型可调长；重试 2 次表示最多尝试 3 次，设为 0 则不因超时重试。修改后点击「保存」。</div>
                 <label class="wc-check-row">
                     <input id="wc-chat-disable-response-format-json" type="checkbox" ${chatProfile.disableResponseFormatJson ? 'checked' : ''} />
                     <span>关闭强制 <code>response_format: json_object</code></span>
@@ -174,7 +185,7 @@ export function createApiTab(app) {
                     ${chatFormDirty ? '有未保存更改，请点击「保存」' : (chatSaveNotice ? esc(chatSaveNotice) : '修改当前接口参数后请点击「保存」')}
                 </div>
                 <details class="wc-disclosure" id="wc-chat-adv-details" ${openChatAdvanced ? 'open' : ''}>
-                    <summary>当前接口别名与高级参数（温度 / Max Tokens / 超时 / 重试）</summary>
+                    <summary>当前接口别名与高级参数（温度 / Max Tokens / 并发）</summary>
                     <div class="wc-disclosure-body">
                         <div class="wc-grid-2">
                             <label class="wc-field">
@@ -190,14 +201,6 @@ export function createApiTab(app) {
                             </label>
                         </div>
                         <div class="wc-grid-3">
-                            <label class="wc-field">
-                                <span class="wc-label">超时 (ms)</span>
-                                <input class="wc-input" id="wc-chat-timeout" type="number" step="5000" min="5000" value="${chatProfile.timeoutMs ?? 90000}" />
-                            </label>
-                            <label class="wc-field">
-                                <span class="wc-label">失败重试次数</span>
-                                <input class="wc-input" id="wc-chat-retries" type="number" min="0" max="5" value="${chatProfile.retries ?? 2}" />
-                            </label>
                             <label class="wc-field">
                                 <span class="wc-label">并发度</span>
                                 <input class="wc-input" id="wc-chat-conc" type="number" min="1" max="3" value="${chatProfile.concurrency ?? 1}" />
@@ -217,7 +220,12 @@ export function createApiTab(app) {
             const model = mainSec.querySelector('#wc-chat-model').value.trim();
             const temperature = Number(mainSec.querySelector('#wc-chat-temp')?.value ?? chatProfile.temperature ?? 0.2);
             const maxTokens = Math.max(256, Number(mainSec.querySelector('#wc-chat-maxtok')?.value ?? chatProfile.maxTokens ?? 8192));
-            const timeoutMs = Math.max(5000, Number(mainSec.querySelector('#wc-chat-timeout')?.value ?? chatProfile.timeoutMs ?? 90000));
+            const timeoutInput = mainSec.querySelector('#wc-chat-timeout');
+            const retryInput = mainSec.querySelector('#wc-chat-retries');
+            for (const field of [timeoutInput, retryInput]) {
+                if (field && field.value !== '' && !field.reportValidity()) return null;
+            }
+            const timeoutMs = timeoutInput?.value ? Math.round(Number(timeoutInput.value) * 1000) : (chatProfile.timeoutMs ?? DEFAULT_CHAT_TIMEOUT_MS);
             const retries = Math.max(0, Number(mainSec.querySelector('#wc-chat-retries')?.value ?? chatProfile.retries ?? 2));
             const concurrency = Math.max(1, Number(mainSec.querySelector('#wc-chat-conc')?.value ?? chatProfile.concurrency ?? 1));
             const disableResponseFormatJson = Boolean(mainSec.querySelector('#wc-chat-disable-response-format-json')?.checked ?? chatProfile.disableResponseFormatJson ?? false);
@@ -286,7 +294,7 @@ export function createApiTab(app) {
                     disableResponseFormatJson: false,
                     temperature: 0.2,
                     maxTokens: 8192,
-                    timeoutMs: 90000,
+                    timeoutMs: DEFAULT_CHAT_TIMEOUT_MS,
                     retries: 2,
                     concurrency: 1
                 });
@@ -327,14 +335,15 @@ export function createApiTab(app) {
             ev.currentTarget.textContent = showChatKey ? '隐藏' : '显示';
         });
         mainSec.querySelector('#wc-save-chat-profile')?.addEventListener('click', async () => {
-            await collectChatForm();
+            if (!await collectChatForm()) return;
             showToast('主力接口已保存', 'ok');
             renderApi(container);
         });
         mainSec.querySelector('#wc-chat-fetch-models')?.addEventListener('click', async () => {
             const btn = mainSec.querySelector('#wc-chat-fetch-models');
             const saved = await collectChatForm();
-            if (!saved?.baseUrl) { showToast('请先填写 API Base URL', 'danger'); return; }
+            if (!saved) return;
+            if (!saved.baseUrl) { showToast('请先填写 API Base URL', 'danger'); return; }
             btn.disabled = true;
             btn.textContent = '拉取中…';
             try {
@@ -361,7 +370,8 @@ export function createApiTab(app) {
         mainSec.querySelector('#wc-chat-test-conn')?.addEventListener('click', async () => {
             const btn = mainSec.querySelector('#wc-chat-test-conn');
             const saved = await collectChatForm();
-            if (!saved?.baseUrl || !saved?.model) { showToast('请先填写 Base URL 和模型 ID', 'danger'); return; }
+            if (!saved) return;
+            if (!saved.baseUrl || !saved?.model) { showToast('请先填写 Base URL 和模型 ID', 'danger'); return; }
             btn.disabled = true;
             btn.textContent = '测试中…';
             chatTestStatus = null;
@@ -550,7 +560,8 @@ export function createApiTab(app) {
         });
         embSec.querySelector('#wc-embed-fetch-models')?.addEventListener('click', async () => {
             const saved = await collectEmbedForm();
-            if (!saved?.baseUrl) { showToast('请先填写向量 API Base URL', 'danger'); return; }
+            if (!saved) return;
+            if (!saved.baseUrl) { showToast('请先填写向量 API Base URL', 'danger'); return; }
             try {
                 const list = await fetchModels({
                     baseUrl: saved.baseUrl,
@@ -572,7 +583,8 @@ export function createApiTab(app) {
         });
         embSec.querySelector('#wc-embed-test-conn')?.addEventListener('click', async () => {
             const saved = await collectEmbedForm();
-            if (!saved?.baseUrl || !saved?.model) { showToast('请先填写 Base URL 和向量模型 ID', 'danger'); return; }
+            if (!saved) return;
+            if (!saved.baseUrl || !saved?.model) { showToast('请先填写 Base URL 和向量模型 ID', 'danger'); return; }
             embedTestStatus = null;
             try {
                 const res = await testEmbeddingConnection({

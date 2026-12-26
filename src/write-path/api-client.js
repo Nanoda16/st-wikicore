@@ -1,5 +1,6 @@
 // OpenAI 兼容 API 客户端：直连、/models 拉取、连通测试、酒馆代理/Profile 复用、超时重试与可选 Embedding
 
+import { DEFAULT_CHAT_TIMEOUT_MS } from '../config/defaults.js';
 import {
     detectDecisionsVendor,
     getDefaultDecisionModel,
@@ -139,7 +140,7 @@ function sleep(ms) {
 
 async function fetchWithTimeout(fetchImpl, url, init, timeoutMs = 60000, externalSignal = null) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new Error(`请求超时 (${timeoutMs}ms)`)), timeoutMs);
+    const timer = setTimeout(() => controller.abort(Object.assign(new Error(`请求超时 (${timeoutMs}ms)`), { code: 'WIKI_REQUEST_TIMEOUT' })), timeoutMs);
     const onExternalAbort = () => controller.abort(externalSignal.reason || new Error('已取消'));
     if (externalSignal) {
         if (externalSignal.aborted) {
@@ -149,7 +150,12 @@ async function fetchWithTimeout(fetchImpl, url, init, timeoutMs = 60000, externa
         externalSignal.addEventListener('abort', onExternalAbort, { once: true });
     }
     try {
-        return await fetchImpl(url, { ...init, signal: controller.signal });
+        const res = await fetchImpl(url, { ...init, signal: controller.signal });
+        // 非流式请求：收到响应头不等于模型输出已经传完。
+        return { res, text: await res.text() };
+    } catch (err) {
+        if (controller.signal.aborted) throw controller.signal.reason || err;
+        throw err;
     } finally {
         clearTimeout(timer);
         if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
@@ -178,13 +184,12 @@ async function dispatchHttp({ url, method = 'GET', headers = {}, body = undefine
         }
     }
 
-    const res = await fetchWithTimeout(fetchImpl, targetUrl, {
+    const { res, text } = await fetchWithTimeout(fetchImpl, targetUrl, {
         method,
         headers: reqHeaders,
         body: body !== undefined ? (typeof body === 'string' ? body : JSON.stringify(body)) : undefined
     }, timeoutMs, signal);
 
-    const text = await res.text();
     let json = null;
     try {
         json = text ? JSON.parse(text) : null;
@@ -357,7 +362,7 @@ export async function chatCompletionTurn({
     useStProxy = false,
     fetchImpl = globalThis.fetch,
     signal = null,
-    minTimeoutMs = 10000,
+    minTimeoutMs = 5000,
     minMaxTokens = 512,
     taskType = 'chat',
     presetApplied = false,
@@ -433,7 +438,7 @@ export async function chatCompletionTurn({
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
 
     const maxRetries = Math.max(0, Number(profile?.retries ?? 2));
-    const timeoutMs = Math.max(minTimeoutMs, Number(profile?.timeoutMs ?? 90000));
+    const timeoutMs = Math.max(minTimeoutMs, Number(profile?.timeoutMs ?? DEFAULT_CHAT_TIMEOUT_MS));
     const isReasoner = /(?:reasoner|deepseek-r1|\bo1\b|\bo3\b)/i.test(String(profile.model || ''));
 
     const payload = {
@@ -560,6 +565,9 @@ export async function chatCompletionTurn({
                 model: resolvedModel
             };
         } catch (err) {
+            if (err?.code === 'WIKI_REQUEST_TIMEOUT') {
+                err.message += ` · 第 ${attempt + 1}/${maxRetries + 1} 次尝试${attempt < maxRetries && !signal?.aborted ? '，即将重试' : '，已结束'}`;
+            }
             lastErr = err;
             const errStatus = err?.status ?? attemptStatus;
             const errFinish = attemptFinishReason || (err?.code === 'REASONING_TRUNCATED' ? 'length' : '');

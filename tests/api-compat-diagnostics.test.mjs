@@ -277,3 +277,62 @@ test('旧版 update25 临时指南已删除且 README 不再引用', () => {
     const readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8');
     assert.equal(readme.includes('docs/update25-guide.md'), false);
 });
+
+test('主力直连新默认 300 秒；已有接口 90 秒及用户自选值重载后保留', async () => {
+    const db = new MemoryStorageAdapter();
+    const store = new SettingsStore(db);
+    await store.load();
+    assert.equal(store.get().api.profiles[0].timeoutMs, 300000);
+    for (const timeoutMs of [90000, 450000]) {
+        await store.update(d => { d.api.profiles[0].timeoutMs = timeoutMs; return d; });
+        const again = new SettingsStore(db);
+        await again.load();
+        assert.equal(again.get().api.profiles[0].timeoutMs, timeoutMs);
+    }
+});
+
+test('直连超时按次计时，可不重试；逐次诊断显示实际尝试数', async () => {
+    const realTimer = globalThis.setTimeout;
+    const armed = [];
+    globalThis.setTimeout = (cb, ms, ...args) => { armed.push(ms); return realTimer(cb, 0, ...args); };
+    try {
+        for (const retries of [0, 1]) {
+            clearRequestDiagnostics();
+            armed.length = 0;
+            let calls = 0;
+            await assert.rejects(chatCompletionTurn({
+                profile: {model:'lab', baseUrl:'https://example.invalid', retries, timeoutMs:5000},
+                messages:[{role:'user',content:'test'}],
+                fetchImpl: async (_url, {signal}) => {
+                    calls++;
+                    return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), {once:true}));
+                }
+            }), new RegExp('5000ms.*第 ' + (retries+1) + '/' + (retries+1) + ' 次尝试，已结束'));
+            assert.equal(calls, retries + 1);
+            assert.equal(armed.filter(x => x===5000).length, retries + 1);
+            if (retries) assert.ok(getRecentRequestDiagnostics().some(d => d.errorSummary.includes('即将重试')));
+        }
+    } finally { globalThis.setTimeout = realTimer; }
+});
+
+test('收到响应头但响应体迟迟未结束，仍能触发本次超时或手动取消', async () => {
+    for (const manual of [false, true]) {
+        const realTimer = globalThis.setTimeout;
+        const external = new AbortController();
+        let enteredBody = false;
+        try {
+            globalThis.setTimeout = (cb, ms, ...args) => realTimer(cb, ms === 5000 ? 20 : ms, ...args);
+            const pending = chatCompletionTurn({
+                profile: {model:'lab',baseUrl:'https://example.invalid',retries:0,timeoutMs:5000},
+                messages:[{role:'user',content:'test'}], signal:external.signal,
+                fetchImpl: async (_url, {signal}) => ({text: () => new Promise((_,reject) => {
+                    enteredBody = true;
+                    signal.addEventListener('abort', () => reject(new DOMException('aborted','AbortError')), {once:true});
+                    if (manual) external.abort(new Error('用户已停止'));
+                })})
+            });
+            await assert.rejects(pending, manual ? /用户已停止/ : /5000ms.*1\/1/);
+            assert.equal(enteredBody, true);
+        } finally { globalThis.setTimeout = realTimer; }
+    }
+});

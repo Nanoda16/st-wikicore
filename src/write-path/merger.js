@@ -18,6 +18,7 @@ import {
     serializePageMarkdown,
     stripWikiCite
 } from '../engine/markdown-ast.js';
+import { diffFileSnapshots } from './file-diffs.js';
 import { normalizePageId } from '../engine/vault-manager.js';
 import { parseRawSliceFloors } from '../engine/raw-slice.js';
 import {
@@ -515,6 +516,7 @@ export function organizeTimelineBullets(bullets = []) {
 
 export async function mergeChangeset({
     currentFiles = {},
+    diffBaseFiles = currentFiles,
     changeset,
     rawRelPath = '',
     rawMarkdown = '',
@@ -1627,22 +1629,6 @@ export async function mergeChangeset({
         nextFiles[EVENT_LINKS_PATH] = serializeEventLinks(eventIndex);
     }
 
-    // 收集变更文件 Diff 列表
-    const fileDiffs = [];
-    const allPaths = new Set([...Object.keys(currentFiles), ...Object.keys(nextFiles)]);
-    for (const p of allPaths) {
-        const before = currentFiles[p] ?? '';
-        const after = nextFiles[p] ?? '';
-        if (before !== after) {
-            fileDiffs.push({
-                relPath: p,
-                status: !before ? 'added' : (!after ? 'removed' : 'modified'),
-                before,
-                after
-            });
-        }
-    }
-
     // 同步冲突告警
     for (const conf of changeset.conflicts || []) {
         riskSignals.push({
@@ -1654,7 +1640,7 @@ export async function mergeChangeset({
 
     return {
         nextFiles,
-        fileDiffs,
+        fileDiffs: diffFileSnapshots(diffBaseFiles, nextFiles),
         protectedLogs,
         riskSignals,
         changeLog,

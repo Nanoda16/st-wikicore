@@ -4,7 +4,7 @@ import {
     computeFloorBoundaryAnchor,
     createFloorSpace
 } from '../engine/floors.js';
-import { LOOPS_LEDGER_PATH } from '../engine/loop-ledger.js';
+import { LOOPS_LEDGER_PATH, isCharacterMainPath } from '../engine/loop-ledger.js';
 import { generateId, sha256HexSync } from '../storage/mini-vcs.js';
 import { chatCompletion, fetchAtRequestTime } from './api-client.js';
 import { runBatchExtractionPipeline } from './extraction-runner.js';
@@ -16,8 +16,9 @@ import {
     makeRawRelPath,
     parseAndValidateChangeset
 } from './extractor.js';
+import { readReviewDiffs } from './file-diffs.js';
 import { mergeChangeset, purgeFloorRangeFromFiles } from './merger.js';
-import { commitVaultTransaction, formatMergeConflicts, threeWayMergeFileDetailed } from './vault-transaction.js';
+import { commitVaultTransaction, formatMergeConflicts, mergeReviewFiles } from './vault-transaction.js';
 import { evaluateReviewGate, runCombinedLint } from './rp-lint.js';
 import {
     batchSynthesizeProfiles,
@@ -41,23 +42,6 @@ export { threeWayMergeFile } from './vault-transaction.js';
 
 const QUEUE_STATE_KEY = 'compile_queue_state_v1';
 const REVIEWS_KEY = 'pending_reviews_v1';
-
-function diffFileSnapshots(beforeFiles, afterFiles) {
-    const paths = new Set([...Object.keys(beforeFiles), ...Object.keys(afterFiles)]);
-    const diffs = [];
-    for (const relPath of paths) {
-        const before = beforeFiles[relPath] ?? null;
-        const after = afterFiles[relPath] ?? null;
-        if (before === after) continue;
-        diffs.push({
-            relPath,
-            status: before === null ? 'added' : (after === null ? 'removed' : 'modified'),
-            before: before ?? '',
-            after: after ?? ''
-        });
-    }
-    return diffs;
-}
 
 export class CompileJobQueue {
     constructor({ storage, settingsStore, vcs, vaultManager, embeddingIndex = null, fetchImpl = fetchAtRequestTime, stContextProvider = null }) {
@@ -505,6 +489,7 @@ export class CompileJobQueue {
 
         // Step 0：经由 FloorSpace 切出只读 raw/chats/fXXXX-YYYY.md，同时清洗文本供副模型抽取
         this._pushLog(`[${batchId}] Step 0: 生成只读原文切片 ${rawRelPath}`);
+        const isRecompileRange = endFloor <= Number(head.compiledThrough || 0);
         const floorOffset = Number(head.floorOffset || 0);
         const fs = createFloorSpace(floorOffset);
         const stripTags = settings?.prompts?.stripTags;
@@ -521,7 +506,6 @@ export class CompileJobQueue {
             const extractProfile = this.settingsStore.getProfileForTask('extract');
             const apiKey = await this.settingsStore.getApiKey(extractProfile?.id);
 
-            const isRecompileRange = endFloor <= Number(head.compiledThrough || 0);
             const callAndParse = async (sliceRaw, sliceBatchId, effectiveSettings) => {
                 const entityIndex = buildEntityBriefTable(this.vaultManager, 120, headFilesForBrief, {
                     rawBatchText: sliceRaw
@@ -590,7 +574,6 @@ export class CompileJobQueue {
         // 区间重编：目标区间已在 compiledThrough 之内（以前编过），先按楼层标记摘除该区间的
         // 旧事实再合并新 changeset，否则旧错事实永不消失、新旧还会重复累积。
         // 只摘引用楼层落在区间内的行，别区间的事实一条不动。
-        const isRecompileRange = endFloor <= Number(head.compiledThrough || 0);
         if (isRecompileRange) {
             const purged = purgeFloorRangeFromFiles(currentFiles, startFloor, endFloor, { preserveOverwriteSections: true });
             if (purged.removed > 0) {
@@ -600,16 +583,14 @@ export class CompileJobQueue {
         }
 
         // Step 2 必须是纯代码合并：不再传 polishFn，副模型润色/折叠已拆到独立预算整理组件
-        const polishFn = null;
-
         const merged = await mergeChangeset({
             currentFiles,
+            diffBaseFiles: baseFiles, // 区间重编的待审差异也要包含预先摘除的旧事实。
             changeset,
             rawRelPath,
             rawMarkdown,
             floorRange: [startFloor, endFloor],
             settings,
-            polishFn,
             recompileRange: isRecompileRange
         });
 
@@ -645,7 +626,7 @@ export class CompileJobQueue {
 
         const elapsedMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
         const compiledThrough = Math.max(Number(head.compiledThrough || 0), endFloor);
-        const fileDiffs = currentFiles === baseFiles ? merged.fileDiffs : diffFileSnapshots(baseFiles, merged.nextFiles);
+        const { fileDiffs } = merged;
 
         const queueForReview = async (reasons, { switchedContext = false, conflicts = [] } = {}) => {
             const reviewItem = {
@@ -772,8 +753,6 @@ export class CompileJobQueue {
 
         const head = await this.vcs.getHeadCommit();
         const baseFiles = head ? await this.vcs.readTreeFiles(head.tree) : {};
-        const finalFiles = { ...baseFiles };
-        const conflicts = [];
         const sibling = Boolean(rev.parentCommitId && head?.reviewBaseCommitId === rev.parentCommitId);
         const liveFloor = Number(head?.compiledThrough || 0);
         const start = Number(rev.floorRange?.[0]);
@@ -782,48 +761,15 @@ export class CompileJobQueue {
         if (priorApproval && start > liveFloor + 1) {
             throw new Error(`前批合入后仍缺 F${liveFloor + 1}–F${start - 1}，请先补编该区间；本批保留待审，未推进游标`);
         }
-        const mergePending = (relPath, before, incoming) => {
-            const result = threeWayMergeFileDetailed(before, baseFiles[relPath], incoming, relPath, {
-                orderedScene: adjacent && !editedSelection
-            });
-            if (result.conflict || result.atomicAborted) {
-                conflicts.push({ relPath, reasons: result.reasons, lockedSections: result.lockedSections });
-            } else if (result.content == null) {
-                delete finalFiles[relPath];
-            } else {
-                finalFiles[relPath] = result.content;
-            }
-        };
+        const pendingDiffs = await readReviewDiffs(this.vcs, rev);
+        const { finalFiles, conflicts, editedSelection } = mergeReviewFiles(pendingDiffs, baseFiles, {
+            approvedDiffsMap, orderedScene: adjacent
+        });
         const rejectConflicts = (details) => {
-            throw new Error(`审批合入冲突，待审项已保留：${formatMergeConflicts(details)}`);
+            const error = new Error(`审批合入冲突，待审项已保留：${formatMergeConflicts(details)}`);
+            error.conflicts = details;
+            throw error;
         };
-
-        let pendingDiffs = rev.fileDiffs || [];
-        if (!pendingDiffs.length && rev.nextFiles) {
-            // 旧版待审项只存整库快照，从基准树恢复逐文件增删。
-            const parent = rev.parentCommitId && await this.vcs.getCommit(rev.parentCommitId);
-            if (!parent?.tree) throw new Error('旧版待审项缺少原始基准，无法安全合入，请重新编译该批次');
-            const originalFiles = await this.vcs.readTreeFiles(parent.tree);
-            pendingDiffs = diffFileSnapshots(originalFiles, rev.nextFiles);
-        }
-        const editedSelection = approvedDiffsMap != null && (
-            Object.keys(approvedDiffsMap).length !== pendingDiffs.length ||
-            pendingDiffs.some(d => !Object.hasOwn(approvedDiffsMap, d.relPath) || approvedDiffsMap[d.relPath] !== d.after)
-        );
-        if (approvedDiffsMap && typeof approvedDiffsMap === 'object') {
-            // UI 勾选模式：approvedDiffsMap 是用户确认后的文件全文（以待审生成时为底）。
-            // 仍须与当前主库按文件类型三方合并，不能直接覆盖主库里更新的版本。
-            const diffByPath = new Map(pendingDiffs.map((d) => [d.relPath, d]));
-            for (const [relPath, content] of Object.entries(approvedDiffsMap)) {
-                const d = diffByPath.get(relPath);
-                const before = d ? (d.status === 'added' ? undefined : d.before) : baseFiles[relPath];
-                mergePending(relPath, before, d?.status === 'removed' && content === '' ? null : content);
-            }
-        } else {
-            for (const d of pendingDiffs) {
-                mergePending(d.relPath, d.status === 'added' ? undefined : d.before, d.status === 'removed' ? null : d.after);
-            }
-        }
         if (conflicts.length) rejectConflicts(conflicts);
 
         const nextCompiled = Math.max(Number(head?.compiledThrough || 0), Number(rev.compiledThrough || 0));
@@ -832,7 +778,7 @@ export class CompileJobQueue {
         const preferMarkdown = approvedDiffsMap && pendingDiffs.some(({ relPath, after }) => {
             if (relPath === LOOPS_LEDGER_PATH) return !Object.hasOwn(approvedDiffsMap, relPath);
             const projectsLoops = relPath === 'wiki/_meta/foreshadowing.md'
-                || (relPath.startsWith('wiki/characters/') && relPath.endsWith('.md') && !relPath.endsWith('-archive.md'));
+                || isCharacterMainPath(relPath);
             return projectsLoops && approvedDiffsMap[relPath] !== after;
         });
         const curMsgs = typeof this._messageProvider === 'function' ? this._messageProvider() : [];

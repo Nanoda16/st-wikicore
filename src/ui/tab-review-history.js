@@ -3,7 +3,7 @@
 import { buildLegacyConflictChecklist, detectLegacyXiaoBaiXData } from '../migrate/cold-start.js';
 import { exportObsidianZipWithMeta, importObsidianZip, previewObsidianZipImport } from '../storage/obsidian-zip.js';
 import { runCombinedLint } from '../write-path/rp-lint.js';
-import { inspectReviewConflicts, normalizeConflictDetails, parseConflictMessage } from '../write-path/vault-transaction.js';
+import { normalizeConflictDetails, parseConflictMessage } from '../write-path/vault-transaction.js';
 import {
     canShareFile,
     createKeptBlobUrl,
@@ -119,7 +119,7 @@ export async function approveReviewSequence(queue, reviews, sameVault = () => tr
             applied.push(review.batchId);
         } catch (err) {
             let liveItems = null;
-            if (typeof options?.inspectConflicts === 'function') {
+            if (!err?.conflicts?.length && typeof options?.inspectConflicts === 'function') {
                 try {
                     liveItems = await options.inspectConflicts(review, err);
                 } catch {
@@ -147,18 +147,6 @@ export function createReviewHistoryTab(app) {
     let conflictState = { vaultId: null, byReviewId: new Map() };
 
     const issueKey = (iss) => `${iss?.severity || ''}|${iss?.code || ''}|${iss?.page_id || ''}|${String(iss?.detail || '').slice(0, 60)}`;
-
-    const inspectLiveReviewConflicts = async (review, editedSelection = false) => {
-        if (!review?.fileDiffs?.length || !app.vcs?.getHeadCommit || !app.vcs?.readTreeFiles) return null;
-        const headNow = await app.vcs.getHeadCommit();
-        if (!headNow?.tree) return null;
-        const curFiles = await app.vcs.readTreeFiles(headNow.tree);
-        const sibling = Boolean(review.parentCommitId && headNow?.reviewBaseCommitId === review.parentCommitId);
-        const liveFloor = Number(headNow?.compiledThrough || 0);
-        const adjacent = sibling && Number(review.floorRange?.[0]) === liveFloor + 1;
-        const details = inspectReviewConflicts(review, curFiles, { orderedScene: adjacent, editedSelection });
-        return details.length > 0 ? details : null;
-    };
 
     return async function renderReviewHistory(container) {
         const settings = app.settingsStore.get();
@@ -280,10 +268,7 @@ export function createReviewHistoryTab(app) {
                 const result = await approveReviewSequence(
                     app.jobQueue,
                     localReviews,
-                    () => app.vcs?.activeVaultId === vault,
-                    {
-                        inspectConflicts: async (review) => inspectLiveReviewConflicts(review, false)
-                    }
+                    () => app.vcs?.activeVaultId === vault
                 );
                 if (result.stopped && result.stoppedReviewId) {
                     conflictState.byReviewId.set(result.stoppedReviewId, {
@@ -293,9 +278,8 @@ export function createReviewHistoryTab(app) {
                     });
                     scrollToReviewId = result.stoppedReviewId;
                 }
-                for (const batchId of result.applied) {
-                    const hit = localReviews.find((r) => r.batchId === batchId);
-                    if (hit) conflictState.byReviewId.delete(hit.id);
+                for (const review of localReviews.slice(0, result.applied.length)) {
+                    conflictState.byReviewId.delete(review.id);
                 }
                 app.syncStatus();
                 showToast(
@@ -435,13 +419,7 @@ export function createReviewHistoryTab(app) {
                 try {
                     await app.jobQueue.approveReview(rev.id, approvedMap);
                 } catch (err) {
-                    let liveItems = null;
-                    try {
-                        liveItems = await inspectLiveReviewConflicts(rev, Boolean(approvedMap));
-                    } catch {
-                        liveItems = null;
-                    }
-                    const items = resolveConflictItems(err, rev, liveItems);
+                    const items = resolveConflictItems(err, rev);
                     const entry = { batchId: rev.batchId, message: String(err?.message || err), items };
                     conflictState.byReviewId.set(rev.id, entry);
                     mountConflictCard(entry);

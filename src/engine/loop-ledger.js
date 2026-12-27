@@ -919,7 +919,7 @@ function splitRenderedLoopLine(rawLine, stripOwners = []) {
     };
 }
 
-function isCharacterMainPath(relPath) {
+export function isCharacterMainPath(relPath) {
     return typeof relPath === 'string'
         && relPath.startsWith('wiki/characters/')
         && relPath.endsWith('.md')

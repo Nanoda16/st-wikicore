@@ -478,27 +478,44 @@ export function parseConflictMessage(message = '') {
     return items;
 }
 
-// 只读预检某条待审记录与当前库文件之间的结构化冲突详情
-export function inspectReviewConflicts(review, currentFiles = {}, { orderedScene = false, editedSelection = false } = {}) {
-    const pendingDiffs = Array.isArray(review?.fileDiffs) ? review.fileDiffs : [];
-    const collected = [];
-    for (const d of pendingDiffs) {
-        if (!d?.relPath) continue;
-        const before = d.status === 'added' ? undefined : d.before;
-        const incoming = d.status === 'removed' ? null : d.after;
-        const res = threeWayMergeFileDetailed(before, currentFiles[d.relPath], incoming, d.relPath, {
-            orderedScene: orderedScene && !editedSelection
+// 只对用户提交的文件做一次三方合并。未展开时整批采用提案；全选且未改动时仍属于连续审批。
+export function mergeReviewFiles(diffs, currentFiles, {
+    approvedDiffsMap = null, orderedScene = false, editedSelection = false
+} = {}) {
+    const finalFiles = { ...currentFiles };
+    const conflicts = [];
+    const selection = approvedDiffsMap && typeof approvedDiffsMap === 'object' ? approvedDiffsMap : null;
+    const edited = editedSelection || (selection !== null && (
+        Object.keys(selection).length !== diffs.length ||
+        diffs.some(d => !Object.hasOwn(selection, d.relPath) || selection[d.relPath] !== d.after)
+    ));
+    const merge = (relPath, diff, content) => {
+        const before = diff ? (diff.status === 'added' ? undefined : diff.before) : currentFiles[relPath];
+        const incoming = diff?.status === 'removed' && (!selection || content === '') ? null : content;
+        const result = threeWayMergeFileDetailed(before, currentFiles[relPath], incoming, relPath, {
+            orderedScene: orderedScene && !edited
         });
-        if (res.conflict || res.atomicAborted) {
-            collected.push({
-                relPath: d.relPath,
-                reasons: res.reasons,
-                lockedSections: res.lockedSections,
-                details: res.details
-            });
+        if (result.conflict || result.atomicAborted) {
+            const { reasons, lockedSections, details } = result;
+            conflicts.push({ relPath, reasons, lockedSections, details });
+        } else {
+            setMergedFile(finalFiles, relPath, result.content);
         }
+    };
+
+    if (selection) {
+        const byPath = new Map(diffs.map(d => [d.relPath, d]));
+        for (const [path, content] of Object.entries(selection)) merge(path, byPath.get(path), content);
+    } else {
+        for (const d of diffs) if (d?.relPath) merge(d.relPath, d, d.after);
     }
-    return normalizeConflictDetails(collected);
+    return { finalFiles, conflicts, editedSelection: edited };
+}
+
+// 保留独立只读预检入口，与审批共用勾选、删除和连续批次规则。
+export function inspectReviewConflicts(review, currentFiles = {}, options = {}) {
+    const diffs = Array.isArray(review?.fileDiffs) ? review.fileDiffs : [];
+    return normalizeConflictDetails(mergeReviewFiles(diffs, currentFiles, options).conflicts);
 }
 
 export function formatMergeConflicts(conflicts) {

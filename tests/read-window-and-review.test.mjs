@@ -686,13 +686,7 @@ test('真实 MiniVCS + JobQueue 连续审批自动推进 state.md，遇冲突停
         }
     ];
 
-    const seqRes = await approveReviewSequence(queue, [...queue.reviews], () => true, {
-        inspectConflicts: async (rev) => {
-            const h = await vcs.getHeadCommit();
-            const f = await vcs.readTreeFiles(h.tree);
-            return inspectReviewConflicts(rev, f, { orderedScene: true });
-        }
-    });
+    const seqRes = await approveReviewSequence(queue, [...queue.reviews]);
     assert.deepEqual(seqRes.applied, ['B1', 'B2']);
     assert.equal(seqRes.stopped, 'B3');
     assert.equal(seqRes.stoppedReviewId, 'r3');
@@ -709,6 +703,28 @@ test('真实 MiniVCS + JobQueue 连续审批自动推进 state.md，遇冲突停
     assert.match(afterFiles[coPath], /寻门盘/);
     assert.match(afterFiles[teaPath], /竹帘/);
     assert.doesNotMatch(afterFiles[teaPath], /铁门/);
+
+    const preview = inspectReviewConflicts(queue.reviews[0], afterFiles, {
+        orderedScene: true, approvedDiffsMap: { [teaPath]: rev3Tea }
+    });
+    assert.deepEqual(preview, seqRes.conflicts);
+    // B3 改为只选茶寮，此时不再适用连续快照推进。
+    // 未勾选的 state.md 不能在失败后被 UI 再次拿来计算冲突。
+    await withFakeDom(async () => {
+        const app = { settingsStore: settings, jobQueue: queue, vcs, syncStatus() {} };
+        const host = new FakeElement('div');
+        await createReviewHistoryTab(app)(host);
+        const row = host.querySelector('[data-review-id="r3"]');
+        await row.querySelector('[data-expand-diffs]').dispatchClick();
+        const picks = row.querySelectorAll('.wc-diff-pick');
+        picks[0].checked = false;
+        row.querySelectorAll('.wc-diff-edit')[1].value = rev3Tea;
+        await row.querySelector('[data-approve]').dispatchClick();
+        const card = row.querySelector('.wc-conflict-card');
+        assert.match(card.textContent, /旧茶寮.*核心设定/s);
+        assert.ok(!card.textContent.includes(statePath), card.textContent);
+        assert.deepEqual(queue.reviews.map((r) => r.id), ['r3', 'r4']);
+    });
 
     // 额外验证单独用 commitVaultTransaction 的 abort 模式也会返回结构化冲突详情
     const headNow = await vcs.getHeadCommit();

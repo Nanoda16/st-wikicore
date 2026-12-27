@@ -16,7 +16,7 @@ import {
 } from '../engine/loop-ledger.js';
 import { commitVaultTransaction, formatMergeConflicts } from './vault-transaction.js';
 import { isPageLocked, parsePageMarkdown, parseSectionBullets } from '../engine/markdown-ast.js';
-import { chatCompletion } from './api-client.js';
+import { requestWriteTask } from './write-task.js';
 import {
     applyTimelineOrganizationToPage,
     buildArcLoopAuditMessages,
@@ -350,16 +350,8 @@ export async function executeArcCompilationPass(queue, { episodesPerArc = null, 
                 group,
                 settings,
                 stContext,
-                callModel: async ({ messages }) => chatCompletion({
-                    profile: extractProfile,
-                    apiKey,
-                    messages,
-                    responseFormatJson: false,
-                    connectionMode: settings.api.connectionMode,
-                    stContext,
-                    useStProxy: settings.api.useStProxy,
-                    fetchImpl: queue.fetchImpl,
-                    signal
+                callModel: async ({ messages }) => requestWriteTask(queue, settings, 'arc', {
+                    profile: extractProfile, apiKey, messages, stContext, signal, responseFormatJson: false
                 })
             });
             nextFiles[built.relPath] = built.markdown;
@@ -388,16 +380,8 @@ export async function executeArcCompilationPass(queue, { episodesPerArc = null, 
                             settings,
                             stContext
                         });
-                        const rawAudit = await chatCompletion({
-                            profile: extractProfile,
-                            apiKey,
-                            messages: auditMsgs,
-                            responseFormatJson: true,
-                            connectionMode: settings.api.connectionMode,
-                            stContext,
-                            useStProxy: settings.api.useStProxy,
-                            fetchImpl: queue.fetchImpl,
-                            signal
+                        const rawAudit = await requestWriteTask(queue, settings, 'arc_audit', {
+                            profile: extractProfile, apiKey, messages: auditMsgs, stContext, signal
                         });
                         const auditDecisions = parseArcLoopAuditResult(rawAudit);
                         if (auditDecisions.length > 0) {
@@ -913,17 +897,9 @@ async function runPortraitPass(queue, gate, {
             else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
         }
 
-        const callModel = callModelOverride || (async ({ messages, signal }) => chatCompletion({
-            // 统一由外层画像队列执行单次短退避重试，避免与 chatCompletion 内部重试叠加放大请求量
-            profile: { ...profile, retries: 0 },
-            apiKey,
-            messages,
-            responseFormatJson: true,
-            connectionMode: settings.api.connectionMode,
-            stContext: queue.stContextProvider ? queue.stContextProvider() : null,
-            useStProxy: settings.api.useStProxy,
-            fetchImpl: queue.fetchImpl,
-            signal
+        const callModel = callModelOverride || (async ({ messages, signal }) => requestWriteTask(queue, settings, 'profile_synth', {
+            // 画像队列管理退避，避免叠加重试。
+            profile: { ...profile, retries: 0 }, apiKey, messages, signal
         }));
 
         const allReport = [];
@@ -1293,16 +1269,8 @@ export async function executeTimelineOrganizePass(queue, {
         const invokeModel = async (messages) => (
             callModelOverride
                 ? await callModelOverride({ messages, signal })
-                : await chatCompletion({
-                    profile,
-                    apiKey,
-                    messages,
-                    responseFormatJson: true,
-                    connectionMode: settings.api.connectionMode,
-                    stContext: queue.stContextProvider ? queue.stContextProvider() : null,
-                    useStProxy: settings.api.useStProxy,
-                    fetchImpl: queue.fetchImpl,
-                    signal
+                : await requestWriteTask(queue, settings, 'timeline', {
+                    profile, apiKey, messages, signal
                 })
         );
 

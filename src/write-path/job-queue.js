@@ -6,7 +6,8 @@ import {
 } from '../engine/floors.js';
 import { LOOPS_LEDGER_PATH, isCharacterMainPath } from '../engine/loop-ledger.js';
 import { generateId, sha256HexSync } from '../storage/mini-vcs.js';
-import { chatCompletion, fetchAtRequestTime } from './api-client.js';
+import { requestWriteTask } from './write-task.js';
+import { fetchAtRequestTime } from './api-client.js';
 import { runBatchExtractionPipeline } from './extraction-runner.js';
 import {
     buildEntityBriefTable,
@@ -500,7 +501,8 @@ export class CompileJobQueue {
             this._pushLog(`[${batchId}] Step 1: 调用副模型抽取结构化变更 JSON（清洗后 ${cleanedBatchForLlm.length} 字符）`);
             const headFilesForBrief = await this.vcs.getActiveFiles().catch(() => null);
             const stContext = this.stContextProvider ? this.stContextProvider() : null;
-            const extractProfile = this.settingsStore.getProfileForTask('extract');
+            const taskType = 'extract';
+            const extractProfile = this.settingsStore.getProfileForTask(taskType);
             const apiKey = await this.settingsStore.getApiKey(extractProfile?.id);
 
             const callAndParse = async (sliceRaw, sliceBatchId, effectiveSettings) => {
@@ -520,7 +522,7 @@ export class CompileJobQueue {
                 const rawJsonText = await (async () => {
                     this._activeApiMeta = {
                         startedAt: Date.now(),
-                        taskType: 'extract',
+                        taskType,
                         profileName: extractProfile?.name || '默认接口',
                         model: extractProfile?.model || '',
                         batchId: sliceBatchId,
@@ -529,16 +531,8 @@ export class CompileJobQueue {
                     };
                     this._emit('state');
                     try {
-                        return await chatCompletion({
-                            profile: extractProfile,
-                            apiKey,
-                            messages: promptMessages,
-                            responseFormatJson: true,
-                            connectionMode: effectiveSettings.api.connectionMode,
-                            stContext,
-                            useStProxy: effectiveSettings.api.useStProxy,
-                            fetchImpl: this.fetchImpl,
-                            signal
+                        return await requestWriteTask(this, effectiveSettings, taskType, {
+                            profile: extractProfile, apiKey, messages: promptMessages, stContext, signal
                         });
                     } finally {
                         this._activeApiMeta = null;

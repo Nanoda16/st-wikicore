@@ -182,3 +182,38 @@ test('冲突摘要保持待审，存在楼层空洞的旧提案不可跳过游�
         assert.ok(queue.reviews.some((r) => r.id === second.id));
     }
 });
+
+test('同楼层范围跨库及重复编译，重载后审批和驳回只结算原任务', async (t) => {
+    const { queue, vcs } = await fixture(t, async () => success({ episode_summary: '在旧居读书。' }), 'always');
+    queue.setMessageProvider(() => messages);
+    const submit = async () => {
+        const [job] = await queue.enqueueRange({ startFloor: 1, endFloor: 2, autoStart: false });
+        await queue.processQueue();
+        assert.equal(job.status, 'review', job.error);
+        return queue.reviews[0];
+    };
+    // 在待审项已写入、运行中任务尚未更新的实际中间状态重载。
+    let recovery;
+    const unsubscribe = queue.subscribe(({ type }) => {
+        if (type !== 'review-added') return;
+        const restored = new CompileJobQueue({ storage: queue.storage, vcs });
+        recovery = restored.loadPersisted().then(() => restored.jobs[0].status);
+    });
+    await submit();
+    unsubscribe();
+    assert.equal(await recovery, 'review');
+    await vcs.initializeNewVault();
+    const earlier = await submit();
+    const later = await submit();
+    await queue.loadPersisted();
+    await queue.approveReview(later.id);
+    await queue.loadPersisted();
+    assert.deepEqual(queue.jobs.map(j => j.status), ['review', 'review', 'done']);
+    // 模拟升级前没有 jobId 的待审记录，与另一个库的同号任务并存。
+    delete queue.reviews.find(r => r.id === earlier.id).jobId;
+    await queue.rejectReview(earlier.id);
+    await queue.loadPersisted();
+    assert.deepEqual(queue.jobs.map(j => j.status), ['review', 'failed', 'done']);
+    assert.equal(queue.reviews.length, 1);
+    assert.equal(queue.reviews[0].vaultId, queue.jobs[0].vaultId);
+});

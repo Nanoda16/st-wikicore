@@ -70,7 +70,7 @@ export class CompileJobQueue {
         this.stContextProvider = stContextProvider;
 
         this.jobs = []; // [{ id, vaultId, startFloor, endFloor, status: 'pending'|'running'|'done'|'paused'|'failed'|'review', ... }]
-        this.reviews = []; // [{ id, vaultId, batchId, floorRange, createdAt, reasons, lintReport, fileDiffs, nextFiles, rawRelPath, changeset, protectedLogs }]
+        this.reviews = []; // [{ id, jobId, vaultId, batchId, floorRange, createdAt, reasons, lintReport, fileDiffs, nextFiles, rawRelPath, changeset, protectedLogs }]
         this.logs = [];
         this.isRunning = false;
         this.isPaused = false;
@@ -172,20 +172,46 @@ export class CompileJobQueue {
 
     async loadPersisted() {
         const savedJobs = await this.storage.get('jobs_reviews', QUEUE_STATE_KEY);
-        if (Array.isArray(savedJobs)) {
-            // 上次切后台/崩溃前停在 running 的任务自动恢复为 pending，支持断点续跑
-            this.jobs = savedJobs.map((j) => (j.status === 'running' ? { ...j, status: 'pending' } : j));
-        }
         const savedReviews = await this.storage.get('jobs_reviews', REVIEWS_KEY);
-        if (Array.isArray(savedReviews)) {
-            this.reviews = savedReviews;
+        if (Array.isArray(savedReviews)) this.reviews = savedReviews;
+        if (Array.isArray(savedJobs)) {
+            // 待审项先于任务状态保存。中途退出时，已有提案的任务无需再次请求副模型。
+            const reviewJobIds = new Set(this.reviews.map(r => r.jobId).filter(Boolean));
+            this.jobs = savedJobs.map(job => job.status === 'running'
+                ? { ...job, status: reviewJobIds.has(job.id) ? 'review' : 'pending' }
+                : job);
         }
         this._emit('loaded');
     }
 
+    _saveJobs() {
+        return this.storage.set('jobs_reviews', QUEUE_STATE_KEY, this.jobs);
+    }
+
+    _saveReviews() {
+        return this.storage.set('jobs_reviews', REVIEWS_KEY, this.reviews);
+    }
+
     async _persist() {
-        await this.storage.set('jobs_reviews', QUEUE_STATE_KEY, this.jobs);
-        await this.storage.set('jobs_reviews', REVIEWS_KEY, this.reviews);
+        await this._saveJobs();
+        await this._saveReviews();
+    }
+
+    // 楼层批号只表示区间。旧记录缺少任务 ID 时，仅在所属库和聊天内做唯一匹配。
+    async _resolveReview(review, status, summary) {
+        this.reviews = this.reviews.filter(r => r.id !== review.id);
+        let job;
+        if (review.jobId) {
+            job = this.jobs.find(j => j.id === review.jobId && j.status === 'review');
+        } else if (!Object.hasOwn(review, 'jobId')) {
+            const linked = new Set(this.reviews.map(r => r.jobId).filter(Boolean));
+            const matches = this.jobs.filter(j => j.status === 'review' && !linked.has(j.id)
+                && j.batchId === review.batchId && j.vaultId === review.vaultId
+                && (!j.chatId || !review.chatId || j.chatId === review.chatId));
+            if (matches.length === 1) job = matches[0];
+        }
+        if (job) Object.assign(job, { status, summary });
+        await this._persist();
     }
 
     bindVisibilityRecovery() {
@@ -295,7 +321,7 @@ export class CompileJobQueue {
 
         this.jobs.push(...newJobs);
         this.isPaused = false;
-        await this._persist();
+        await this._saveJobs();
         this._pushLog(`已加入 ${newJobs.length} 个编译批次（F${s}–F${e}）`);
         this._emit('enqueued');
 
@@ -329,7 +355,7 @@ export class CompileJobQueue {
             this._abortController.abort(new Error('用户取消'));
         }
         this.jobs = this.jobs.filter((j) => j.status === 'done' || j.status === 'review');
-        await this._persist();
+        await this._saveJobs();
         this._pushLog('已取消全部未完成批次');
         this._emit('cancelled');
     }
@@ -356,13 +382,14 @@ export class CompileJobQueue {
                 if (!nextJob) break;
 
                 nextJob.status = 'running';
-                await this._persist();
+                await this._saveJobs();
                 this._emit('job-start');
 
                 this._abortController = new AbortController();
                 try {
                     const messages = typeof this._messageProvider === 'function' ? this._messageProvider() : [];
                     const result = await this.executeSingleBatch({
+                        jobId: nextJob.id,
                         startFloor: nextJob.startFloor,
                         endFloor: nextJob.endFloor,
                         messages,
@@ -375,7 +402,7 @@ export class CompileJobQueue {
                     nextJob.status = result.queuedForReview ? 'review' : 'done';
                     nextJob.elapsedMs = result.elapsedMs;
                     nextJob.summary = result.summary;
-                    await this._persist();
+                    await this._saveJobs();
                     if (!result.queuedForReview) compiledAny = true;
                     if (nextJob.source === 'auto' && !result.queuedForReview && !result.switchedContext &&
                         this._messageProvider && this._isSameChatAndVault(activeVaultId, activeChatId)) {
@@ -424,12 +451,12 @@ export class CompileJobQueue {
                 } catch (err) {
                     if (this.isPaused) {
                         nextJob.status = 'paused';
-                        await this._persist();
+                        await this._saveJobs();
                         break;
                     }
                     nextJob.status = 'failed';
                     nextJob.error = String(err?.message || err);
-                    await this._persist();
+                    await this._saveJobs();
                     this._pushLog(`批次 ${nextJob.batchId} 失败：${nextJob.error}`);
                     break;
                 } finally {
@@ -455,6 +482,7 @@ export class CompileJobQueue {
         messages = [],
         source = 'auto',
         customChangeset = null,
+        jobId = null,
         expectedVaultId = null,
         expectedChatId = '',
         signal = null
@@ -622,6 +650,7 @@ export class CompileJobQueue {
         const queueForReview = async (reasons, { switchedContext = false, conflicts = [] } = {}) => {
             const reviewItem = {
                 id: generateId('rev'),
+                jobId,
                 vaultId: head.vaultId,
                 chatId: targetChatId,
                 parentCommitId: head.commitId,
@@ -638,7 +667,7 @@ export class CompileJobQueue {
                 changeset
             };
             this.reviews.unshift(reviewItem);
-            await this._persist();
+            await this._saveReviews();
             this._pushLog(`[${batchId}] 已封存至原库待审队列（${reasons[0]}）`);
             this._emit('review-added');
             return {
@@ -846,10 +875,7 @@ export class CompileJobQueue {
             this._pushLog(`[${rev.batchId}] ${txRes.ledgerWarning}`);
         }
 
-        this.reviews = this.reviews.filter((review) => review.id !== reviewId);
-        const job = this.jobs.find((j) => j.batchId === rev.batchId && j.status === 'review');
-        if (job) { job.status = 'done'; job.summary = `已审批合入 ${rev.batchId}`; }
-        await this._persist();
+        await this._resolveReview(rev, 'done', `已审批合入 ${rev.batchId}`);
         if (typeof this._onCommitPersisted === 'function') {
             await this._onCommitPersisted(commit);
         }
@@ -1111,12 +1137,9 @@ export class CompileJobQueue {
     }
 
     async rejectReview(reviewId) {
-        const idx = this.reviews.findIndex((r) => r.id === reviewId);
-        if (idx < 0) return false;
-        const [removed] = this.reviews.splice(idx, 1);
-        const job = this.jobs.find((j) => j.batchId === removed.batchId && j.status === 'review');
-        if (job) { job.status = 'failed'; job.summary = `已驳回 ${removed.batchId}，可重新编译该区间`; }
-        await this._persist();
+        const removed = this.reviews.find(r => r.id === reviewId);
+        if (!removed) return false;
+        await this._resolveReview(removed, 'failed', `已驳回 ${removed.batchId}，可重新编译该区间`);
         this._pushLog(`已驳回待审批次 ${removed.batchId}`);
         this._emit('review-resolved');
         return true;

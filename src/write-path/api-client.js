@@ -1,113 +1,20 @@
 // OpenAI 兼容 API 客户端：直连、/models 拉取、连通测试、酒馆代理/Profile 复用、超时重试与可选 Embedding
 
-import { DEFAULT_CHAT_TIMEOUT_MS } from '../config/defaults.js';
+import { chatPolicy, nowMs, runChatAttempts, withRequestDeadline } from './request-lifecycle.js';
+import { getPromptMetadata } from './st-preset-bridge.js';
 import {
     detectDecisionsVendor,
     getDefaultDecisionModel,
     normalizeDecisionsUrl
 } from '../config/profile-protocol.js';
-import { getContentRefusalError, hasModelError, parseJsonObjectFromLlm } from '../engine/llm-output.js';
+import { getContentRefusalError, hasModelError } from '../engine/llm-output.js';
 import { isInputContextLimitError } from '../engine/input-context-limit.js';
 
 export { detectDecisionsVendor, normalizeDecisionsUrl };
 
-// 内存环形缓冲诊断：仅保留最近 5 次请求脱敏元数据，绝不落盘、绝不记录密钥或聊天正文
-const MAX_REQUEST_DIAGNOSTICS = 5;
-const requestDiagnostics = [];
-
-function nowMs() {
-    return typeof performance !== 'undefined' ? performance.now() : Date.now();
-}
-
-function redactSecretText(raw, knownSecret = '') {
-    let text = String(raw ?? '');
-    if (!text) return '';
-    // 先移除可能附带的原始返回片段，防止聊天正文或模型正文进入诊断信息
-    text = text.split(/(?:返回|原始)片段\s*[:：]/, 1)[0];
-    const secret = String(knownSecret || '').trim();
-    if (secret.length >= 6) {
-        text = text.split(secret).join('[REDACTED]');
-    }
-    text = text
-        .replace(/\b(authorization|x-goog-api-key|api[_-]?key)\s*[:=]\s*(?:Bearer\s+)?[^\s"',;)\]]+/gi, '$1=[REDACTED]')
-        .replace(/\bBearer\s+[^\s"',;)\]]+/gi, 'Bearer [REDACTED]')
-        .replace(/\bsk-[A-Za-z0-9._-]{4,}/g, '[REDACTED]')
-        .replace(/\bAIza[A-Za-z0-9_-]{8,}/g, '[REDACTED]')
-        .replace(/\s+/g, ' ')
-        .trim();
-    return text;
-}
-
-function sanitizeDiagnosticField(raw, maxLen = 64, knownSecret = '') {
-    const cleaned = redactSecretText(raw, knownSecret);
-    return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen)}…` : cleaned;
-}
-
-function sanitizeDiagnosticEntry(entry = {}, knownSecret = '') {
-    const rawStatus = entry?.httpStatus;
-    const statusNum = rawStatus === null || rawStatus === undefined || rawStatus === ''
-        ? null
-        : Number(rawStatus);
-    return {
-        ts: String(entry?.ts || new Date().toISOString()),
-        taskType: sanitizeDiagnosticField(entry?.taskType || 'chat', 48, knownSecret),
-        profileName: sanitizeDiagnosticField(entry?.profileName || '', 64, knownSecret),
-        model: sanitizeDiagnosticField(entry?.model || '', 80, knownSecret),
-        sentResponseFormat: Boolean(entry?.sentResponseFormat),
-        presetApplied: Boolean(entry?.presetApplied),
-        presetEntryCount: Math.max(0, Math.floor(Number(entry?.presetEntryCount) || 0)),
-        httpStatus: Number.isFinite(statusNum) && statusNum > 0 ? Math.floor(statusNum) : null,
-        finishReason: sanitizeDiagnosticField(entry?.finishReason || '', 48, knownSecret),
-        elapsedMs: Math.max(0, Math.round(Number(entry?.elapsedMs) || 0)),
-        errorSummary: sanitizeDiagnosticField(entry?.errorSummary || '', 160, knownSecret)
-    };
-}
-
-/** 写入一条内存脱敏请求诊断元数据（最多保留最近 5 条）。 */
-export function recordRequestDiagnostic(entry = {}, { knownSecret = '' } = {}) {
-    const sanitized = sanitizeDiagnosticEntry(entry, knownSecret);
-    requestDiagnostics.push(sanitized);
-    while (requestDiagnostics.length > MAX_REQUEST_DIAGNOSTICS) {
-        requestDiagnostics.shift();
-    }
-    return { ...sanitized };
-}
-
-/** 返回最近 5 次请求脱敏元数据副本（最新在前）。 */
-export function getRecentRequestDiagnostics() {
-    return requestDiagnostics.map((item) => ({ ...item })).reverse();
-}
-
-/** 清空内存中的最近请求诊断缓冲。 */
-export function clearRequestDiagnostics() {
-    requestDiagnostics.length = 0;
-}
-
-/** 格式化诊断条目为可安全复制分享的纯文本报告（再次白名单脱敏兜底）。 */
-export function formatDiagnosticsForCopy(entries = undefined) {
-    const rawList = Array.isArray(entries) ? entries : getRecentRequestDiagnostics();
-    if (rawList.length === 0) {
-        return 'ST-WikiCore 最近请求诊断（无记录）';
-    }
-    const header = `ST-WikiCore 最近请求诊断（共 ${rawList.length} 条，已脱敏，不含密钥与聊天正文）`;
-    const lines = rawList.slice(0, MAX_REQUEST_DIAGNOSTICS).map((raw, idx) => {
-        const item = sanitizeDiagnosticEntry(raw);
-        const parts = [
-            `#${idx + 1} ${item.ts}`,
-            `task=${item.taskType || 'chat'}`,
-            `profile=${item.profileName || '-'}`,
-            `model=${item.model || '-'}`,
-            `response_format=${item.sentResponseFormat ? 'on' : 'off'}`,
-            `preset=${item.presetApplied ? `on(${item.presetEntryCount})` : 'off'}`,
-            `http=${item.httpStatus ?? '-'}`,
-            `finish=${item.finishReason || '-'}`,
-            `elapsed=${item.elapsedMs}ms`
-        ];
-        if (item.errorSummary) parts.push(`summary=${item.errorSummary}`);
-        return parts.join(' | ');
-    });
-    return [header, ...lines].join('\n');
-}
+export {
+    clearRequestDiagnostics, formatDiagnosticsForCopy, getRecentRequestDiagnostics, recordRequestDiagnostic
+} from './request-diagnostics.js';
 
 // 酒馆助手脚本可能晚于扩展加载，也可能在运行中卸载或重挂 fetch。
 export function fetchAtRequestTime(...args) {
@@ -134,35 +41,7 @@ export function normalizeBaseUrl(rawUrl) {
     }
 }
 
-function sleep(ms) {
-    return new Promise((r) => setTimeout(r, ms));
-}
-
-async function fetchWithTimeout(fetchImpl, url, init, timeoutMs = 60000, externalSignal = null) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(Object.assign(new Error(`请求超时 (${timeoutMs}ms)`), { code: 'WIKI_REQUEST_TIMEOUT' })), timeoutMs);
-    const onExternalAbort = () => controller.abort(externalSignal.reason || new Error('已取消'));
-    if (externalSignal) {
-        if (externalSignal.aborted) {
-            clearTimeout(timer);
-            throw new Error('任务已取消');
-        }
-        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
-    }
-    try {
-        const res = await fetchImpl(url, { ...init, signal: controller.signal });
-        // 非流式请求：收到响应头不等于模型输出已经传完。
-        return { res, text: await res.text() };
-    } catch (err) {
-        if (controller.signal.aborted) throw controller.signal.reason || err;
-        throw err;
-    } finally {
-        clearTimeout(timer);
-        if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
-    }
-}
-
-async function dispatchHttp({ url, method = 'GET', headers = {}, body = undefined, useStProxy = false, timeoutMs = 60000, fetchImpl = globalThis.fetch, signal = null, checkContentRefusal = false }) {
+async function dispatchHttp({ url, method = 'GET', headers = {}, body = undefined, useStProxy = false, timeoutMs = 60000, fetchImpl = fetchAtRequestTime, signal = null, checkContentRefusal = false, trace = null }) {
     if (typeof fetchImpl !== 'function') {
         throw new Error('当前环境缺少 fetch 实现');
     }
@@ -184,11 +63,19 @@ async function dispatchHttp({ url, method = 'GET', headers = {}, body = undefine
         }
     }
 
-    const { res, text } = await fetchWithTimeout(fetchImpl, targetUrl, {
+    if (trace) trace.route = targetUrl === url ? 'direct' : 'st_proxy';
+    const init = {
         method,
         headers: reqHeaders,
         body: body !== undefined ? (typeof body === 'string' ? body : JSON.stringify(body)) : undefined
-    }, timeoutMs, signal);
+    };
+    const { res, text } = await withRequestDeadline(timeoutMs, signal, async attemptSignal => {
+        const res = await fetchImpl(targetUrl, { ...init, signal: attemptSignal });
+        if (attemptSignal.aborted) throw attemptSignal.reason;
+        if (trace) trace.httpStatus = res.status;
+        // 响应头与整个非流式响应体共用一次时限。
+        return { res, text: await res.text() };
+    });
 
     let json = null;
     try {
@@ -222,7 +109,7 @@ async function dispatchHttp({ url, method = 'GET', headers = {}, body = undefine
     return { status: res.status, text, json };
 }
 
-export async function fetchModels({ baseUrl, apiKey = '', useStProxy = false, timeoutMs = 20000, fetchImpl = globalThis.fetch }) {
+export async function fetchModels({ baseUrl, apiKey = '', useStProxy = false, timeoutMs = 20000, fetchImpl = fetchAtRequestTime }) {
     const base = normalizeBaseUrl(baseUrl);
     if (!base) throw new Error('请先填写 API Base URL');
 
@@ -247,86 +134,41 @@ export async function fetchModels({ baseUrl, apiKey = '', useStProxy = false, ti
     return Array.from(new Set(ids));
 }
 
-export async function testConnection({ baseUrl, apiKey = '', model, useStProxy = false, timeoutMs = 25000, fetchImpl = globalThis.fetch }) {
-    const base = normalizeBaseUrl(baseUrl);
-    if (!base) throw new Error('请先填写 API Base URL');
+export async function testConnection({
+    baseUrl, apiKey = '', model, useStProxy = false, timeoutMs = 25000, fetchImpl = fetchAtRequestTime,
+    profileName = 'testConnection', signal = null
+}) {
+    if (!normalizeBaseUrl(baseUrl)) throw new Error('请先填写 API Base URL');
     if (!model) throw new Error('请先选择或填写模型 ID');
-
     const t0 = nowMs();
-    const headers = { 'Content-Type': 'application/json' };
-    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-
-    try {
-        const { status, json } = await dispatchHttp({
-            url: `${base}/chat/completions`,
-            method: 'POST',
-            headers,
-            body: {
-                model,
-                temperature: 0,
-                max_tokens: 64,
-                messages: [
-                    { role: 'system', content: '只输出合法 JSON 对象：{"ok":true}' },
-                    { role: 'user', content: 'ping' }
-                ]
-            },
-            useStProxy,
-            timeoutMs,
-            fetchImpl
-        });
-
-        const latencyMs = Math.round(nowMs() - t0);
-        const content = json?.choices?.[0]?.message?.content ?? '';
-        const finishReason = json?.choices?.[0]?.finish_reason || '';
-        const jsonValid = Boolean(parseJsonObjectFromLlm(content, { tagName: '' }));
-        recordRequestDiagnostic({
-            taskType: 'test_connection',
-            profileName: 'testConnection',
-            model: json?.model || model,
-            sentResponseFormat: false,
-            presetApplied: false,
-            presetEntryCount: 0,
-            httpStatus: status ?? 200,
-            finishReason,
-            elapsedMs: latencyMs,
-            errorSummary: jsonValid ? '' : '返回非纯 JSON'
-        }, { knownSecret: apiKey });
-
-        return {
-            ok: true,
-            latencyMs,
-            jsonValid,
-            replyPreview: content.slice(0, 120),
-            modelUsed: json?.model || model
-        };
-    } catch (err) {
-        recordRequestDiagnostic({
-            taskType: 'test_connection',
-            profileName: 'testConnection',
-            model,
-            sentResponseFormat: false,
-            presetApplied: false,
-            presetEntryCount: 0,
-            httpStatus: err?.status ?? null,
-            finishReason: '',
-            elapsedMs: nowMs() - t0,
-            errorSummary: err?.message || '连通测试失败'
-        }, { knownSecret: apiKey });
-        throw err;
-    }
+    const turn = await chatCompletionTurn({
+        profile: { name: profileName, baseUrl, model, temperature: 0, maxTokens: 64, retries: 0, timeoutMs },
+        messages: [
+            { role: 'system', content: '只输出合法 JSON 对象：{"ok":true}' },
+            { role: 'user', content: 'ping' }
+        ],
+        taskType: 'test_connection', minMaxTokens: 64, minTimeoutMs: 1, checkReplyJson: true,
+        apiKey, useStProxy, fetchImpl, signal
+    });
+    return {
+        ok: true,
+        latencyMs: Math.round(nowMs() - t0),
+        jsonValid: turn.jsonValid,
+        replyPreview: turn.content.slice(0, 120),
+        modelUsed: turn.model
+    };
 }
 
-/**
- * 结构化单轮对话调用：原生保留 OpenAI tool_calls 数组（含 id 与多工具并行调用）及网关协议降级状态，
- * 避免将结构化工具调用压扁为字符串再反序列化的无谓折返。
- */
+function isReasonerModel(model) {
+    return /(?:reasoner|deepseek-r1|\bo1\b|\bo3\b)/i.test(model);
+}
+
 /** 判断当前配置是否适合启用原生 OpenAI tools（宿主纯文本通道与推理模型直接前置走纯文本协议，避免首轮撞墙）。 */
 export function supportsNativeTools(profile = null, connectionMode = 'direct') {
     if (connectionMode === 'st_main' || connectionMode === 'st_profile') return false;
     const model = String(profile?.model || '').trim();
     if (!model) return false;
-    if (/(?:reasoner|deepseek-r1|\bo1\b|\bo3\b)/i.test(model)) return false;
-    return true;
+    return !isReasonerModel(model);
 }
 
 function checkCompletionEnvelope(text, response) {
@@ -340,16 +182,135 @@ function checkCompletionEnvelope(text, response) {
     }
 }
 
-function readHostCompletion(response, model) {
-    if (response && typeof response === 'object') checkCompletionEnvelope(JSON.stringify(response), response);
+function readDirectCompletion({ text, json }, payload, trace) {
+    const choice = json?.choices?.[0];
+    const finishReason = choice?.finish_reason || choice?.finishReason || '';
+    trace.finishReason = finishReason;
+    checkCompletionEnvelope(text, json);
+    const rawToolCalls = Array.isArray(choice?.message?.tool_calls) ? choice.message.tool_calls : [];
+    const toolCalls = [];
+    for (let i = 0; i < rawToolCalls.length; i++) {
+        const tc = rawToolCalls[i];
+        const fnName = String(tc?.function?.name || '').trim();
+        if (!fnName) continue;
+        const rawArgs = tc.function?.arguments;
+        let parsedArgs = {};
+        let rawArguments = '{}';
+        if (rawArgs && typeof rawArgs === 'object') {
+            parsedArgs = rawArgs;
+            rawArguments = JSON.stringify(rawArgs);
+        } else if (typeof rawArgs === 'string' && rawArgs.trim()) {
+            try {
+                parsedArgs = JSON.parse(rawArgs);
+                rawArguments = rawArgs;
+            } catch {
+                // 非法 JSON 参数绝不原样透传回下一轮 assistant.tool_calls，避免严格网关报 400
+                parsedArgs = {};
+                rawArguments = '{}';
+            }
+        }
+        toolCalls.push({
+            id: String(tc.id || `call_${Date.now().toString(36)}_${i}`),
+            name: fnName,
+            args: parsedArgs || {},
+            rawArguments
+        });
+    }
+    if (toolCalls.length > 0) {
+        const resolvedModel = json?.model || payload.model;
+        const resolvedFinish = finishReason || 'tool_calls';
+        return {
+            content: typeof choice?.message?.content === 'string' ? choice.message.content : '',
+            toolCalls,
+            usedNativeTools: true,
+            finishReason: resolvedFinish,
+            model: resolvedModel
+        };
+    }
+
+    const content = choice?.message?.content;
+    if (typeof content !== 'string' || !content.trim()) {
+        const hasReasoning = Boolean(choice?.message?.reasoning_content);
+        if (hasReasoning && finishReason === 'length') {
+            throw Object.assign(new Error('推理模型思考链耗尽了 Max Tokens 导致正文为空：请将 Max Tokens 调大至 8192+ 或改用 deepseek-chat'), {
+                code: 'REASONING_TRUNCATED'
+            });
+        }
+        const preview = (text || '').slice(0, 160);
+        throw Object.assign(new Error(`接口返回空正文（finish_reason=${finishReason || 'unknown'}，原始片段：${preview || '空响应'}）`), {
+            code: 'EMPTY_MODEL_RESPONSE'
+        });
+    }
+    const resolvedModel = json?.model || payload.model;
+    return {
+        content,
+        toolCalls: [],
+        usedNativeTools: Boolean(payload.tools),
+        finishReason,
+        model: resolvedModel
+    };
+}
+
+function resolveHostProfile(ctx, value) {
+    const id = String(value || '').trim();
+    const profiles = ctx.extensionSettings?.connectionManager?.profiles;
+    if (!id || !Array.isArray(profiles) || profiles.some(p => p.id === id)) return id;
+    const matches = profiles.filter(p => p.name === id);
+    if (matches.length > 1) throw new Error('酒馆 Profile 名称重复，请填写 ID');
+    return matches[0]?.id || id;
+}
+
+async function sendHostCompletion(ctx, profile, messages, trace, signal) {
+    const service = ctx?.ConnectionManagerRequestService;
+    let response;
+    if (trace.requestedMode === 'st_profile' && typeof service?.sendRequest === 'function') {
+        const id = resolveHostProfile(ctx, profile?.stProfileId);
+        response = await service.sendRequest(id, messages, profile?.maxTokens || 4096, { signal });
+    } else if (typeof ctx?.generateQuietPrompt === 'function') {
+        // 兼容没有 Connection Manager 的旧宿主。此接口不支持独立停止生成。
+        trace.route = 'st_main';
+        const flatPrompt = messages.map(m => `[${m.role}]\n${m.content}`).join('\n\n');
+        response = await ctx.generateQuietPrompt(flatPrompt, false, false);
+    } else {
+        throw new Error('当前宿主未暴露 SillyTavern 生成接口，请切换为“自定义 OpenAI 兼容直连”模式');
+    }
+    if (signal.aborted) throw signal.reason;
     const choice = response?.choices?.[0];
+    const finishReason = choice?.finish_reason || choice?.finishReason || response?.finish_reason || response?.finishReason || '';
+    trace.finishReason = finishReason;
+    if (response && typeof response === 'object') checkCompletionEnvelope(JSON.stringify(response), response);
     const content = typeof response === 'string'
         ? response
         : response?.content || choice?.message?.content || response?.message?.content || '';
-    const finishReason = choice?.finish_reason || response?.finish_reason || 'stop';
-    return { content: String(content), toolCalls: [], usedNativeTools: false, finishReason, model };
+    if (!String(content).trim()) throw Object.assign(new Error('宿主返回空正文'), { code: 'EMPTY_MODEL_RESPONSE' });
+    return {
+        content: String(content), toolCalls: [], usedNativeTools: false,
+        finishReason: finishReason || 'stop', model: response?.model || ''
+    };
 }
 
+function buildChatPayload({ profile, minMaxTokens, messages, responseFormatJson, tools, toolChoice }) {
+    const payload = {
+        model: profile.model,
+        max_tokens: Math.max(minMaxTokens, Number(profile.maxTokens ?? 8192)),
+        messages
+    };
+    // 推理模型（如 deepseek-reasoner）不支持部分采样参数与 json_object 约束，自动跳过以防空回/400
+    if (!isReasonerModel(profile.model)) {
+        payload.temperature = Number(profile.temperature ?? 0.2);
+        if (responseFormatJson && !profile?.disableResponseFormatJson) {
+            payload.response_format = { type: 'json_object' };
+        }
+        if (Array.isArray(tools) && tools.length > 0) {
+            payload.tools = tools;
+            payload.tool_choice = toolChoice || 'auto';
+        }
+    }
+
+    return payload;
+}
+
+/** 保留 OpenAI 原生 tool_calls；所有通道共用尝试计数、超时、取消及诊断。 */
 export async function chatCompletionTurn({
     profile,
     apiKey = '',
@@ -360,279 +321,56 @@ export async function chatCompletionTurn({
     connectionMode = 'direct',
     stContext = null,
     useStProxy = false,
-    fetchImpl = globalThis.fetch,
+    fetchImpl = fetchAtRequestTime,
     signal = null,
     minTimeoutMs = 5000,
     minMaxTokens = 512,
-    taskType = 'chat',
-    presetApplied = false,
-    presetEntryCount = 0
+    taskType,
+    checkReplyJson = false,
+    presetApplied,
+    presetEntryCount
 }) {
-    const profileName = String(profile?.name || '');
-    const diagBase = {
-        taskType: String(taskType || 'chat'),
-        profileName,
-        presetApplied: Boolean(presetApplied),
-        presetEntryCount: Math.max(0, Math.floor(Number(presetEntryCount) || 0))
+    const prompt = getPromptMetadata(messages);
+    const count = presetApplied === false ? 0 : (presetEntryCount ?? prompt?.count ?? 0);
+    const host = connectionMode === 'st_main' || connectionMode === 'st_profile';
+    const policy = chatPolicy(profile, minTimeoutMs, host);
+    const meta = {
+        taskType: taskType || prompt?.stage || 'chat',
+        taskSource: taskType ? 'explicit' : (prompt ? 'stage' : 'default'),
+        profileName: profile?.name || '',
+        model: host ? '' : profile?.model,
+        requestedMode: host ? connectionMode : (useStProxy ? 'st_proxy' : 'direct'),
+        route: host ? connectionMode : 'direct',
+        presetApplied: presetApplied ?? count > 0,
+        presetEntryCount: count
     };
-
-    // 模式 2 / 3：复用酒馆主 API 或酒馆 Connection Profile
-    if (connectionMode === 'st_main' || connectionMode === 'st_profile') {
-        const ctx = stContext || (typeof window !== 'undefined' ? window.SillyTavern?.getContext?.() : null);
-        const t0 = nowMs();
-        try {
-            if (connectionMode === 'st_profile' && ctx?.ConnectionManagerRequestService?.sendRequest) {
-                const resp = await ctx.ConnectionManagerRequestService.sendRequest(
-                    profile?.stProfileId || '',
-                    messages,
-                    profile?.maxTokens || 4096
-                );
-                const parsed = readHostCompletion(resp, profile?.model || '');
-                recordRequestDiagnostic({
-                    ...diagBase,
-                    model: parsed.model,
-                    sentResponseFormat: false,
-                    httpStatus: null,
-                    finishReason: parsed.finishReason,
-                    elapsedMs: nowMs() - t0,
-                    errorSummary: parsed.finishReason === 'length' ? '输出达到长度上限截断' : ''
-                }, { knownSecret: apiKey });
-                return parsed;
-            }
-            if (typeof ctx?.generateQuietPrompt === 'function') {
-                const flatPrompt = messages.map((m) => `[${m.role}]\n${m.content}`).join('\n\n');
-                const out = await ctx.generateQuietPrompt(flatPrompt, false, false);
-                const parsed = readHostCompletion(out, profile?.model || '');
-                recordRequestDiagnostic({
-                    ...diagBase,
-                    model: parsed.model,
-                    sentResponseFormat: false,
-                    httpStatus: null,
-                    finishReason: parsed.finishReason,
-                    elapsedMs: nowMs() - t0,
-                    errorSummary: parsed.finishReason === 'length' ? '输出达到长度上限截断' : ''
-                }, { knownSecret: apiKey });
-                return parsed;
-            }
-            throw new Error('当前宿主未暴露 SillyTavern 生成接口，请切换为“自定义 OpenAI 兼容直连”模式');
-        } catch (err) {
-            recordRequestDiagnostic({
-                ...diagBase,
-                model: profile?.model || '',
-                sentResponseFormat: false,
-                httpStatus: err?.status ?? null,
-                finishReason: err?.code === 'REASONING_TRUNCATED' ? 'length' : '',
-                elapsedMs: nowMs() - t0,
-                errorSummary: err?.message || '宿主接口调用失败'
-            }, { knownSecret: apiKey });
-            throw err;
-        }
+    if (host) {
+        const turn = await runChatAttempts({
+            meta, policy, signal, apiKey, checkReplyJson,
+            send: trace => withRequestDeadline(policy.timeoutMs, signal, attemptSignal =>
+                sendHostCompletion(stContext || globalThis.window?.SillyTavern?.getContext?.(),
+                    profile, messages, trace, attemptSignal))
+        });
+        // 保留调用方依赖的配置模型兜底；诊断仅记录宿主实际报告的模型。
+        return { ...turn, model: turn.model || profile?.model || '' };
     }
 
-    // 模式 1：自定义 OpenAI 兼容直连
     const base = normalizeBaseUrl(profile?.baseUrl);
     if (!base) throw new Error('API Base URL 未配置');
     if (!profile?.model) throw new Error('模型 ID 未配置');
-
     const headers = { 'Content-Type': 'application/json' };
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-
-    const maxRetries = Math.max(0, Number(profile?.retries ?? 2));
-    const timeoutMs = Math.max(minTimeoutMs, Number(profile?.timeoutMs ?? DEFAULT_CHAT_TIMEOUT_MS));
-    const isReasoner = /(?:reasoner|deepseek-r1|\bo1\b|\bo3\b)/i.test(String(profile.model || ''));
-
-    const payload = {
-        model: profile.model,
-        max_tokens: Math.max(minMaxTokens, Number(profile.maxTokens ?? 8192)),
-        messages
-    };
-    let hasNativeToolsInPayload = false;
-    // 推理模型（如 deepseek-reasoner）不支持部分采样参数与 json_object 约束，自动跳过以防空回/400
-    if (!isReasoner) {
-        payload.temperature = Number(profile.temperature ?? 0.2);
-        if (responseFormatJson && !profile?.disableResponseFormatJson) {
-            payload.response_format = { type: 'json_object' };
-        }
-        if (Array.isArray(tools) && tools.length > 0) {
-            payload.tools = tools;
-            payload.tool_choice = toolChoice || 'auto';
-            hasNativeToolsInPayload = true;
-        }
-    }
-
-    let lastErr = null;
-    let downgradedProtocol = false;
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
-        const attemptStart = nowMs();
-        const sentResponseFormat = Boolean(payload.response_format);
-        let attemptStatus = null;
-        let attemptFinishReason = '';
-        try {
-            const { status, json, text } = await dispatchHttp({
-                url: `${base}/chat/completions`,
-                method: 'POST',
-                headers,
-                body: payload,
-                useStProxy,
-                timeoutMs,
-                fetchImpl,
-                signal,
-                checkContentRefusal: true
+    return runChatAttempts({
+        meta, policy, signal, apiKey, checkReplyJson,
+        payload: buildChatPayload({ profile, minMaxTokens, messages, responseFormatJson, tools, toolChoice }),
+        send: async (trace, payload) => {
+            const response = await dispatchHttp({
+                url: `${base}/chat/completions`, method: 'POST', headers, body: payload,
+                useStProxy, timeoutMs: policy.timeoutMs, fetchImpl, signal, checkContentRefusal: true, trace
             });
-            attemptStatus = status ?? 200;
-            checkCompletionEnvelope(text, json);
-            const choice = json?.choices?.[0];
-            const finishReason = choice?.finish_reason || choice?.finishReason || '';
-            attemptFinishReason = finishReason;
-            const rawToolCalls = Array.isArray(choice?.message?.tool_calls) ? choice.message.tool_calls : [];
-            const toolCalls = [];
-            for (let i = 0; i < rawToolCalls.length; i++) {
-                const tc = rawToolCalls[i];
-                const fnName = String(tc?.function?.name || '').trim();
-                if (!fnName) continue;
-                const rawArgs = tc.function?.arguments;
-                let parsedArgs = {};
-                let rawArguments = '{}';
-                if (rawArgs && typeof rawArgs === 'object') {
-                    parsedArgs = rawArgs;
-                    rawArguments = JSON.stringify(rawArgs);
-                } else if (typeof rawArgs === 'string' && rawArgs.trim()) {
-                    try {
-                        parsedArgs = JSON.parse(rawArgs);
-                        rawArguments = rawArgs;
-                    } catch {
-                        // 非法 JSON 参数绝不原样透传回下一轮 assistant.tool_calls，避免严格网关报 400
-                        parsedArgs = {};
-                        rawArguments = '{}';
-                    }
-                }
-                toolCalls.push({
-                    id: String(tc.id || `call_${Date.now().toString(36)}_${i}`),
-                    name: fnName,
-                    args: parsedArgs || {},
-                    rawArguments
-                });
-            }
-            if (toolCalls.length > 0) {
-                const resolvedModel = json?.model || profile.model;
-                const resolvedFinish = finishReason || 'tool_calls';
-                recordRequestDiagnostic({
-                    ...diagBase,
-                    model: resolvedModel,
-                    sentResponseFormat,
-                    httpStatus: attemptStatus,
-                    finishReason: resolvedFinish,
-                    elapsedMs: nowMs() - attemptStart,
-                    errorSummary: ''
-                }, { knownSecret: apiKey });
-                return {
-                    content: typeof choice?.message?.content === 'string' ? choice.message.content : '',
-                    toolCalls,
-                    usedNativeTools: true,
-                    finishReason: resolvedFinish,
-                    model: resolvedModel
-                };
-            }
-
-            const content = choice?.message?.content;
-            if (typeof content !== 'string' || !content.trim()) {
-                const hasReasoning = Boolean(choice?.message?.reasoning_content);
-                if (hasReasoning && finishReason === 'length') {
-                    throw Object.assign(new Error('推理模型思考链耗尽了 Max Tokens 导致正文为空：请将 Max Tokens 调大至 8192+ 或改用 deepseek-chat'), {
-                        code: 'REASONING_TRUNCATED'
-                    });
-                }
-                const preview = (text || '').slice(0, 160);
-                throw Object.assign(new Error(`接口返回空正文（finish_reason=${finishReason || 'unknown'}，原始片段：${preview || '空响应'}）`), {
-                    code: 'EMPTY_MODEL_RESPONSE'
-                });
-            }
-            const resolvedModel = json?.model || profile.model;
-            recordRequestDiagnostic({
-                ...diagBase,
-                model: resolvedModel,
-                sentResponseFormat,
-                httpStatus: attemptStatus,
-                finishReason,
-                elapsedMs: nowMs() - attemptStart,
-                errorSummary: finishReason === 'length' ? '输出达到长度上限截断' : ''
-            }, { knownSecret: apiKey });
-            return {
-                content,
-                toolCalls: [],
-                usedNativeTools: hasNativeToolsInPayload,
-                finishReason,
-                model: resolvedModel
-            };
-        } catch (err) {
-            if (err?.code === 'WIKI_REQUEST_TIMEOUT') {
-                err.message += ` · 第 ${attempt + 1}/${maxRetries + 1} 次尝试${attempt < maxRetries && !signal?.aborted ? '，即将重试' : '，已结束'}`;
-            }
-            lastErr = err;
-            const errStatus = err?.status ?? attemptStatus;
-            const errFinish = attemptFinishReason || (err?.code === 'REASONING_TRUNCATED' ? 'length' : '');
-            // 上游明确拒绝超限请求时，重发同一载荷无法恢复；由抽取管线按楼拆分。
-            if (isInputContextLimitError(err)) {
-                recordRequestDiagnostic({
-                    ...diagBase,
-                    model: profile.model,
-                    sentResponseFormat,
-                    httpStatus: errStatus,
-                    finishReason: errFinish,
-                    elapsedMs: nowMs() - attemptStart,
-                    errorSummary: `输入上下文超限：${err?.message || ''}`
-                }, { knownSecret: apiKey });
-                throw err;
-            }
-            // 若兼容网关不支持 response_format 或原生 tools，与 maxRetries 解耦：即便 retries===0 也保证剥离字段降级重发一次
-            if (!downgradedProtocol && (payload.response_format || payload.tools) && (err.status === 400 || err.status === 422)) {
-                const stripped = [];
-                if (payload.response_format) stripped.push('response_format');
-                if (payload.tools) stripped.push('tools');
-                recordRequestDiagnostic({
-                    ...diagBase,
-                    model: profile.model,
-                    sentResponseFormat,
-                    httpStatus: errStatus,
-                    finishReason: errFinish,
-                    elapsedMs: nowMs() - attemptStart,
-                    errorSummary: `已降级剥离 ${stripped.join('/')} 重试：${err?.message || ''}`
-                }, { knownSecret: apiKey });
-                delete payload.response_format;
-                delete payload.tools;
-                delete payload.tool_choice;
-                hasNativeToolsInPayload = false;
-                downgradedProtocol = true;
-                attempt -= 1;
-                continue;
-            }
-            recordRequestDiagnostic({
-                ...diagBase,
-                model: profile.model,
-                sentResponseFormat,
-                httpStatus: errStatus,
-                finishReason: errFinish,
-                elapsedMs: nowMs() - attemptStart,
-                errorSummary: err?.message || 'API 调用失败'
-            }, { knownSecret: apiKey });
-            // 明确的鉴权/路径配置错误、内容安全拦截或畸形函数调用直接早退，交由上层立刻拆分或纠偏重试
-            if (err.status === 401 || err.status === 403 || err.status === 404) {
-                throw err;
-            }
-            if (/MALFORMED_FUNCTION_CALL|function_call_filter/i.test(String(err?.message || ''))) {
-                throw err;
-            }
-            if (err.code === 'CONTENT_REFUSAL') throw err;
-            if (signal?.aborted || attempt >= maxRetries) {
-                throw err;
-            }
-            const delayMs = err.status === 429
-                ? (err.retryAfterMs || Math.min(20000, 2500 * Math.pow(2, attempt)))
-                : (600 * Math.pow(2, attempt));
-            await sleep(delayMs);
+            return readDirectCompletion(response, payload, trace);
         }
-    }
-    throw lastErr || new Error('未知 API 调用错误');
+    });
 }
 
 export async function chatCompletion(options) {
@@ -644,7 +382,7 @@ export async function chatCompletion(options) {
     return turn.content;
 }
 
-export async function testEmbeddingConnection({ baseUrl, apiKey = '', model, useStProxy = false, timeoutMs = 25000, fetchImpl = globalThis.fetch }) {
+export async function testEmbeddingConnection({ baseUrl, apiKey = '', model, useStProxy = false, timeoutMs = 25000, fetchImpl = fetchAtRequestTime }) {
     const base = normalizeBaseUrl(baseUrl);
     if (!base) throw new Error('请先填写 API Base URL');
     if (!model) throw new Error('请先选择或填写向量模型 ID');
@@ -687,7 +425,7 @@ export async function createEmbedding({
     useStProxy = false,
     timeoutMs = 0,
     signal = null,
-    fetchImpl = globalThis.fetch
+    fetchImpl = fetchAtRequestTime
 }) {
     const base = normalizeBaseUrl(profile?.baseUrl);
     if (!base || !profile?.model) return null;
@@ -717,7 +455,7 @@ export async function createEmbeddingsBatch({
     useStProxy = false,
     timeoutMs = 0,
     signal = null,
-    fetchImpl = globalThis.fetch
+    fetchImpl = fetchAtRequestTime
 }) {
     const list = Array.isArray(inputs) ? inputs.map((x) => String(x || '')) : [];
     if (list.length === 0) return [];
@@ -773,7 +511,7 @@ export async function fetchDecisionModels({
     apiKey = '',
     useStProxy = false,
     timeoutMs = 15000,
-    fetchImpl = globalThis.fetch
+    fetchImpl = fetchAtRequestTime
 } = {}) {
     const raw = String(baseUrl || '').trim().replace(/\/+$/, '');
     const vendor = detectDecisionsVendor(raw);
@@ -856,7 +594,7 @@ export async function callGeminiDecisions({
     useStProxy = false,
     timeoutMs = 4500,
     signal = null,
-    fetchImpl = globalThis.fetch
+    fetchImpl = fetchAtRequestTime
 }) {
     const vendor = detectDecisionsVendor(baseUrl, model);
     const endpoint = normalizeGeminiDecisionsUrl(baseUrl, { vendor });
@@ -940,7 +678,7 @@ export async function callGeminiDecisionsBatched({
     useStProxy = false,
     timeoutMs = 4500,
     signal = null,
-    fetchImpl = globalThis.fetch
+    fetchImpl = fetchAtRequestTime
 }) {
     const entries = Object.entries(questions || {});
     if (entries.length === 0) {
@@ -1011,7 +749,7 @@ export async function testGeminiDecisionsConnection({
     model = 'gemini-decision-1',
     useStProxy = false,
     timeoutMs = 15000,
-    fetchImpl = globalThis.fetch
+    fetchImpl = fetchAtRequestTime
 }) {
     const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
     const res = await callGeminiDecisions({

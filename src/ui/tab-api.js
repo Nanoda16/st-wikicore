@@ -20,6 +20,20 @@ import {
 import { esc, triggerDownload } from './dom-utils.js';
 import { showToast } from './workspace-dialog.js';
 
+const routeLabels = {
+    direct: '直连', st_proxy: '酒馆代理', st_main: '酒馆主 API', st_profile: '酒馆 Profile', unknown: '通道未知'
+};
+
+export function formatAttemptLabel(item) {
+    const requested = routeLabels[item.requestedMode];
+    const route = routeLabels[item.route] || routeLabels.unknown;
+    const path = requested && requested !== route ? `${requested} → ${route}` : route;
+    const status = item.httpStatus ? `HTTP ${item.httpStatus}` : '无 HTTP 状态';
+    const next = item.action === 'downgrade' ? ' · 协议降级'
+        : item.action === 'retry' ? ` · 计划等待 ${item.delayMs}ms 重试` : '';
+    return `${path} · ${status} · 本次 ${item.elapsedMs}ms${next}`;
+}
+
 export function createApiTab(app) {
     let selectedChatId = '';
     let selectedEmbedId = '';
@@ -125,7 +139,7 @@ export function createApiTab(app) {
             </div>
             ${settings.api.connectionMode !== 'direct' ? `
                 <div class="wc-banner" data-tone="warn">
-                    <span>当前连接方式为「${esc(connModeLabel)}」，以下直连表单仅在切回「自定义直连」时生效（可在下方全局连接设置切换）。</span>
+                    <span>当前连接方式为「${esc(connModeLabel)}」，宿主通道沿用绑定接口的单次等待时限，不自动重试。取消或超时后，宿主可能仍在生成。下方拉取和测试仅访问表单中的直连接口。</span>
                 </div>
             ` : ''}
             ${chatProfile ? `
@@ -147,7 +161,7 @@ export function createApiTab(app) {
                     <div class="wc-row">
                         <input class="wc-input wc-grow" id="wc-chat-model" value="${esc(chatProfile.model || '')}" placeholder="如 deepseek-chat / gemini-2.5-flash / gpt-4.1-mini" />
                         <button type="button" class="wc-btn" id="wc-chat-fetch-models">拉取模型</button>
-                        <button type="button" class="wc-btn" id="wc-chat-test-conn">测试连通</button>
+                        <button type="button" class="wc-btn" id="wc-chat-test-conn">测试直连</button>
                         <button type="button" class="wc-btn wc-btn-primary" id="wc-save-chat-profile">保存</button>
                     </div>
                 </div>
@@ -175,7 +189,7 @@ export function createApiTab(app) {
                         <input class="wc-input" id="wc-chat-retries" type="number" step="1" min="0" max="5" value="${chatProfile.retries ?? 2}" />
                     </label>
                 </div>
-                <div class="wc-muted">自定义对话接口从发出请求到接收完整响应的单次时限，不是整个任务的时限。慢模型可调长；重试 2 次表示最多尝试 3 次，设为 0 则不因超时重试。修改后点击「保存」。</div>
+                <div class="wc-muted">直连每次等待至响应体接收完成。重试 2 次会额外等待最多 2 轮，设为 0 可关闭失败重试。网关拒绝格式或工具参数时仍可能降级重发一次。测试直连只发一次。修改后点击「保存」。</div>
                 <label class="wc-check-row">
                     <input id="wc-chat-disable-response-format-json" type="checkbox" ${chatProfile.disableResponseFormatJson ? 'checked' : ''} />
                     <span>关闭强制 <code>response_format: json_object</code></span>
@@ -226,7 +240,7 @@ export function createApiTab(app) {
                 if (field && field.value !== '' && !field.reportValidity()) return null;
             }
             const timeoutMs = timeoutInput?.value ? Math.round(Number(timeoutInput.value) * 1000) : (chatProfile.timeoutMs ?? DEFAULT_CHAT_TIMEOUT_MS);
-            const retries = Math.max(0, Number(mainSec.querySelector('#wc-chat-retries')?.value ?? chatProfile.retries ?? 2));
+            const retries = retryInput?.value ? Number(retryInput.value) : (chatProfile.retries ?? 2);
             const concurrency = Math.max(1, Number(mainSec.querySelector('#wc-chat-conc')?.value ?? chatProfile.concurrency ?? 1));
             const disableResponseFormatJson = Boolean(mainSec.querySelector('#wc-chat-disable-response-format-json')?.checked ?? chatProfile.disableResponseFormatJson ?? false);
             await app.settingsStore.update((draft) => {
@@ -377,6 +391,8 @@ export function createApiTab(app) {
             chatTestStatus = null;
             try {
                 const res = await testConnection({
+                    timeoutMs: saved.timeoutMs,
+                    profileName: saved.name,
                     baseUrl: saved.baseUrl,
                     apiKey: saved.key,
                     model: saved.model,
@@ -972,82 +988,86 @@ export function createApiTab(app) {
         container.appendChild(advSec);
 
         // ==================== 5. 最近请求诊断（默认折叠，内存保留最近 5 条脱敏元数据） ====================
-        const diagEntries = getRecentRequestDiagnostics();
         const diagSec = document.createElement('section');
         diagSec.className = 'wc-section';
         diagSec.id = 'wc-api-diag-sec';
-        const diagRowsHtml = diagEntries.length === 0
-            ? '<div class="wc-muted" style="font-size:12.5px;">暂无请求记录。点击上方「测试连通」或执行一次记忆整理后，点「刷新」即可查看最近 5 次调用的脱敏元数据。</div>'
-            : `<div class="wc-diag-list">${diagEntries.map((item, idx) => {
-                const statusTone = item.errorSummary
-                    ? (item.httpStatus === 429 ? 'wc-tag-warn' : 'wc-tag-danger')
-                    : (item.httpStatus && item.httpStatus >= 200 && item.httpStatus < 300 ? 'wc-tag-ok' : '');
-                const shortTime = String(item.ts || '').replace('T', ' ').slice(0, 19);
-                return `
-                    <div class="wc-diag-item">
-                        <div class="wc-row" style="justify-content:space-between;gap:6px;">
-                            <strong class="wc-mono" style="font-size:12px;">#${idx + 1} ${esc(item.taskType || 'chat')} · ${esc(shortTime)}</strong>
-                            <span class="wc-tag ${statusTone}">${item.httpStatus ? `HTTP ${esc(item.httpStatus)}` : '宿主通道'} · ${esc(item.elapsedMs)}ms</span>
+        function renderDiagnostics() {
+            const diagEntries = getRecentRequestDiagnostics();
+            const diagRowsHtml = diagEntries.length === 0
+                ? '<div class="wc-muted" style="font-size:12.5px;">暂无请求记录。点击上方「测试直连」或执行一次记忆整理后，点「刷新」即可查看最近 5 次调用的脱敏元数据。</div>'
+                : `<div class="wc-diag-list">${diagEntries.map((item, idx) => {
+                    const statusTone = item.errorSummary
+                        ? (item.httpStatus === 429 ? 'wc-tag-warn' : 'wc-tag-danger')
+                        : (item.outcome === 'ok' ? 'wc-tag-ok' : '');
+                    const shortTime = String(item.ts || '').replace('T', ' ').slice(0, 19);
+                    return `
+                        <div class="wc-diag-item">
+                            <div class="wc-row" style="justify-content:space-between;gap:6px;">
+                                <strong class="wc-mono" style="font-size:12px;">#${item.requestId || idx + 1} ${item.taskSource === 'stage' ? '阶段 ' : ''}${esc(item.taskType || 'chat')} · ${esc(shortTime)}</strong>
+                                <span class="wc-tag ${statusTone}">${esc(formatAttemptLabel(item))}</span>
+                            </div>
+                            <div class="wc-muted wc-mono" style="font-size:11.5px;word-break:break-word;">
+                                第 ${item.attempt} 次发送 · 失败重试 ${item.retry}/${item.maxRetries} · 单次时限 ${item.timeoutMs}ms · 本轮累计 ${item.totalElapsedMs}ms<br>
+                                接口 ${esc(item.profileName || '-')} · 模型 ${esc(item.model || '-')} · response_format=${item.sentResponseFormat ? '已发' : '未发'} · tools=${item.sentTools ? '已发' : '未发'} · Wiki 合入预设=${item.presetApplied ? `已应用(${item.presetEntryCount}条)` : '未应用'} · finish=${esc(item.finishReason || '-')}
+                            </div>
+                            ${item.errorSummary ? `<div class="wc-diag-err">${esc(item.errorSummary)}</div>` : ''}
                         </div>
-                        <div class="wc-muted wc-mono" style="font-size:11.5px;word-break:break-word;">
-                            接口 ${esc(item.profileName || '-')} · 模型 ${esc(item.model || '-')} · response_format=${item.sentResponseFormat ? '已发' : '未发'} · 预设=${item.presetApplied ? `已应用(${item.presetEntryCount}条)` : '未应用'} · finish=${esc(item.finishReason || '-')}
+                    `;
+                }).join('')}</div>`;
+            diagSec.innerHTML = `
+                <details class="wc-disclosure wc-diag-card" id="wc-diag-details" ${openDiagPanel ? 'open' : ''}>
+                    <summary>
+                        <span>最近请求诊断（仅内存脱敏元数据）</span>
+                        <span class="wc-tag" style="margin-left:auto;">${diagEntries.length ? `最近 ${diagEntries.length} 条` : '暂无记录'}</span>
+                    </summary>
+                    <div class="wc-disclosure-body">
+                        <div class="wc-row" style="justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                            <span class="wc-muted" style="font-size:12px;">仅保留最近 5 次对话尝试。同一编号的累计耗时含重试等待。预设仅统计 Wiki 合入的条目，参数按交给通道时记录。</span>
+                            <div class="wc-row" style="gap:6px;">
+                                <button type="button" class="wc-btn wc-btn-sm" id="wc-diag-refresh-btn">刷新</button>
+                                <button type="button" class="wc-btn wc-btn-sm" id="wc-diag-copy-btn" ${diagEntries.length === 0 ? 'disabled' : ''}>一键复制脱敏诊断</button>
+                                <button type="button" class="wc-btn wc-btn-sm" id="wc-diag-clear-btn" ${diagEntries.length === 0 ? 'disabled' : ''}>清空</button>
+                            </div>
                         </div>
-                        ${item.errorSummary ? `<div class="wc-diag-err">${esc(item.errorSummary)}</div>` : ''}
+                        ${diagRowsHtml}
                     </div>
-                `;
-            }).join('')}</div>`;
-        diagSec.innerHTML = `
-            <details class="wc-disclosure wc-diag-card" id="wc-diag-details" ${openDiagPanel ? 'open' : ''}>
-                <summary>
-                    <span>最近请求诊断（仅内存脱敏元数据）</span>
-                    <span class="wc-tag" style="margin-left:auto;">${diagEntries.length ? `最近 ${diagEntries.length} 条` : '暂无记录'}</span>
-                </summary>
-                <div class="wc-disclosure-body">
-                    <div class="wc-row" style="justify-content:space-between;gap:8px;flex-wrap:wrap;">
-                        <span class="wc-muted" style="font-size:12px;">仅在内存保留最近 5 次请求，不落盘，不含 API Key、授权头或聊天正文。</span>
-                        <div class="wc-row" style="gap:6px;">
-                            <button type="button" class="wc-btn wc-btn-sm" id="wc-diag-refresh-btn">刷新</button>
-                            <button type="button" class="wc-btn wc-btn-sm" id="wc-diag-copy-btn" ${diagEntries.length === 0 ? 'disabled' : ''}>一键复制脱敏诊断</button>
-                            <button type="button" class="wc-btn wc-btn-sm" id="wc-diag-clear-btn" ${diagEntries.length === 0 ? 'disabled' : ''}>清空</button>
-                        </div>
-                    </div>
-                    ${diagRowsHtml}
-                </div>
-            </details>
-        `;
-        diagSec.querySelector('#wc-diag-details')?.addEventListener('toggle', (e) => {
-            openDiagPanel = e.target.open;
-        });
-        diagSec.querySelector('#wc-diag-refresh-btn')?.addEventListener('click', () => {
-            openDiagPanel = true;
-            renderApi(container);
-        });
-        diagSec.querySelector('#wc-diag-clear-btn')?.addEventListener('click', () => {
-            clearRequestDiagnostics();
-            openDiagPanel = true;
-            showToast('已清空内存中的请求诊断');
-            renderApi(container);
-        });
-        diagSec.querySelector('#wc-diag-copy-btn')?.addEventListener('click', async () => {
-            const text = formatDiagnosticsForCopy(getRecentRequestDiagnostics());
-            try {
-                if (navigator?.clipboard?.writeText) {
-                    await navigator.clipboard.writeText(text);
-                } else {
-                    const ta = document.createElement('textarea');
-                    ta.value = text;
-                    ta.style.position = 'fixed';
-                    ta.style.opacity = '0';
-                    document.body.appendChild(ta);
-                    ta.select();
-                    document.execCommand('copy');
-                    ta.remove();
+                </details>
+            `;
+            diagSec.querySelector('#wc-diag-details')?.addEventListener('toggle', (e) => {
+                openDiagPanel = e.target.open;
+            });
+            diagSec.querySelector('#wc-diag-refresh-btn')?.addEventListener('click', () => {
+                openDiagPanel = true;
+                renderDiagnostics();
+            });
+            diagSec.querySelector('#wc-diag-clear-btn')?.addEventListener('click', () => {
+                clearRequestDiagnostics();
+                openDiagPanel = true;
+                showToast('已清空内存中的请求诊断');
+                renderDiagnostics();
+            });
+            diagSec.querySelector('#wc-diag-copy-btn')?.addEventListener('click', async () => {
+                const text = formatDiagnosticsForCopy(getRecentRequestDiagnostics());
+                try {
+                    if (navigator?.clipboard?.writeText) {
+                        await navigator.clipboard.writeText(text);
+                    } else {
+                        const ta = document.createElement('textarea');
+                        ta.value = text;
+                        ta.style.position = 'fixed';
+                        ta.style.opacity = '0';
+                        document.body.appendChild(ta);
+                        ta.select();
+                        document.execCommand('copy');
+                        ta.remove();
+                    }
+                    showToast('已复制脱敏诊断信息', 'ok');
+                } catch (err) {
+                    showToast(`复制失败：${err.message}`, 'danger');
                 }
-                showToast('已复制脱敏诊断信息', 'ok');
-            } catch (err) {
-                showToast(`复制失败：${err.message}`, 'danger');
-            }
-        });
+            });
+        }
+        renderDiagnostics();
         container.appendChild(diagSec);
     };
 }

@@ -1,3 +1,4 @@
+import { resolveTaskProfile } from './task-profile.js';
 import { createDefaultSettings } from './defaults.js';
 
 const SETTINGS_KEY = 'global_settings_v1';
@@ -124,8 +125,7 @@ export class SettingsStore {
     async hasConfiguredApi() {
         const mode = this.state.api.connectionMode;
         if (mode === 'st_main' || mode === 'st_profile') return true;
-        const extractProfileId = this.state.api.activeProfiles.extract || this.state.api.profiles[0]?.id;
-        const profile = this.getProfileById(extractProfileId);
+        const profile = this.getProfileForTask('extract');
         if (!profile || !profile.baseUrl || !profile.model) return false;
         const key = await this.getApiKey(profile.id);
         return Boolean(key || profile.baseUrl.includes('localhost') || profile.baseUrl.includes('127.0.0.1'));
@@ -137,17 +137,8 @@ export class SettingsStore {
         return fallbackFirst ? (this.state.api.profiles[0] || null) : null;
     }
 
-    getProfileForTask(task = 'extract') {
-        if (task === 'embedding') {
-            const embId = this.state.api.activeProfiles?.embedding;
-            return embId ? this.getProfileById(embId, { fallbackFirst: false }) : null;
-        }
-        if (task === 'decision') {
-            const decId = this.state.api.activeProfiles?.decision;
-            return decId ? this.getProfileById(decId, { fallbackFirst: false }) : null;
-        }
-        const id = this.state.api.activeProfiles?.[task] || this.state.api.activeProfiles?.extract;
-        return this.getProfileById(id, { fallbackFirst: true });
+    getProfileForTask(task = 'extract', overrideId = '') {
+        return resolveTaskProfile(this.state.api, task, overrideId);
     }
 
     exportSanitizedConfig() {

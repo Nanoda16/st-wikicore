@@ -188,14 +188,11 @@ export function createAgentTab(app) {
 
     async function callModel(messages, { signal = null, tools = null } = {}) {
         const settings = app.settingsStore.get();
-        const agentProfileId = settings.agent?.profileId || '';
-        const customProfile = agentProfileId
-            ? (settings.api.profiles || []).find((p) => p.id === agentProfileId)
-            : null;
-        const profile = customProfile || app.settingsStore.getProfileForTask('polish') || app.settingsStore.getProfileForTask('extract');
+        const profile = app.settingsStore.getProfileForTask('polish', settings.agent?.profileId);
         if (!profile) throw new Error('还没有配置副模型 API（去「接口连接」页签配置）');
         const apiKey = await app.settingsStore.getApiKey(profile.id);
         return chatCompletionTurn({
+            taskType: 'agent',
             profile,
             apiKey,
             messages,
@@ -600,10 +597,7 @@ export function createAgentTab(app) {
             try {
                 const fullSettings = app.settingsStore.get();
                 const cfg = fullSettings.agent || {};
-                const customProfile = cfg.profileId
-                    ? (fullSettings.api.profiles || []).find((p) => p.id === cfg.profileId)
-                    : null;
-                const activeProfile = customProfile || app.settingsStore.getProfileForTask('polish') || app.settingsStore.getProfileForTask('extract');
+                const activeProfile = app.settingsStore.getProfileForTask('polish', cfg.profileId);
                 const canNative = supportsNativeTools(activeProfile, fullSettings.api.connectionMode);
                 const resolvedInitialProtocol = !canNative
                     ? 'fallback'

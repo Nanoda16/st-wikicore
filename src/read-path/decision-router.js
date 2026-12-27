@@ -11,7 +11,8 @@ import { resolveDecisionProtocol } from '../config/profile-protocol.js';
 import { parseJsonObjectFromLlm } from '../engine/llm-output.js';
 import { sha256HexSync } from '../storage/mini-vcs.js';
 export { resolveDecisionProtocol };
-import { callGeminiDecisionsBatched, chatCompletion } from '../write-path/api-client.js';
+import { resolveTaskProfile } from '../config/task-profile.js';
+import { callGeminiDecisionsBatched, chatCompletion, fetchAtRequestTime } from '../write-path/api-client.js';
 import { computeMessageUid, sanitizeRpMessageForCompile } from '../write-path/extractor.js';
 
 const RECALL_CUE_RE = /还记得|记不记得|当初|当年|以前|之前|上次|那次|答应过|承诺过|说过|留下的|怎么来的|真相|信物|暗号|原话|那件事|那个东西|那个人/;
@@ -577,8 +578,14 @@ export function parseDeepRerankChatOutput(rawText, {
     return { ok: true, factScoresByPage, topEpisodes, factHitCount };
 }
 
+// 相同模型名可绑定不同服务，切换接口或宿主 Profile 后不能命中旧路由结果。
+function decisionTarget(cfg) {
+    const { id, model, baseUrl, stProfileId } = cfg.profile;
+    return JSON.stringify([cfg.protocol, cfg.connectionMode, cfg.useStProxy, id, model, baseUrl, stProfileId]);
+}
+
 export class DecisionRouter {
-    constructor({ settingsStore, fetchImpl = globalThis.fetch, stContextProvider = null } = {}) {
+    constructor({ settingsStore, fetchImpl = fetchAtRequestTime, stContextProvider = null } = {}) {
         this.settingsStore = settingsStore;
         this.fetchImpl = fetchImpl;
         this.stContextProvider = stContextProvider;
@@ -592,9 +599,7 @@ export class DecisionRouter {
         const settings = this.settingsStore?.get?.();
         const dec = settings?.injection?.decision || {};
         const mode = ['off', 'auto', 'always'].includes(dec.mode) ? dec.mode : 'off';
-        const profileId = settings?.api?.activeProfiles?.decision || '';
-        const profiles = Array.isArray(settings?.api?.profiles) ? settings.api.profiles : [];
-        const profile = profileId ? (profiles.find((p) => p.id === profileId) || null) : null;
+        const profile = resolveTaskProfile(settings?.api, 'decision');
         const protocol = resolveDecisionProtocol(profile);
         return {
             mode,
@@ -614,7 +619,8 @@ export class DecisionRouter {
         if (cfg.protocol === 'gemini_decisions') {
             return Boolean(cfg.profile.model || 'gemini-decision-1');
         }
-        return Boolean(cfg.profile.baseUrl && cfg.profile.model);
+        return cfg.connectionMode === 'st_main' || cfg.connectionMode === 'st_profile'
+            || Boolean(cfg.profile.baseUrl && cfg.profile.model);
     }
 
     _getOrBuildPrefix(commitId, pagesList, secretMode) {
@@ -676,7 +682,7 @@ export class DecisionRouter {
         }
 
         const stableUid = lastStableMessage ? computeMessageUid(lastStableMessage) : 'none';
-        const swipeKey = sha256HexSync(`${commitId}|${stableUid}|${userQuery}|${secretMode}|${cfg.mode}|${cfg.protocol}|${cfg.profile.model}`).slice(0, 20);
+        const swipeKey = sha256HexSync(`${commitId}|${stableUid}|${userQuery}|${secretMode}|${cfg.mode}|${decisionTarget(cfg)}`).slice(0, 20);
         if (this._swipeCache.has(swipeKey)) {
             const cached = this._swipeCache.get(swipeKey);
             return {
@@ -772,6 +778,7 @@ export class DecisionRouter {
             };
 
             const rawText = await chatCompletion({
+                taskType: 'decision',
                 profile: routeProfile,
                 apiKey,
                 messages: [
@@ -880,7 +887,7 @@ export class DecisionRouter {
             ...(factGroups || []).map((g) => `${g.pageId}:${g.facts?.length || 0}`),
             ...(episodeCandidates || []).map((e) => e.pageId)
         ].join(',');
-        const swipeKey = sha256HexSync(`deep|${commitId}|${stableUid}|${userQuery}|${secretMode}|${scopeSig}|${cfg.protocol}|${cfg.profile.model}`).slice(0, 20);
+        const swipeKey = sha256HexSync(`deep|${commitId}|${stableUid}|${userQuery}|${secretMode}|${scopeSig}|${decisionTarget(cfg)}`).slice(0, 20);
         if (this._deepRerankCache.has(swipeKey)) {
             const cached = this._deepRerankCache.get(swipeKey);
             return {
@@ -957,6 +964,7 @@ export class DecisionRouter {
                 retries: 0
             };
             const rawText = await chatCompletion({
+                taskType: 'deep_rerank',
                 profile: rerankProfile,
                 apiKey,
                 messages: built.messages,

@@ -401,6 +401,19 @@ export function resolveInsertPosition(presetCfg = null) {
     return VALID_INSERT_POSITIONS.has(raw) ? raw : 'chat_history';
 }
 
+// 保留既有消息数组接口。元数据按数组身份隔离，不挂到消息上，不随请求序列化。
+// 调用者若重建数组，可在 chatCompletionTurn 显式传入 taskType 和预设统计。
+const promptMetadata = new WeakMap();
+
+export function getPromptMetadata(messages) {
+    return promptMetadata.get(messages);
+}
+
+function withMetadata(messages, stage, count = 0) {
+    promptMetadata.set(messages, Object.freeze({ stage, count }));
+    return messages;
+}
+
 /**
  * 统一拼装写路径发往副模型的 messages：
  * - 未开启酒馆预设接入：保持原有 [system, user]（或单条 [user]）结构；
@@ -426,7 +439,7 @@ export function composeMessagesWithStPreset({
         const out = [];
         if (sys) out.push({ role: 'system', content: sys });
         out.push({ role: 'user', content: usr });
-        return out;
+        return withMetadata(out, stage);
     }
 
     const extracted = extractStPresetMessages(stContext, {
@@ -439,8 +452,8 @@ export function composeMessagesWithStPreset({
     const toMsg = (m) => ({ role: m.role, content: m.content });
     const beforeMsgs = extracted.beforeHistory.map(toMsg);
     const afterMsgs = extracted.afterHistory.map(toMsg);
+    const included = insertPosition === 'before_history' ? beforeMsgs : [...beforeMsgs, ...afterMsgs];
     if (onPreset) {
-        const included = insertPosition === 'before_history' ? beforeMsgs : [...beforeMsgs, ...afterMsgs];
         onPreset({
             name: extracted.ok ? extracted.presetName : extracted.reason,
             count: included.length,
@@ -478,12 +491,8 @@ export function composeMessagesWithStPreset({
 
     const taskMsg = { role: 'user', content: combinedUser };
 
-    if (insertPosition === 'before_history') {
-        return [...beforeMsgs, ...modeSwitchMsgs, taskMsg];
-    }
-    if (insertPosition === 'append_end') {
-        return [...beforeMsgs, ...afterMsgs, ...modeSwitchMsgs, taskMsg];
-    }
-    // 默认 chat_history：精准插在原预设 Chat History 位置
-    return [...beforeMsgs, ...modeSwitchMsgs, taskMsg, ...afterMsgs];
+    const messages = insertPosition === 'chat_history'
+        ? [...beforeMsgs, ...modeSwitchMsgs, taskMsg, ...afterMsgs]
+        : [...included, ...modeSwitchMsgs, taskMsg];
+    return withMetadata(messages, stage, included.length);
 }

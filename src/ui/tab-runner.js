@@ -21,8 +21,12 @@ import {
 } from './profile-result.js';
 import { openProfileManagerDialog } from './profile-manager-dialog.js';
 import { resolveProfileSynthConfig } from '../write-path/vault-maintenance.js';
-import { createFloorSpace } from '../engine/floors.js';
+import { compileWindow } from '../write-path/compile-plan.js';
 import { resolveAutoHideKeepFloors } from '../config/defaults.js';
+
+function triggerHint({ batchSize, bufferSize, compiledThrough, threshold }) {
+    return `自动编译触发门槛：每累计新增满 <strong>${threshold}</strong> 楼（跨度 ${batchSize} + 缓冲 ${bufferSize}）时编译前 ${batchSize} 楼，下次预计在 <strong>F${compiledThrough + threshold}</strong> 自动启动。`;
+}
 
 function smartScrollBottom(el, force = false) {
     if (!el) return;
@@ -137,10 +141,8 @@ export function createRunnerTab(app) {
         if (mySeq !== renderSeq) return;
         const qState = app.jobQueue.getState();
         const messages = app.getMessages();
-        const floorSpace = createFloorSpace(head?.floorOffset || 0);
-        const validFloors = floorSpace.getLiveBounds(messages).maxLiveWikiFloor;
-        const compiledThrough = Number(head?.compiledThrough ?? 0);
-        const backlog = Math.max(0, validFloors - compiledThrough);
+        const bounds = compileWindow(head, messages, settings.runner);
+        const { maxLiveWikiFloor: validFloors, compiledThrough, backlog } = bounds;
         const stats = app.vaultManager.mainVault ? app.vaultManager.mainVault.stats() : { page_count: 0 };
         const hasApi = await app.settingsStore.hasConfiguredApi();
         if (mySeq !== renderSeq) return;
@@ -162,7 +164,7 @@ export function createRunnerTab(app) {
                 needSynth ? app.jobQueue.getProfileSynthesisStatus().catch(() => null) : Promise.resolve(synthStatusCache.status),
                 app.jobQueue.getLegacyArchiveStatus().catch(() => ({ count: 0 })),
                 typeof app.jobQueue.getBacklogStatus === 'function'
-                    ? app.jobQueue.getBacklogStatus(messages).catch(() => null)
+                    ? app.jobQueue.getBacklogStatus(messages, head).catch(() => null)
                     : Promise.resolve(null)
             ]);
             if (mySeq !== renderSeq) return;
@@ -396,7 +398,7 @@ export function createRunnerTab(app) {
 
         // 3. 主卡 ①：编译调度（高频操作直出，低频参数收进原生折叠块）
         const autoStart = Math.min(Math.max(1, validFloors), compiledThrough + 1);
-        const autoEnd = Math.max(autoStart, Math.min(validFloors || autoStart, autoStart + settings.runner.batchSize - 1));
+        const autoEnd = Math.max(autoStart, Math.min(validFloors || autoStart, autoStart + bounds.batchSize - 1));
         const defaultStart = userRangeStart ?? autoStart;
         const defaultEnd = userRangeEnd ?? autoEnd;
 
@@ -462,7 +464,7 @@ export function createRunnerTab(app) {
                         </label>
                     </div>
                     <div class="wc-muted" id="wc-auto-trigger-hint" style="font-size:12px;line-height:1.5;">
-                        自动编译触发门槛：每累计新增满 <strong>${Math.max(2, Number(settings.runner.batchSize) || 10) + Math.max(0, Number(settings.runner.bufferSize) || 0)}</strong> 楼（跨度 ${Math.max(2, Number(settings.runner.batchSize) || 10)} + 缓冲 ${Math.max(0, Number(settings.runner.bufferSize) || 0)}）时编译前 ${Math.max(2, Number(settings.runner.batchSize) || 10)} 楼，下次预计在 <strong>F${compiledThrough + Math.max(2, Number(settings.runner.batchSize) || 10) + Math.max(0, Number(settings.runner.bufferSize) || 0)}</strong> 自动启动。
+                        ${triggerHint(bounds)}
                     </div>
                     <div class="wc-hide-config-box">
                         <div class="wc-label" style="margin-bottom:2px;">后台静默自动维护（开启后在批次编译完成时顺手执行，会额外消耗副模型额度）</div>
@@ -559,9 +561,10 @@ export function createRunnerTab(app) {
         const updateTriggerHint = () => {
             const hintEl = compileSection.querySelector('#wc-auto-trigger-hint');
             if (!hintEl) return;
-            const n = Math.max(2, Number(compileSection.querySelector('#wc-batch-size')?.value) || 2);
-            const b = Math.max(0, Number(compileSection.querySelector('#wc-buffer-size')?.value) || 0);
-            hintEl.innerHTML = `自动编译触发门槛：每累计新增满 <strong>${n + b}</strong> 楼（跨度 ${n} + 缓冲 ${b}）时编译前 ${n} 楼，下次预计在 <strong>F${compiledThrough + n + b}</strong> 自动启动。`;
+            hintEl.innerHTML = triggerHint(compileWindow(head, messages, {
+                batchSize: compileSection.querySelector('#wc-batch-size').value,
+                bufferSize: compileSection.querySelector('#wc-buffer-size').value
+            }));
         };
         const bindNum = (sel, path, minVal = 0) => {
             const input = compileSection.querySelector(sel);

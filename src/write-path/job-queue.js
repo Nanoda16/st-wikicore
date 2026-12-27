@@ -16,6 +16,7 @@ import {
     makeRawRelPath,
     parseAndValidateChangeset
 } from './extractor.js';
+import { AUTO_CATCHUP_LIMIT, compileWindow, isUnfinishedJob, planBacklog } from './compile-plan.js';
 import { readReviewDiffs } from './file-diffs.js';
 import { mergeChangeset, purgeFloorRangeFromFiles } from './merger.js';
 import { commitVaultTransaction, formatMergeConflicts, mergeReviewFiles } from './vault-transaction.js';
@@ -141,7 +142,9 @@ export class CompileJobQueue {
                     waitingSeconds: Math.max(0, Math.floor((Date.now() - this._activeApiMeta.startedAt) / 1000))
                 }
                 : null,
-            catchupLimitReached: Boolean(this._lastCatchupLimitReached),
+            catchupLimitReached: Boolean(this._lastCatchupLimitReached &&
+                this._lastCatchupLimitReached.vaultId === activeVault &&
+                (!this._lastCatchupLimitReached.headId || this._lastCatchupLimitReached.headId === this.vcs.activeHeadCommitId)),
             jobs: vaultJobs,
             reviews: vaultReviews,
             pendingCount,
@@ -234,47 +237,69 @@ export class CompileJobQueue {
 
     // 检查是否触发自动后台增量编译
     async checkAutoTrigger(messages) {
-        const settings = this.settingsStore.get();
-        if (!settings.enabled || settings.runner.mode !== 'auto') return false;
-        if (!this.vcs.activeHeadCommitId) return false;
+        const result = await this._scheduleBacklog(messages, { automatic: true });
+        return result.triggered;
+    }
 
-        if (this.isPaused || this.vcs._bindingDepth) return false;
-        const targetVault = this.vcs.activeVaultId, targetHead = this.vcs.activeHeadCommitId, targetChat = this._getCurrentChatId();
+    triggerCatchupNow(messagesOverride = null) {
+        return this._scheduleBacklog(messagesOverride);
+    }
+
+    // 消息事件、批后追赶和一键补编共用入队边界。读取配置期间可能切聊、暂停或有另一请求抢先入队。
+    async _scheduleBacklog(messages, { automatic = false, afterFloor = 0, catchups = 0 } = {}) {
+        const vaultId = this.vcs.activeVaultId;
+        const headId = this.vcs.activeHeadCommitId;
+        const chatId = this._getCurrentChatId();
+        const stop = reason => ({ triggered: false, reason });
+        if (!headId) return stop('当前聊天尚未绑定记忆库');
+        const blockedReason = () => {
+            if (this.vcs._bindingDepth || vaultId !== this.vcs.activeVaultId ||
+                chatId !== this._getCurrentChatId() || headId !== this.vcs.activeHeadCommitId) {
+                return '聊天或记忆库版本已变化，请重新确认编译范围';
+            }
+            if (this.isPaused) return '编译队列已暂停，请先点击继续';
+            if (!automatic && this.isRunning) return '当前有任务正在执行，请等待完成后再试';
+            const { enabled, runner } = this.settingsStore.get();
+            if (!enabled || runner.mode === 'frozen' || (automatic && runner.mode !== 'auto')) {
+                return '当前运行模式未启用该编译操作';
+            }
+            return '';
+        };
+        const blocked = blockedReason();
+        if (blocked) return stop(blocked);
         const head = await this.vcs.getHeadCommit();
-        const compiledThrough = Number(head?.compiledThrough ?? 0);
-        const fs = createFloorSpace(head?.floorOffset || 0);
-        const maxLiveWikiFloor = fs.getLiveBounds(messages).maxLiveWikiFloor; // 逻辑坐标系口径，兼容 /hide 与搬家前史偏移
-        const batchSize = Math.max(2, Number(settings.runner.batchSize ?? 10));
-        const bufferSize = Math.max(0, Number(settings.runner.bufferSize ?? 4));
+        if (!head) return stop('当前聊天尚未绑定记忆库');
+        const plan = () => {
+            const reason = blockedReason();
+            if (reason) return { reason };
+            const bounds = compileWindow(head, messages ?? this._messageProvider?.(), this.settingsStore.get().runner);
+            if (bounds.compiledThrough < afterFloor) return { reason: '上一批尚未入库' };
+            return planBacklog(bounds, { automatic, vaultId, jobs: this.jobs, reviews: this.reviews });
+        };
 
-        if (maxLiveWikiFloor - compiledThrough < batchSize + bufferSize) {
-            return false;
+        const initial = plan();
+        if (!initial.range) return stop(initial.reason);
+        if (catchups >= AUTO_CATCHUP_LIMIT) {
+            this._lastCatchupLimitReached = { vaultId, headId, reachedAt: Date.now(), limit: AUTO_CATCHUP_LIMIT };
+            const reason = `本轮自动追赶上限为 ${AUTO_CATCHUP_LIMIT} 个追加批次；仍有积压未编，可点击「一键补编积压」继续，也可手动选择区间。`;
+            this._pushLog(reason);
+            return stop(reason);
         }
-
-        const startFloor = compiledThrough + 1;
-        const endFloor = compiledThrough + batchSize;
-        const alreadyQueued = this.jobs.some(
-            (j) =>
-                j.vaultId === this.vcs.activeVaultId &&
-                (j.status === 'pending' || j.status === 'running') &&
-                j.startFloor === startFloor
-        );
-        if (alreadyQueued) return false;
-
-        const hasApi = await this.settingsStore.hasConfiguredApi();
-        if (!hasApi) {
-            this._pushLog('检测到待编译积压，但尚未配置副模型 API，跳过自动触发。');
-            return false;
+        if (!(await this.settingsStore.hasConfiguredApi())) {
+            if (automatic) this._pushLog('检测到待编译积压，但尚未配置副模型 API，跳过自动触发。');
+            return stop('尚未配置副模型 API');
         }
-
-        // Calls can overlap across MESSAGE_RECEIVED / generation events while API configuration is loading.
-        if (this.isPaused || this.vcs._bindingDepth || targetVault !== this.vcs.activeVaultId || targetHead !== this.vcs.activeHeadCommitId ||
-            targetChat !== this._getCurrentChatId() || this.jobs.some(j => j.vaultId === targetVault && ['pending','running','paused'].includes(j.status) &&
-                j.startFloor <= endFloor && j.endFloor >= startFloor) ||
-            this.reviews.some(r => r.vaultId === targetVault && r.floorRange?.[0] <= endFloor && r.floorRange?.[1] >= startFloor)) return false;
-        this._pushLog(`自动编译：已编至 F${compiledThrough}，当前 F${maxLiveWikiFloor}，缓冲 ${bufferSize} 楼，本批 F${startFloor}–F${endFloor}（单批串行）`);
-        await this.enqueueRange({ startFloor, endFloor, source: 'auto' });
-        return true;
+        // 最后一次检查到 enqueueRange 同步登记任务之间不等待，也不触发订阅回调。
+        const { range, bounds, reason } = plan();
+        if (!range) return stop(reason);
+        const { startFloor, endFloor } = range;
+        const { batchSize, bufferSize, compiledThrough, maxLiveWikiFloor } = bounds;
+        this._lastCatchupLimitReached = null;
+        const jobs = await this.enqueueRange({ ...range, batchSize, source: automatic ? 'auto' : 'manual' });
+        this._pushLog(automatic
+            ? `自动编译：已编至 F${compiledThrough}，当前 F${maxLiveWikiFloor}，缓冲 ${bufferSize} 楼，本批 F${startFloor}–F${endFloor}（单批串行）`
+            : `一键补编积压：已加入 F${startFloor}–F${endFloor}（共 ${jobs.length} 批，已保留最近 ${bufferSize} 楼缓冲）`);
+        return { triggered: true, startFloor, endFloor, jobs };
     }
 
     // 任意区间跑批（自动按 batchSize 切片并持久化，支持断点续跑）
@@ -390,42 +415,14 @@ export class CompileJobQueue {
                     if (!result.queuedForReview) compiledAny = true;
                     if (nextJob.source === 'auto' && !result.queuedForReview && !result.switchedContext &&
                         this._messageProvider && this._isSameChatAndVault(activeVaultId, activeChatId)) {
-                        // Re-evaluate after slow requests: the last message event might have occurred mid-batch.
-                        const latest = await this.vcs.getHeadCommit();
-                        if (Number(latest?.compiledThrough) >= nextJob.endFloor) {
-                            try {
-                                // 每轮排空最多追加 2 个自动追赶批次，避免长积压失控连发
-                                const curMsgs = this._messageProvider();
-                                if (autoCatchups < 2) {
-                                    if (await this.checkAutoTrigger(curMsgs)) {
-                                        autoCatchups++;
-                                        this._lastCatchupLimitReached = null;
-                                    } else {
-                                        this._lastCatchupLimitReached = null;
-                                    }
-                                } else {
-                                    const settingsNow = this.settingsStore.get();
-                                    const fsNow = createFloorSpace(latest?.floorOffset || 0);
-                                    const maxLiveNow = fsNow.getLiveBounds(curMsgs).maxLiveWikiFloor;
-                                    const compiledNow = Number(latest?.compiledThrough ?? 0);
-                                    const batchSizeNow = Math.max(2, Number(settingsNow?.runner?.batchSize ?? 10));
-                                    const bufferSizeNow = Math.max(0, Number(settingsNow?.runner?.bufferSize ?? 4));
-                                    if (maxLiveNow - compiledNow >= batchSizeNow + bufferSizeNow) {
-                                        this._lastCatchupLimitReached = {
-                                            vaultId: activeVaultId,
-                                            reachedAt: Date.now(),
-                                            limit: 2,
-                                            compiledThrough: compiledNow,
-                                            maxLiveWikiFloor: maxLiveNow,
-                                            batchSize: batchSizeNow,
-                                            bufferSize: bufferSizeNow
-                                        };
-                                        this._pushLog('本轮自动追赶上限为 2 个追加批次；仍有积压未编，可点击「一键补编积压」继续，也可手动选择区间。');
-                                    }
-                                }
-                            } catch (e) {
-                                this._pushLog('自动续编暂缓：' + (e.message || e));
-                            }
+                        // 追加任务的读取失败不能把已经提交的上一批重新标为失败。
+                        try {
+                            const next = await this._scheduleBacklog(null, {
+                                automatic: true, afterFloor: nextJob.endFloor, catchups: autoCatchups
+                            });
+                            if (next.triggered) autoCatchups++;
+                        } catch (e) {
+                            this._pushLog('自动续编暂缓：' + (e.message || e));
                         }
                     }
                     if (result.switchedContext) {
@@ -914,37 +911,22 @@ export class CompileJobQueue {
     }
 
     /** 诊断当前自动增量编译是否积压、为何暂未触发，以及是否可一键补编。 */
-    async getBacklogStatus(messagesOverride = null) {
+    async getBacklogStatus(messagesOverride = null, head = undefined) {
+        if (head === undefined) head = this.vcs.activeHeadCommitId ? await this.vcs.getHeadCommit() : null;
         const settings = this.settingsStore.get();
-        const activeVault = this.vcs.activeVaultId;
-        const messages = Array.isArray(messagesOverride)
-            ? messagesOverride
-            : (typeof this._messageProvider === 'function' ? this._messageProvider() : []);
-        const head = this.vcs.activeHeadCommitId ? await this.vcs.getHeadCommit() : null;
-        const batchSize = Math.max(2, Number(settings?.runner?.batchSize ?? 10));
-        const bufferSize = Math.max(0, Number(settings?.runner?.bufferSize ?? 4));
-        const threshold = batchSize + bufferSize;
-        const compiledThrough = Number(head?.compiledThrough ?? 0);
-        const fs = createFloorSpace(head?.floorOffset || 0);
-        const maxLiveWikiFloor = fs.getLiveBounds(messages).maxLiveWikiFloor;
-        const backlog = Math.max(0, maxLiveWikiFloor - compiledThrough);
-        const vaultJobs = activeVault ? this.jobs.filter((j) => !j.vaultId || j.vaultId === activeVault) : this.jobs;
-        const vaultReviews = activeVault ? this.reviews.filter((r) => !r.vaultId || r.vaultId === activeVault) : this.reviews;
-        const pendingJobs = vaultJobs.filter((j) => j.status === 'pending' || j.status === 'paused' || j.status === 'running');
-
+        const messages = messagesOverride ?? this._messageProvider?.();
+        const { jobs, reviews: vaultReviews, catchupLimitReached } = this.getState();
+        const pendingJobs = jobs.filter(isUnfinishedJob);
+        const { autoRange, compiledThrough, maxLiveWikiFloor, backlog, batchSize, bufferSize, threshold } =
+            compileWindow(head, messages, settings.runner);
         const base = {
-            compiledThrough,
-            maxLiveWikiFloor,
-            backlog,
-            batchSize,
-            bufferSize,
-            threshold,
+            compiledThrough, maxLiveWikiFloor, backlog, batchSize, bufferSize, threshold,
             pendingJobCount: pendingJobs.length,
             pendingReviewCount: vaultReviews.length,
             waitingSeconds: 0,
             apiProfileName: '',
             apiModel: '',
-            catchupLimit: 2,
+            catchupLimit: AUTO_CATCHUP_LIMIT,
             needsCatchup: false,
             canTriggerCatchup: false
         };
@@ -975,7 +957,7 @@ export class CompileJobQueue {
             return {
                 ...base,
                 code: 'blocked_by_review',
-                reason: `存在 ${vaultReviews.length} 个未处理待审批次，已暂缓自动编译，请先前往「待审回滚」处理。`
+                reason: `存在 ${vaultReviews.length} 个未处理待审批次，一键补编前请先前往「待审回滚」处理。`
             };
         }
         if (!settings?.enabled) {
@@ -985,7 +967,7 @@ export class CompileJobQueue {
             return { ...base, code: 'frozen', reason: '当前为只读冻结模式，不自动触发增量编译。' };
         }
         if (settings?.runner?.mode !== 'auto') {
-            const canCatchup = backlog >= threshold;
+            const canCatchup = Boolean(autoRange);
             return {
                 ...base,
                 code: 'manual_mode',
@@ -994,21 +976,19 @@ export class CompileJobQueue {
                 reason: `当前为仅手动模式，待编积压 ${backlog} 楼，需要时可手动执行或一键补编。`
             };
         }
-        const limitHit = this._lastCatchupLimitReached
-            && (!this._lastCatchupLimitReached.vaultId || this._lastCatchupLimitReached.vaultId === activeVault);
-        if (limitHit && backlog >= threshold) {
+        if (catchupLimitReached && autoRange) {
             return {
                 ...base,
                 code: 'catchup_limit_reached',
                 needsCatchup: true,
                 canTriggerCatchup: true,
-                reason: `已达本轮自动追赶上限（2 批），剩余积压 ${backlog} 楼，点击「一键补编积压」继续。`
+                reason: `已达本轮自动追赶上限（${AUTO_CATCHUP_LIMIT} 批），剩余积压 ${backlog} 楼，点击「一键补编积压」继续。`
             };
         }
         if (backlog <= 0) {
             return { ...base, code: 'idle', reason: '当前已同步至最新楼层，没有待编积压。' };
         }
-        if (backlog < threshold) {
+        if (!autoRange) {
             return {
                 ...base,
                 code: 'below_threshold',
@@ -1022,52 +1002,6 @@ export class CompileJobQueue {
             canTriggerCatchup: true,
             reason: `已积压 ${backlog} 楼（达到阈值 ${threshold} 楼），可点击「一键补编积压」立即补编。`
         };
-    }
-
-    /** 一键补编当前超出防重 Roll 缓冲的积压楼层，不受本轮 2 批自动追赶上限限制。 */
-    async triggerCatchupNow(messagesOverride = null) {
-        if (this.isRunning) {
-            return { triggered: false, reason: '当前有任务正在执行，请等待完成后再试' };
-        }
-        if (this.isPaused) {
-            return { triggered: false, reason: '编译队列已暂停，请先点击继续' };
-        }
-        const head = this.vcs.activeHeadCommitId ? await this.vcs.getHeadCommit() : null;
-        if (!head) {
-            return { triggered: false, reason: '当前聊天尚未绑定记忆库' };
-        }
-        const activeVault = this.vcs.activeVaultId;
-        const vaultReviews = activeVault ? this.reviews.filter((r) => !r.vaultId || r.vaultId === activeVault) : this.reviews;
-        if (vaultReviews.length > 0) {
-            return { triggered: false, reason: `存在 ${vaultReviews.length} 个待审批次未处理，请先处理待审后再补编` };
-        }
-        if (!(await this.settingsStore.hasConfiguredApi())) {
-            return { triggered: false, reason: '尚未配置副模型 API' };
-        }
-        const settings = this.settingsStore.get();
-        const batchSize = Math.max(2, Number(settings?.runner?.batchSize ?? 10));
-        const bufferSize = Math.max(0, Number(settings?.runner?.bufferSize ?? 4));
-        const messages = Array.isArray(messagesOverride)
-            ? messagesOverride
-            : (typeof this._messageProvider === 'function' ? this._messageProvider() : []);
-        const compiledThrough = Number(head.compiledThrough ?? 0);
-        const fs = createFloorSpace(head.floorOffset || 0);
-        const maxLiveWikiFloor = fs.getLiveBounds(messages).maxLiveWikiFloor;
-        const endFloor = maxLiveWikiFloor - bufferSize;
-        if (endFloor <= compiledThrough) {
-            return { triggered: false, reason: `扣除防重 Roll 缓冲（${bufferSize} 楼）后暂无可补编楼层` };
-        }
-        this._lastCatchupLimitReached = null;
-        const startFloor = compiledThrough + 1;
-        const jobs = await this.enqueueRange({
-            startFloor,
-            endFloor,
-            batchSize,
-            source: 'manual',
-            autoStart: true
-        });
-        this._pushLog(`一键补编积压：已加入 F${startFloor}–F${endFloor}（共 ${jobs.length} 批，已保留最近 ${bufferSize} 楼缓冲）`);
-        return { triggered: true, startFloor, endFloor, jobs };
     }
 
     async runTimelineOrganizePass(options = {}) {

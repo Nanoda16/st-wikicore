@@ -81,7 +81,7 @@ export function buildMetaText(state) {
     }
     if (!state.meta?.bypassed && Number(state.meta?.hitCount) > 0) {
         const tokStr = formatCompactTokens(state.meta?.totalTokens);
-        parts.push(tokStr ? `${state.meta.hitCount}条·${tokStr}` : `${state.meta.hitCount}条`);
+        parts.push(tokStr ? `${state.meta.hitCount}条·${tokStr} tok` : `${state.meta.hitCount}条`);
     }
     return parts.join(' · ');
 }

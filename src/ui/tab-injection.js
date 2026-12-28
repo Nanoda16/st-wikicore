@@ -136,7 +136,7 @@ export function createInjectionTab(app) {
                 <span class="wc-label">一键上下文档位</span>
                 <div class="wc-row">
                     ${Object.entries(INJ_PRESETS).map(([key, p]) => `
-                        <button type="button" class="wc-btn" data-inj-preset="${key}" title="${esc(p.desc)}">${esc(p.label)}</button>
+                        <button type="button" class="wc-btn" aria-pressed="${Object.entries(p.injection).every(([field, value]) => inj[field] === value) && Object.entries(p.tiers).every(([tier, spec]) => Object.entries(spec).every(([field, value]) => (inj.characterTiers || DEFAULT_TIER_BUDGETS)[tier]?.[field] === value))}" data-inj-preset="${key}" title="${esc(p.desc)}">${esc(p.label)}</button>
                     `).join('')}
                 </div>
             </div>

@@ -1,3 +1,4 @@
+import { createDrafts } from './drafts.js';
 // 页签：提示约束（渐进披露版：首屏只留「记忆详略」与「题材规则」，主预设适配、标签黑名单正名与底层模板全收进折叠面板）
 
 import {
@@ -41,6 +42,7 @@ function normalizeRuleTextForDedup(text) {
 }
 
 export function createPromptsTab(app) {
+    const drafts = createDrafts();
     let activeTpl = 'extract';
     let showPresetPreview = false;
     let openPresetPanel = false;
@@ -112,9 +114,12 @@ export function createPromptsTab(app) {
                 renderPrompts(container);
             });
         });
+        const detailInput = detailSec.querySelector('#wc-custom-detail-inst');
+        const detailDraft = detailInput && drafts.bind(detailInput, 'detail');
         detailSec.querySelector('#wc-save-custom-detail')?.addEventListener('click', async () => {
             const val = detailSec.querySelector('#wc-custom-detail-inst').value.trim();
             await app.settingsStore.setPath('prompts.customDetailInstruction', val);
+            detailDraft.clear();
             showToast('自定义详略已保存', 'ok');
         });
         container.appendChild(detailSec);
@@ -141,6 +146,7 @@ export function createPromptsTab(app) {
             </div>
         `;
         const rulesInput = rulesSec.querySelector('#wc-custom-rules');
+        const rulesDraft = drafts.bind(rulesInput, 'rules');
         const syncQuickChipStates = () => {
             const normVal = normalizeRuleTextForDedup(rulesInput.value);
             rulesSec.querySelectorAll('[data-quick-rule]').forEach((btn) => {
@@ -164,7 +170,7 @@ export function createPromptsTab(app) {
                     return;
                 }
                 rulesInput.value = current ? `${current}\n${chip.text}` : chip.text;
-                syncQuickChipStates();
+                rulesInput.dispatchEvent(new Event('input'));
                 rulesInput.focus();
                 showToast('已追加到输入框，点击保存规矩生效');
             });
@@ -178,11 +184,13 @@ export function createPromptsTab(app) {
                 draft.prompts.customRules = preset.customRules;
                 return draft;
             });
+            rulesDraft.clear();
             showToast(`已填入：${preset.label}`);
             renderPrompts(container);
         });
         rulesSec.querySelector('#wc-save-rules').addEventListener('click', async () => {
             await app.settingsStore.setPath('prompts.customRules', rulesSec.querySelector('#wc-custom-rules').value);
+            rulesDraft.clear();
             showToast('记录规矩已保存', 'ok');
         });
         container.appendChild(rulesSec);
@@ -558,12 +566,15 @@ export function createPromptsTab(app) {
         tplSec.querySelectorAll('[data-tpl]').forEach((b) => {
             b.addEventListener('click', () => { activeTpl = b.dataset.tpl; openTplPanel = true; renderPrompts(container); });
         });
+        const templateDraft = drafts.bind(tplSec.querySelector('#wc-tpl-editor'), activeTpl + ':template');
         tplSec.querySelector('#wc-save-tpl').addEventListener('click', async () => {
             await app.settingsStore.setPath(`prompts.templates.${activeTpl}`, tplSec.querySelector('#wc-tpl-editor').value);
+            templateDraft.clear();
             showToast('模板已保存', 'ok');
         });
         tplSec.querySelector('#wc-reset-tpl').addEventListener('click', async () => {
             await app.settingsStore.setPath(`prompts.templates.${activeTpl}`, DEFAULT_PROMPTS[activeTpl]);
+            templateDraft.clear();
             showToast('已恢复默认模板');
             renderPrompts(container);
         });

@@ -680,6 +680,9 @@ async function run() {
     assert.ok(arcMsgs[0].content.includes('F1–F160'), '归档提示词应写明卷跨度');
     assert.ok(arcMsgs[0].content.includes('第1到20楼'), '归档提示词应带上各幕摘要');
     assert.equal(cleanArcText('```\n主线推进……\n```'), '主线推进……', '归档回文的围栏应被剥掉');
+    const body = '开篇\n\n```text\n密函\n```\n\n结局';
+    assert.equal(cleanArcText(body), body);
+    assert.equal(cleanArcText('```text\n结局\n```'), '结局');
     assert.equal(cleanArcText('<think>想想</think>正文'), '正文', '归档回文的 think 段应被剥掉');
     const arcBuilt = await compileArcGroup({
         group: arcPlan.readyGroups[0],
@@ -1238,7 +1241,7 @@ async function run() {
             ctrl.getState().steps.map((s) => s.label),
             ['检索记忆', '排序拼装', '等待回复中']
         );
-        assert.equal(ctrl.getState().metaText, '3条·2.1k');
+        assert.equal(ctrl.getState().metaText, '3条·2.1k tok');
 
         // 等待主模型 3.1s 后收到首个流式 token
         fakeClock += 3100;

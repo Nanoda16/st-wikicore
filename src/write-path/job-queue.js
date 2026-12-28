@@ -17,7 +17,7 @@ import {
     makeRawRelPath,
     parseAndValidateChangeset
 } from './extractor.js';
-import { AUTO_CATCHUP_LIMIT, compileWindow, isUnfinishedJob, planBacklog } from './compile-plan.js';
+import { AUTO_CATCHUP_LIMIT, compileWindow, floorCount, isUnfinishedJob, planBacklog } from './compile-plan.js';
 import { readReviewDiffs } from './file-diffs.js';
 import { mergeChangeset, purgeFloorRangeFromFiles } from './merger.js';
 import { commitVaultTransaction, formatMergeConflicts, mergeReviewFiles } from './vault-transaction.js';
@@ -59,7 +59,7 @@ export class CompileJobQueue {
         this.reviews = []; // [{ id, jobId, vaultId, batchId, floorRange, createdAt, reasons, lintReport, fileDiffs, nextFiles, rawRelPath, changeset, protectedLogs }]
         this.logs = [];
         this.isRunning = false;
-        this.isPaused = false;
+        this.pausedVaults = new Set();
         this.activeTaskLabel = '';
         this.activeTaskProgress = 0;
         this._abortController = null;
@@ -95,9 +95,19 @@ export class CompileJobQueue {
         }
     }
 
+    get isPaused() {
+        return this.pausedVaults.has(this.runningVaultId || this.vcs.activeVaultId);
+    }
+
+    set isPaused(value) {
+        const id = this.runningVaultId || this.vcs.activeVaultId;
+        if (value) this.pausedVaults.add(id);
+        else this.pausedVaults.delete(id);
+    }
+
     _pushLog(msg) {
         const ts = new Date().toTimeString().slice(0, 8);
-        this.logs.push(`[${ts}] ${msg}`);
+        this.logs.push({ vaultId: this.runningVaultId || this.vcs.activeVaultId, line: `[${ts}] ${msg}` });
         if (this.logs.length > 120) this.logs.shift();
         this._emit('log');
     }
@@ -122,30 +132,40 @@ export class CompileJobQueue {
         return true;
     }
 
-    getState() {
+    _apiStatus() {
+        const meta = this._activeApiMeta;
+        if (!meta || (this.runningVaultId && this.runningVaultId !== this.vcs.activeVaultId)) return null;
+        const waitingSeconds = Math.max(0, Math.floor((Date.now() - meta.startedAt) / 1000));
+        const profileName = meta.profileName || '默认接口';
+        const retry = meta.retry;
+        const retryHint = retry
+            ? `${retry.status === 429 ? '接口限流' : '请求失败'}，${Math.max(0, Math.ceil((retry.until - Date.now()) / 1000))} 秒后重试（${retry.retry}/${retry.maxRetries}）`
+            : '';
+        const reason = retryHint || `正在等待副模型响应（已等待 ${waitingSeconds} 秒，接口：${profileName}${meta.model ? ' / ' + meta.model : ''}）。`;
+        return { ...meta, profileName, waitingSeconds, retryHint, reason };
+    }
+
+    getState(compiledThrough) {
         const activeVault = this.vcs.activeVaultId;
-        const vaultJobs = activeVault ? this.jobs.filter((j) => !j.vaultId || j.vaultId === activeVault) : this.jobs;
-        const vaultReviews = activeVault ? this.reviews.filter((r) => !r.vaultId || r.vaultId === activeVault) : this.reviews;
+        const vaultJobs = activeVault ? this.jobs.filter((j) => !j.vaultId || j.vaultId === activeVault) : [];
+        const vaultReviews = activeVault ? this.reviews.filter((r) => !r.vaultId || r.vaultId === activeVault) : [];
+        const otherBusy = Boolean(this.isRunning && this.runningVaultId && this.runningVaultId !== activeVault);
         const total = vaultJobs.length;
         const pendingCount = vaultJobs.filter((j) => j.status === 'pending' || j.status === 'paused').length;
         const completed = vaultJobs.filter((j) => j.status === 'done' || j.status === 'review').length;
         const current = vaultJobs.find((j) => j.status === 'running') || null;
-        const progress = this.activeTaskLabel && this.activeTaskProgress > 0
+        const progress = !otherBusy && this.activeTaskLabel && this.activeTaskProgress > 0
             ? this.activeTaskProgress
             : (total > 0 ? Math.round((completed / total) * 100) : 0);
         return {
-            isRunning: this.isRunning,
-            isPaused: this.isPaused,
-            activeTaskLabel: this.activeTaskLabel,
-            activeApiMeta: this._activeApiMeta
-                ? {
-                    ...this._activeApiMeta,
-                    waitingSeconds: Math.max(0, Math.floor((Date.now() - this._activeApiMeta.startedAt) / 1000))
-                }
-                : null,
+            otherBusy,
+            isRunning: this.isRunning && !otherBusy,
+            isPaused: this.pausedVaults.has(activeVault),
+            activeTaskLabel: otherBusy ? '' : this.activeTaskLabel,
+            activeApiMeta: otherBusy ? null : this._apiStatus(),
             catchupLimitReached: Boolean(this._lastCatchupLimitReached &&
                 this._lastCatchupLimitReached.vaultId === activeVault &&
-                (!this._lastCatchupLimitReached.headId || this._lastCatchupLimitReached.headId === this.vcs.activeHeadCommitId)),
+                (compiledThrough === undefined || this._lastCatchupLimitReached.compiledThrough === compiledThrough)),
             jobs: vaultJobs,
             reviews: vaultReviews,
             pendingCount,
@@ -154,7 +174,7 @@ export class CompileJobQueue {
             completedCount: completed,
             totalCount: total,
             currentJob: current,
-            logs: this.logs.slice(-60)
+            logs: this.logs.filter(log => log.vaultId === activeVault).slice(-60).map(log => log.line)
         };
     }
 
@@ -281,7 +301,7 @@ export class CompileJobQueue {
         const initial = plan();
         if (!initial.range) return stop(initial.reason);
         if (catchups >= AUTO_CATCHUP_LIMIT) {
-            this._lastCatchupLimitReached = { vaultId, headId, reachedAt: Date.now(), limit: AUTO_CATCHUP_LIMIT };
+            this._lastCatchupLimitReached = { vaultId, compiledThrough: initial.bounds.compiledThrough };
             const reason = `本轮自动追赶上限为 ${AUTO_CATCHUP_LIMIT} 个追加批次；仍有积压未编，可点击「一键补编积压」继续，也可手动选择区间。`;
             this._pushLog(reason);
             return stop(reason);
@@ -306,12 +326,20 @@ export class CompileJobQueue {
     // 任意区间跑批（自动按 batchSize 切片并持久化，支持断点续跑）
     async enqueueRange({ startFloor, endFloor, batchSize = null, source = 'manual', autoStart = true }) {
         const settings = this.settingsStore.get();
-        const step = Math.max(1, Number(batchSize ?? settings.runner.batchSize ?? 20));
+        const step = floorCount(batchSize ?? settings.runner.batchSize, 1, 10);
         const s = Math.max(1, Number(startFloor) || 1);
         const e = Math.max(s, Number(endFloor) || s);
 
         const curVaultId = this.vcs.activeVaultId;
         const curChatId = this._getCurrentChatId();
+        const local = item => !item.vaultId || item.vaultId === curVaultId;
+        if (this.jobs.some(j => local(j) && isUnfinishedJob(j) && j.startFloor <= e && j.endFloor >= s)) {
+            throw new Error('该范围已有编译任务，请先处理当前队列');
+        }
+        if (this.reviews.some(r => local(r) && r.floorRange?.[0] <= e && r.floorRange?.[1] >= s)) {
+            throw new Error('该范围已有待审变更，请先合入或驳回，再重新编译');
+        }
+        if (this.runningVaultId && this.runningVaultId !== curVaultId) throw new Error('另一聊天仍在处理任务，请稍后再试');
         const newJobs = [];
         for (let cur = s; cur <= e; cur += step) {
             const batchEnd = Math.min(e, cur + step - 1);
@@ -353,7 +381,7 @@ export class CompileJobQueue {
     resume() {
         this.isPaused = false;
         for (const j of this.jobs) {
-            if (j.status === 'paused') j.status = 'pending';
+            if (j.status === 'paused' && (!j.vaultId || j.vaultId === this.vcs.activeVaultId)) j.status = 'pending';
         }
         this._pushLog('继续执行待处理批次');
         this.processQueue();
@@ -364,7 +392,7 @@ export class CompileJobQueue {
         if (this._abortController) {
             this._abortController.abort(new Error('用户取消'));
         }
-        this.jobs = this.jobs.filter((j) => j.status === 'done' || j.status === 'review');
+        this.jobs = this.jobs.filter((j) => (j.vaultId && j.vaultId !== this.vcs.activeVaultId) || j.status === 'done' || j.status === 'review');
         await this._saveJobs();
         this._pushLog('已取消全部未完成批次');
         this._emit('cancelled');
@@ -372,6 +400,7 @@ export class CompileJobQueue {
 
     async processQueue() {
         if (this.isRunning || this.isPaused) return;
+        this.runningVaultId = this.vcs.activeVaultId;
         this.isRunning = true;
         await this._acquireWakeLockIfNeeded();
         this._emit('start');
@@ -380,7 +409,7 @@ export class CompileJobQueue {
         let switchedOut = false;
         let autoCatchups = 0;
         try {
-            while (!this.isPaused) {
+            while (!this.isPaused && this.vcs.activeVaultId === this.runningVaultId) {
                 const activeVaultId = this.vcs.activeVaultId;
                 const activeChatId = this._getCurrentChatId();
                 // 严禁跨聊天取任务：只执行属于当前激活记忆库与当前聊天的待处理批次
@@ -440,6 +469,7 @@ export class CompileJobQueue {
                     nextJob.error = String(err?.message || err);
                     await this._saveJobs();
                     this._pushLog(`批次 ${nextJob.batchId} 失败：${nextJob.error}`);
+                    this._emit('failed');
                     break;
                 } finally {
                     this._abortController = null;
@@ -451,6 +481,7 @@ export class CompileJobQueue {
                 await runAutoMaintenanceHooks(this, { allowNested: true });
             }
         } finally {
+            this.runningVaultId = null;
             this.isRunning = false;
             await this._releaseWakeLock();
             this._emit('idle');
@@ -496,6 +527,7 @@ export class CompileJobQueue {
 
         // Step 1：副 API 结构化抽取（带失败重试阶梯：拒答/截断时先回退纯净内置框架，再对半切分批次重试，绝不跳楼推进游标）
         const tStep1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        const ignoredFields = new Set();
         let changeset = customChangeset;
         if (!changeset) {
             this._pushLog(`[${batchId}] Step 1: 调用副模型抽取结构化变更 JSON（清洗后 ${cleanedBatchForLlm.length} 字符）`);
@@ -532,14 +564,18 @@ export class CompileJobQueue {
                     this._emit('state');
                     try {
                         return await requestWriteTask(this, effectiveSettings, taskType, {
-                            profile: extractProfile, apiKey, messages: promptMessages, stContext, signal
+                            profile: extractProfile, apiKey, messages: promptMessages, stContext, signal,
+                            onRetry: info => {
+                                this._activeApiMeta.retry = info ? { ...info, until: Date.now() + info.delayMs } : null;
+                                this._emit('log');
+                            }
                         });
                     } finally {
                         this._activeApiMeta = null;
                         this._emit('state');
                     }
                 })();
-                return parseAndValidateChangeset(rawJsonText, sliceBatchId, { allowLossy: !isRecompileRange });
+                return parseAndValidateChangeset(rawJsonText, sliceBatchId, { allowLossy: !isRecompileRange, ignoredFields });
             };
 
             changeset = await runBatchExtractionPipeline({
@@ -658,7 +694,10 @@ export class CompileJobQueue {
         // 切聊后将结果封存至原库待审，避免激活旧库或写入新聊天。
         const switchedContext = !this._isSameChatAndVault(targetVaultId, targetChatId);
         const switchedReason = '编译期间检测到已切换聊天，为防串库已安全封存至原聊天待审队列';
-        if (gate.needsReview || switchedContext) {
+        if (ignoredFields.size) {
+            gate.reasons.push('模型返回了未识别的数据列表：' + [...ignoredFields].join('、') + '。请核对后再推进楼层。');
+        }
+        if (gate.needsReview || ignoredFields.size || switchedContext) {
             staging.dispose();
             const reasons = switchedContext ? [switchedReason, ...gate.reasons] : gate.reasons;
             return queueForReview(reasons, { switchedContext });
@@ -909,10 +948,10 @@ export class CompileJobQueue {
         if (head === undefined) head = this.vcs.activeHeadCommitId ? await this.vcs.getHeadCommit() : null;
         const settings = this.settingsStore.get();
         const messages = messagesOverride ?? this._messageProvider?.();
-        const { jobs, reviews: vaultReviews, catchupLimitReached } = this.getState();
+        const bounds = compileWindow(head, messages, settings.runner);
+        const { autoRange, catchupRange, compiledThrough, maxLiveWikiFloor, backlog, batchSize, bufferSize, threshold } = bounds;
+        const { jobs, reviews: vaultReviews, catchupLimitReached } = this.getState(compiledThrough);
         const pendingJobs = jobs.filter(isUnfinishedJob);
-        const { autoRange, compiledThrough, maxLiveWikiFloor, backlog, batchSize, bufferSize, threshold } =
-            compileWindow(head, messages, settings.runner);
         const base = {
             compiledThrough, maxLiveWikiFloor, backlog, batchSize, bufferSize, threshold,
             pendingJobCount: pendingJobs.length,
@@ -928,17 +967,15 @@ export class CompileJobQueue {
         if (!head) {
             return { ...base, code: 'no_vault', reason: '当前聊天尚未绑定记忆库，先建立空白库或启动冷启动向导。' };
         }
-        if (this._activeApiMeta) {
-            const waitingSeconds = Math.max(0, Math.floor((Date.now() - this._activeApiMeta.startedAt) / 1000));
-            const apiProfileName = this._activeApiMeta.profileName || '默认接口';
-            const apiModel = this._activeApiMeta.model || '';
+        const api = this._apiStatus();
+        if (api) {
             return {
                 ...base,
                 code: 'waiting_slow_api',
-                waitingSeconds,
-                apiProfileName,
-                apiModel,
-                reason: `正在等待副模型响应（已等待 ${waitingSeconds} 秒，接口：${apiProfileName}${apiModel ? ` / ${apiModel}` : ''}）。`
+                waitingSeconds: api.waitingSeconds,
+                apiProfileName: api.profileName,
+                apiModel: api.model || '',
+                reason: api.reason
             };
         }
         if (this.isPaused) {
@@ -948,10 +985,14 @@ export class CompileJobQueue {
             return { ...base, code: 'queued', reason: `当前有 ${pendingJobs.length} 个编译批次正在排队或执行。` };
         }
         if (vaultReviews.length > 0) {
+            const autoEligible = settings.enabled && settings.runner.mode === 'auto' && planBacklog(bounds, {
+                automatic: true, vaultId: this.vcs.activeVaultId, jobs, reviews: vaultReviews
+            }).range;
             return {
                 ...base,
                 code: 'blocked_by_review',
-                reason: `存在 ${vaultReviews.length} 个未处理待审批次，一键补编前请先前往「待审回滚」处理。`
+                reason: `存在 ${vaultReviews.length} 个未处理待审批次，一键补编前请先前往「待审回滚」处理。` +
+                    (autoEligible ? '下一批与待审范围不重叠，仍可自动编译。' : '')
             };
         }
         if (!settings?.enabled) {
@@ -961,7 +1002,7 @@ export class CompileJobQueue {
             return { ...base, code: 'frozen', reason: '当前为只读冻结模式，不自动触发增量编译。' };
         }
         if (settings?.runner?.mode !== 'auto') {
-            const canCatchup = Boolean(autoRange);
+            const canCatchup = Boolean(catchupRange);
             return {
                 ...base,
                 code: 'manual_mode',
@@ -986,6 +1027,7 @@ export class CompileJobQueue {
             return {
                 ...base,
                 code: 'below_threshold',
+                canTriggerCatchup: Boolean(catchupRange),
                 reason: `当前新增 ${backlog} 楼，尚未达到触发阈值 ${threshold} 楼（跨度 ${batchSize} + 缓冲 ${bufferSize}）。`
             };
         }

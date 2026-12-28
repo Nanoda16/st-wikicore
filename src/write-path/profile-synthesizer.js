@@ -21,7 +21,7 @@ import {
     parseSectionBullets,
     serializePageMarkdown
 } from '../engine/markdown-ast.js';
-import { repairTruncatedJson } from './extractor.js';
+import { readModelResult } from './extractor.js';
 import { VALID_ENTITY_STATUSES, canonicalStateField } from './merger.js';
 import { composeMessagesWithStPreset } from './st-preset-bridge.js';
 
@@ -329,12 +329,12 @@ export function buildSynthesisMessages(ctx, settings = null, stContext = null) {
 }
 
 export function parseSynthesisResult(rawText, fallbackMaxFloor = 0) {
-    const obj = typeof rawText === 'string' ? repairTruncatedJson(rawText) : rawText;
+    const { value: obj, repaired } = typeof rawText === 'string' ? readModelResult(rawText) : { value: rawText };
     if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
         throw new Error('人物画像综合刷新返回的 JSON 不合法');
     }
-    const rawStatus = String(obj.status || 'alive').trim().toLowerCase();
-    const status = VALID_ENTITY_STATUSES.has(rawStatus) ? rawStatus : 'alive';
+    const rawStatus = String(obj.status || '').trim().toLowerCase();
+    const status = VALID_ENTITY_STATUSES.has(rawStatus) ? rawStatus : null;
     const summary = String(obj.summary || '').trim().slice(0, 80);
 
     const core_profile = Array.isArray(obj.core_profile)
@@ -377,7 +377,8 @@ export function parseSynthesisResult(rawText, fallbackMaxFloor = 0) {
         open_promises.push({ text, floor });
     }
 
-    return { status, summary, core_profile, current_state, relations, open_promises };
+    const clearPromises = !repaired && Array.isArray(obj.open_promises) && obj.open_promises.length === 0;
+    return { status, summary, core_profile, current_state, relations, open_promises, clearPromises };
 }
 
 /** 纯函数：将综合刷新结果安全应用到目标人物页（严守整页锁与小节锁，绝不碰已知事实与归档页）。 */
@@ -435,7 +436,7 @@ export function applySynthesisToPage(oldMarkdown, synth, { maxFloor = 0 } = {}) 
             });
             sec.content = formatSectionBullets(lines);
             updatedSections.push('未兑现约定');
-        } else if (existingSec && existingSec.content.trim()) {
+        } else if (synth.clearPromises && existingSec && existingSec.content.trim()) {
             // 模型明确确认已全部兑现时清空旧约定
             existingSec.content = '';
             updatedSections.push('未兑现约定');

@@ -260,6 +260,7 @@ export class WorkspaceDialog {
             this.reviewCountBadge.textContent = String(n);
         } else {
             this.reviewCountBadge.hidden = true;
+            this.reviewCountBadge.textContent = '';
         }
     }
 

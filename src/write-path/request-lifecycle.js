@@ -68,7 +68,7 @@ function waitForRetry(ms, signal) {
 }
 
 function failureKind(err, signal) {
-    if (signal?.aborted || err?.name === 'AbortError') return 'cancelled';
+    if (signal?.aborted) return 'cancelled';
     if (err?.code === 'WIKI_REQUEST_TIMEOUT') return 'timeout';
     if (err?.code === 'CONTENT_REFUSAL') return 'refusal';
     if (isInputContextLimitError(err)) return 'context';
@@ -86,13 +86,23 @@ const summaries = {
     tool_error: '工具调用错误', http_error: 'HTTP 请求失败', error: '调用失败'
 };
 
+// HTTP 状态与 200 错误信封共用不可重试分类。协议协商仍优先处理。
+const permanentErrors = new Set([
+    '400', '401', '403', '404', '422', 'auth_error', 'authentication_error',
+    'invalid_api_key', 'invalid_request_error', 'permission_denied', 'model_not_found'
+]);
+
+export function isPermanentRequestError(value) {
+    return permanentErrors.has(String(value).toLowerCase());
+}
+
 function recovery(kind, err, payload, retry, maxRetries) {
-    if (['cancelled', 'context', 'refusal', 'tool_error'].includes(kind)) return { action: 'stop' };
+    if (err?.permanent || ['cancelled', 'context', 'refusal', 'tool_error'].includes(kind)) return { action: 'stop' };
     if ([400, 422].includes(err?.status) && (payload?.response_format || payload?.tools)) {
         const stripped = ['response_format', 'tools'].filter(k => payload[k]);
         return { action: 'downgrade', stripped };
     }
-    if (retry >= maxRetries || [401, 403, 404].includes(err?.status)) return { action: 'stop' };
+    if (retry >= maxRetries || isPermanentRequestError(err?.status)) return { action: 'stop' };
     const delayMs = err?.status === 429
         ? (err.retryAfterMs || Math.min(20000, 2500 * 2 ** retry))
         : 600 * 2 ** retry;
@@ -101,7 +111,7 @@ function recovery(kind, err, payload, retry, maxRetries) {
 
 let requestSequence = 0;
 
-export async function runChatAttempts({ meta, policy, payload, signal, apiKey, checkReplyJson, send }) {
+export async function runChatAttempts({ meta, policy, payload, signal, apiKey, checkReplyJson, onRetry, send }) {
     const started = nowMs();
     const requestId = ++requestSequence;
     const { timeoutMs, maxRetries } = policy;
@@ -151,7 +161,9 @@ export async function runChatAttempts({ meta, policy, payload, signal, apiKey, c
                 continue;
             }
             try {
+                onRetry?.({ status: trace.httpStatus, retry: retry + 1, maxRetries, delayMs: plan.delayMs });
                 await waitForRetry(plan.delayMs, signal);
+                onRetry?.(null);
             } catch (cancelled) {
                 cancelPendingRetry(requestId, attempt, nowMs() - started);
                 throw cancelled;

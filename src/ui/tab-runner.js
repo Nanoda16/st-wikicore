@@ -21,8 +21,8 @@ import {
 } from './profile-result.js';
 import { openProfileManagerDialog } from './profile-manager-dialog.js';
 import { resolveProfileSynthConfig } from '../write-path/vault-maintenance.js';
-import { compileWindow } from '../write-path/compile-plan.js';
-import { resolveAutoHideKeepFloors } from '../config/defaults.js';
+import { compileWindow, floorCount } from '../write-path/compile-plan.js';
+import { DEFAULT_BATCH_SIZE, DEFAULT_BUFFER_SIZE, resolveAutoHideKeepFloors } from '../config/defaults.js';
 
 function triggerHint({ batchSize, bufferSize, compiledThrough, threshold }) {
     return `自动编译触发门槛：每累计新增满 <strong>${threshold}</strong> 楼（跨度 ${batchSize} + 缓冲 ${bufferSize}）时编译前 ${batchSize} 楼，下次预计在 <strong>F${compiledThrough + threshold}</strong> 自动启动。`;
@@ -41,6 +41,7 @@ export function createRunnerTab(app) {
     let showLogPanel = false;
     let showAdvanced = false;
     let showJobHistory = false;
+    let rangeVault;
     let userRangeStart = null;
     let userRangeEnd = null;
     // 防并发重入令牌：任何一次过期的异步 renderRunner 绝不回写 DOM，物理杜绝重复卡片与滑动卡死
@@ -125,7 +126,6 @@ export function createRunnerTab(app) {
             try {
                 await runTrackedProfileRefresh(app, { relPaths: targets, requestedCount: targets.length });
                 synthStatusCache = { commitId: null, at: 0, status: null };
-                renderRunner(container);
             } catch (err) {
                 showToast(`重试失败：${err?.message || err}`, 'warn');
                 updateProfileCardDOM(container, vaultId, { staleCount, hasApi });
@@ -148,6 +148,11 @@ export function createRunnerTab(app) {
         if (mySeq !== renderSeq) return;
         const needsColdStart = !head && validFloors > 0;
         const vaultId = app.vcs.activeVaultId || '';
+        if (rangeVault !== vaultId) {
+            rangeVault = vaultId;
+            userRangeStart = userRangeEnd = null;
+            showColdWizard = false;
+        }
         const profileCfg = resolveProfileSynthConfig(settings);
 
         // 预先并发拿齐整卷归档、人物画像、旧版归档页与积压诊断状态，全部 await 完成后再原子挂载 DOM
@@ -226,8 +231,8 @@ export function createRunnerTab(app) {
         }
 
         // 1. 精简 4 格状态条
-        const runStatusText = qState.isRunning
-            ? (qState.activeTaskLabel ? `${qState.progress}%` : `运行中 ${qState.progress}%`)
+        const runStatusText = qState.otherBusy ? '其他聊天忙碌' : qState.isRunning
+            ? (qState.activeTaskLabel ? `${qState.activeTaskLabel.split(' (')[0]} ${qState.progress}%` : `运行中 ${qState.progress}%`)
             : (qState.isPaused ? '已暂停' : '空闲');
         const metrics = document.createElement('div');
         metrics.className = 'wc-metrics-bar';
@@ -255,7 +260,10 @@ export function createRunnerTab(app) {
         const latestLogLine = qState.logs.length ? qState.logs[qState.logs.length - 1] : '暂无执行日志';
         const activitySec = document.createElement('section');
         activitySec.className = 'wc-section wc-activity-card';
+        const lastJob = qState.jobs.findLast(j => j.status === 'failed' || j.status === 'done' || j.status === 'review');
         activitySec.innerHTML = `
+            ${lastJob?.status === 'failed' ? `<div class="wc-banner" data-tone="danger">${esc(lastJob.batchId)} 编译失败：${esc(lastJob.error)}</div>` : ''}
+            ${qState.otherBusy ? '<div class="wc-muted">另一聊天仍在处理任务，完成后即可执行编译。</div>' : ''}
             <div class="wc-section-head">
                 <div class="wc-row" style="gap:8px;min-width:0;flex:1;">
                     <h3 class="wc-section-title">${qState.isRunning ? '任务执行中' : '运行日志'}</h3>
@@ -265,8 +273,8 @@ export function createRunnerTab(app) {
                 </div>
                 <div class="wc-row">
                     ${qState.isRunning && !qState.activeTaskLabel ? '<button type="button" class="wc-btn wc-btn-sm" id="wc-pause-btn">暂停</button>' : ''}
-                    ${qState.isPaused ? '<button type="button" class="wc-btn wc-btn-sm wc-btn-primary" id="wc-resume-btn">继续</button>' : ''}
-                    ${(qState.isRunning || qState.pendingCount > 0) && !qState.activeTaskLabel ? '<button type="button" class="wc-btn wc-btn-sm wc-btn-danger" id="wc-cancel-btn">取消</button>' : ''}
+                    ${qState.isPaused && !qState.otherBusy ? '<button type="button" class="wc-btn wc-btn-sm wc-btn-primary" id="wc-resume-btn">继续</button>' : ''}
+                    ${!qState.otherBusy && (qState.isRunning || qState.pendingCount > 0) && !qState.activeTaskLabel ? '<button type="button" class="wc-btn wc-btn-sm wc-btn-danger" id="wc-cancel-btn">取消</button>' : ''}
                     <button type="button" class="wc-btn wc-btn-sm wc-btn-ghost" id="wc-toggle-log-btn">${showLogPanel ? '收起日志' : '展开日志'}</button>
                 </div>
             </div>
@@ -277,8 +285,8 @@ export function createRunnerTab(app) {
             ` : ''}
             ${backlogStatus?.reason ? `
                 <div class="wc-backlog-note">
-                    <span class="wc-grow" data-backlog-reason>${esc(backlogStatus.reason)}</span>
-                    ${backlogStatus.needsCatchup && !qState.isRunning && hasApi ? '<button type="button" class="wc-btn wc-btn-sm wc-btn-primary" id="wc-catchup-now-btn">一键补编积压</button>' : ''}
+                    <span class="wc-grow" data-backlog-reason>${esc(!hasApi ? '请先在「接口连接」配置并启用抽取接口，完成后即可编译。' : backlogStatus.reason)}</span>
+                    ${backlogStatus.canTriggerCatchup && !qState.otherBusy && !qState.isRunning && hasApi ? '<button type="button" class="wc-btn wc-btn-sm wc-btn-primary" id="wc-catchup-now-btn">一键补编积压</button>' : ''}
                 </div>
             ` : ''}
             ${!showLogPanel ? `<div class="wc-log-preview wc-mono" data-runner-lastlog>${esc(latestLogLine)}</div>` : ''}
@@ -355,7 +363,7 @@ export function createRunnerTab(app) {
                     </label>
                     <label class="wc-field">
                         <span class="wc-label">每批跨度</span>
-                        <input class="wc-input" type="number" id="wc-cold-step" min="2" max="50" value="${settings.runner.batchSize}" />
+                        <input class="wc-input" type="number" id="wc-cold-step" min="2" max="50" value="${bounds.batchSize}" />
                     </label>
                 </div>
                 <div class="wc-row">
@@ -427,7 +435,7 @@ export function createRunnerTab(app) {
                     <span class="wc-label">结束 F</span>
                     <input class="wc-input" type="number" id="wc-range-end" min="1" value="${defaultEnd}" />
                 </label>
-                <button type="button" class="wc-btn wc-btn-primary wc-range-go" id="wc-run-range-btn" ${qState.isRunning || !hasApi ? 'disabled' : ''}>执行编译</button>
+                <button type="button" class="wc-btn wc-btn-primary wc-range-go" id="wc-run-range-btn" ${qState.otherBusy || qState.isRunning || !hasApi ? 'disabled' : ''}>${defaultStart <= compiledThrough ? '重新编译' : '执行编译'}</button>
             </div>
             <div class="wc-hide-config-box">
                 <label class="wc-check-row" style="min-height:36px;">
@@ -452,11 +460,11 @@ export function createRunnerTab(app) {
                     <div class="wc-grid-3">
                         <label class="wc-field">
                             <span class="wc-label">单批跨度 N</span>
-                            <input class="wc-input" type="number" id="wc-batch-size" min="2" value="${settings.runner.batchSize}" />
+                            <input class="wc-input" type="number" id="wc-batch-size" min="2" value="${bounds.batchSize}" />
                         </label>
                         <label class="wc-field">
                             <span class="wc-label">防重 Roll 缓冲</span>
-                            <input class="wc-input" type="number" id="wc-buffer-size" min="0" value="${settings.runner.bufferSize}" />
+                            <input class="wc-input" type="number" id="wc-buffer-size" min="0" value="${bounds.bufferSize}" />
                         </label>
                         <label class="wc-field">
                             <span class="wc-label">结卷幕数阈值</span>
@@ -541,6 +549,7 @@ export function createRunnerTab(app) {
                 return;
             }
             try {
+                if (s <= compiledThrough && !window.confirm(`F${s}–F${e} 包含已编译楼层，将重新抽取内容。继续？`)) return;
                 showLogPanel = true;
                 await app.jobQueue.enqueueRange({ startFloor: s, endFloor: e, source: 'manual', autoStart: true });
                 showToast(`已入队 F${s}–F${e}`);
@@ -566,19 +575,19 @@ export function createRunnerTab(app) {
                 bufferSize: compileSection.querySelector('#wc-buffer-size').value
             }));
         };
-        const bindNum = (sel, path, minVal = 0) => {
+        const bindNum = (sel, path, minVal = 0, fallback = minVal) => {
             const input = compileSection.querySelector(sel);
             input?.addEventListener('input', updateTriggerHint);
             input?.addEventListener('change', async (e) => {
-                const v = Math.max(minVal, Math.floor(Number(e.target.value) || minVal));
+                const v = floorCount(e.target.value, minVal, fallback);
                 e.target.value = String(v);
                 updateTriggerHint();
                 await app.settingsStore.setPath(path, v);
                 showToast('参数已保存');
             });
         };
-        bindNum('#wc-batch-size', 'runner.batchSize', 2);
-        bindNum('#wc-buffer-size', 'runner.bufferSize', 0);
+        bindNum('#wc-batch-size', 'runner.batchSize', 2, DEFAULT_BATCH_SIZE);
+        bindNum('#wc-buffer-size', 'runner.bufferSize', 0, DEFAULT_BUFFER_SIZE);
         bindNum('#wc-arc-remind', 'runner.arcRemindEpisodes', 2);
         compileSection.querySelector('#wc-auto-arc-compile')?.addEventListener('change', async (e) => {
             await app.settingsStore.setPath('runner.autoArcCompile', e.target.checked);
@@ -768,7 +777,6 @@ export function createRunnerTab(app) {
             } catch (err) {
                 showToast(`画像刷新未完成：${err?.message || err}`, 'warn');
             }
-            renderRunner(container);
         });
         maintSection.querySelector('#wc-synth-stop-btn')?.addEventListener('click', () => {
             stopProfileRun(vaultId, app.jobQueue);
@@ -777,7 +785,6 @@ export function createRunnerTab(app) {
             openProfileManagerDialog(app, {
                 onDone: () => {
                     synthStatusCache = { commitId: null, at: 0, status: null };
-                    renderRunner(container);
                 }
             });
         });
@@ -863,7 +870,7 @@ export function createRunnerTab(app) {
                 const metaNow = app.jobQueue.getState().activeApiMeta;
                 const reasonEl = container.querySelector('[data-backlog-reason]');
                 if (metaNow && reasonEl) {
-                    reasonEl.textContent = `正在等待副模型响应（已等待 ${metaNow.waitingSeconds} 秒，接口：${metaNow.profileName}${metaNow.model ? ` / ${metaNow.model}` : ''}）。`;
+                    reasonEl.textContent = metaNow.reason;
                 } else if (!metaNow && waitTickTimer) {
                     clearInterval(waitTickTimer);
                     waitTickTimer = null;
@@ -904,12 +911,12 @@ export function createRunnerTab(app) {
         }
         const statusVal = container.querySelector('[data-runner-status]');
         if (statusVal && ev?.isRunning) {
-            statusVal.textContent = `${ev.progress ?? 0}%`;
+            statusVal.textContent = `${ev.activeTaskLabel?.split(' (')[0] || '编译中'} ${ev.progress ?? 0}%`;
         }
         const reasonEl = container.querySelector('[data-backlog-reason]');
         if (reasonEl && ev?.activeApiMeta) {
             const m = ev.activeApiMeta;
-            reasonEl.textContent = `正在等待副模型响应（已等待 ${m.waitingSeconds} 秒，接口：${m.profileName}${m.model ? ` / ${m.model}` : ''}）。`;
+            reasonEl.textContent = m.reason;
         }
     };
 

@@ -204,7 +204,14 @@ test('同楼层范围跨库及重复编译，重载后审批和驳回只结算�
     assert.equal(await recovery, 'review');
     await vcs.initializeNewVault();
     const earlier = await submit();
-    const later = await submit();
+    await assert.rejects(submit(), /已有待审/);
+    // 新队列不再制造重复待审，直接还原旧版本已落盘的同号任务及提案。
+    const job = { ...queue.jobs.at(-1), id: 'legacy-job' };
+    const later = { ...structuredClone(earlier), id: 'legacy-review', jobId: job.id };
+    queue.jobs.push(job);
+    queue.reviews.unshift(later);
+    await queue._saveJobs();
+    await queue._saveReviews();
     await queue.loadPersisted();
     await queue.approveReview(later.id);
     await queue.loadPersisted();

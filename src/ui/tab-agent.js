@@ -46,9 +46,33 @@ function summarizeToolArgs(callJson) {
     return '';
 }
 
+export function recordTurnFailure(session, text, err, startedTools) {
+    // 工具可能已落盘，即使尚未返回结果也不能重放原指令。
+    const last = session.messages.at(-1);
+    const retryable = !startedTools && last?.role === 'user' && last.content === text;
+    if (retryable) session.messages.pop();
+    session.failure = { retryText: retryable ? text : '', error: String(err?.message || err) };
+}
+
 export function createAgentTab(app) {
+    let view;
+    const render = (container, payload) => {
+        const vaultId = app.vcs.activeVaultId;
+        if (!vaultId) return;
+        if (view?.vaultId !== vaultId) {
+            view?.stop();
+            view = createVaultAgent(app, vaultId);
+        }
+        return view.render(container, payload);
+    };
+    render.stop = () => view?.stop();
+    return render;
+}
+
+function createVaultAgent(app, vaultId) {
     let currentId = null;
     let sessions = [];
+    let legacy = [];
     let sessionsLoaded = false;
     let busy = false;
     let compacting = false;
@@ -82,11 +106,13 @@ export function createAgentTab(app) {
         getHeadFiles: () => app.vcs.getActiveFiles(),
         getVaultId: () => app.vcs.activeVaultId,
         saveFiles: async (partial, summary, newTitles = []) => {
+            if (app.vcs.activeVaultId !== vaultId) throw new Error('聊天已切换，未写入');
             const strictCreate = newTitles.length > 0;
             const expectedHeadId = app.vcs.activeHeadCommitId;
             const expectedVaultId = app.vcs.activeVaultId;
             const driftMessage = 'Wiki 已切换或版本已变化，未创建；请核对后重试';
             const files = await app.vcs.getActiveFiles();
+            if (app.vcs.activeVaultId !== vaultId) throw new Error(driftMessage);
             if (strictCreate && (!expectedVaultId || !expectedHeadId || expectedHeadId !== app.vcs.activeHeadCommitId || expectedVaultId !== app.vcs.activeVaultId)) throw new Error(driftMessage);
             for (const title of newTitles) { const err = createConflict(files, title); if (err) throw new Error(err); }
             const merged = { ...files, ...partial };
@@ -158,9 +184,11 @@ export function createAgentTab(app) {
     async function loadSessions() {
         const keys = await app.storage.keys('agent_sessions');
         sessions = [];
+        legacy = [];
         for (const k of keys) {
             const s = await app.storage.get('agent_sessions', k);
-            if (s && s.id) sessions.push(s);
+            if (s?.id && s.vaultId === vaultId) sessions.push(s);
+            else if (s?.id && !s.vaultId) legacy.push(s);
         }
         sessions.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
         if (!sessions.length) {
@@ -175,6 +203,7 @@ export function createAgentTab(app) {
     }
 
     async function persistSession(session) {
+        session.vaultId = vaultId;
         session.updatedAt = Date.now();
         if (session.messages.length > 200) {
             session.messages = session.messages.slice(-200);
@@ -191,6 +220,7 @@ export function createAgentTab(app) {
         const profile = app.settingsStore.getProfileForTask('polish', settings.agent?.profileId);
         if (!profile) throw new Error('还没有配置副模型 API（去「接口连接」页签配置）');
         const apiKey = await app.settingsStore.getApiKey(profile.id);
+        if (app.vcs.activeVaultId !== vaultId) throw new Error('聊天已切换，本轮已停止');
         return chatCompletionTurn({
             taskType: 'agent',
             profile,
@@ -318,7 +348,7 @@ export function createAgentTab(app) {
                         <div class="wc-row" style="gap:6px;">
                             <button type="button" class="wc-btn wc-btn-sm" data-agent="new-session" ${busy ? 'disabled' : ''}>新会话</button>
                             <button type="button" class="wc-btn wc-btn-sm" data-agent="create-page" ${busy ? 'disabled' : ''}>+ 新建词条</button>
-                            <button type="button" class="wc-btn wc-btn-sm wc-btn-ghost" data-agent="delete-session" ${busy ? 'disabled' : ''}>删除</button>
+                            <button type="button" class="wc-btn wc-btn-sm wc-btn-danger" data-agent="delete-session" ${busy ? 'disabled' : ''}>删除</button>
                             <button type="button" class="wc-btn wc-btn-sm" data-agent="compact-ctx" ${(busy || compacting || !session?.messages?.length) ? 'disabled' : ''}>${compacting ? '压缩中…' : '压缩上下文'}</button>
                             <button type="button" class="wc-btn wc-btn-sm ${showSettings ? 'wc-btn-primary' : ''}" data-agent="toggle-settings">助手设置</button>
                         </div>
@@ -362,8 +392,14 @@ export function createAgentTab(app) {
                     ` : ''}
                 </div>
 
+                ${legacy.length ? `<details class="wc-disclosure">
+                    <summary>未归属的旧会话（不会自动发送给模型）</summary>
+                    ${legacy.map(item => `<button type="button" class="wc-btn wc-btn-sm" data-claim-session="${esc(item.id)}">绑定「${esc(item.title)}」到当前库</button>`).join('')}
+                </details>` : ''}
                 <div class="wc-agent-chat" data-agent-chat>
                     ${renderChatTimeline(session)}
+                    ${session?.failure ? `<div class="wc-banner" data-tone="danger">${esc(session.failure.error)}
+                        ${session.failure.retryText ? '<button type="button" class="wc-btn wc-btn-sm" data-agent="retry">重试</button>' : '本轮已开始执行，请核对记录后再决定下一步。'}</div>` : ''}
                 </div>
 
                 ${pending.length ? `
@@ -401,7 +437,7 @@ export function createAgentTab(app) {
                 ` : ''}
 
                 <div class="wc-agent-composer">
-                    <textarea class="wc-textarea wc-agent-input" rows="1" data-agent="input" placeholder="输入核查或修改指令，例如：核对某角色页与对应原文…" ${busy ? 'disabled' : ''}></textarea>
+                    <textarea class="wc-textarea wc-agent-input" rows="1" data-agent="input" placeholder="输入核查或修改指令…" ${busy ? 'disabled' : ''}></textarea>
                     ${busy
                         ? '<button type="button" class="wc-btn wc-btn-danger wc-agent-send" data-agent="stop">停止</button>'
                         : '<button type="button" class="wc-btn wc-btn-primary wc-agent-send" data-agent="send">发送</button>'}
@@ -428,6 +464,17 @@ export function createAgentTab(app) {
                     const pageId = info?.title || normalizePageId(relPath);
                     app.workspace?.open?.('wiki', { pageId });
                 }
+            });
+        });
+        container.querySelectorAll('[data-claim-session]').forEach(button => {
+            button.addEventListener('click', async () => {
+                const item = legacy.find(s => s.id === button.dataset.claimSession);
+                if (!item || busy || vaultId !== app.vcs.activeVaultId) return;
+                if (!window.confirm('确认此旧会话属于当前记忆库？继续对话时历史内容会发送至维护助手接口。')) return;
+                await persistSession(item);
+                currentId = item.id;
+                await loadSessions();
+                rerender();
             });
         });
         q('[data-agent="session-select"]')?.addEventListener('change', (e) => {
@@ -589,6 +636,9 @@ export function createAgentTab(app) {
             const text = String(rawText || '').trim();
             const s = currentSession();
             if (!text || !s || busy) return;
+            if (vaultId !== app.vcs.activeVaultId) return;
+            delete s.failure;
+            let startedTools = false;
             busy = true;
             lastHitMaxRounds = false;
             activeAbortController = new AbortController();
@@ -608,7 +658,12 @@ export function createAgentTab(app) {
                     session: s,
                     userText: text,
                     callModel,
-                    tools,
+                    tools: {
+                        run(...args) {
+                            startedTools = true;
+                            return tools.run(...args);
+                        }
+                    },
                     maxRounds: Number(cfg.maxRounds ?? 32),
                     contextBudgetTokens: Number(cfg.contextBudgetTokens ?? 32000),
                     autoCompact: cfg.autoCompact !== false,
@@ -639,7 +694,7 @@ export function createAgentTab(app) {
                 if (activeAbortController?.signal?.aborted) {
                     s.messages.push({ role: 'assistant', content: '已停止本轮执行，前面查到的信息已保留。', ts: Date.now() });
                 } else {
-                    s.messages.push({ role: 'assistant', content: `执行出错：${err?.message || err}`, ts: Date.now() });
+                    recordTurnFailure(s, text, err, startedTools);
                 }
                 await persistSession(s);
             } finally {
@@ -653,6 +708,7 @@ export function createAgentTab(app) {
             const input = q('[data-agent="input"]');
             return sendText(input?.value || '');
         };
+        q('[data-agent="retry"]')?.addEventListener('click', () => sendText(session.failure?.retryText));
         q('[data-agent="send"]')?.addEventListener('click', send);
         q('[data-agent="stop"]')?.addEventListener('click', () => {
             activeAbortController?.abort();
@@ -667,10 +723,11 @@ export function createAgentTab(app) {
         return { sendText };
     }
 
-    return async function renderAgentTab(container, payload = null) {
+    async function renderAgentTab(container, payload = null) {
         if (!busy && !sessionsLoaded) {
             await loadSessions();
         }
+        if (vaultId !== app.vcs.activeVaultId) return;
         // 支持从「全库体检」等页签一键带入核查任务（自动新建会话并可直接开跑）
         if (payload && typeof payload.prompt === 'string' && payload.prompt.trim()) {
             const promptText = payload.prompt.trim();
@@ -692,7 +749,7 @@ export function createAgentTab(app) {
                 await persistSession(cur);
             }
             const api = paint(container);
-            if (payload.autoSend) {
+            if (payload.autoSend && vaultId === app.vcs.activeVaultId) {
                 api.sendText(promptText);
             } else {
                 const input = container.querySelector('[data-agent="input"]');
@@ -704,5 +761,6 @@ export function createAgentTab(app) {
             return;
         }
         paint(container);
-    };
+    }
+    return { vaultId, render: renderAgentTab, stop: () => activeAbortController?.abort() };
 }

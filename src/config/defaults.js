@@ -2,6 +2,8 @@
 
 // New direct-chat profiles only; never migrate a saved per-profile choice.
 export const DEFAULT_CHAT_TIMEOUT_MS = 300_000;
+export const DEFAULT_BATCH_SIZE = 10;
+export const DEFAULT_BUFFER_SIZE = 4;
 
 export const GENRE_PRESETS = {
     xianxia: {
@@ -245,8 +247,8 @@ export function createDefaultSettings() {
         // 1. 调度与运行模式
         runner: {
             mode: 'auto', // 'auto' | 'manual' | 'frozen'
-            batchSize: 10,
-            bufferSize: 4,
+            batchSize: DEFAULT_BATCH_SIZE,
+            bufferSize: DEFAULT_BUFFER_SIZE,
             arcRemindEpisodes: 8,
             autoHideCompiledFloors: true,
             autoHideKeepFloors: 4,

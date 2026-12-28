@@ -106,7 +106,12 @@ export function extractTaggedBlock(rawText, tagName = 'wikicore_json') {
 export function unwrapCodeFence(rawText, { allowMarkdown = false } = {}) {
     let s = String(rawText || '').trim();
     if (!s) return '';
-    const langPattern = allowMarkdown ? '(?:json|markdown|md)?' : '(?:json)?';
+    if (allowMarkdown) {
+        // 正文内的围栏是内容，只有包住全文的围栏才可移除。
+        const outer = s.match(/^```[^\n`]*\n([\s\S]*?)\n```$/);
+        return outer && !/^```\s*$/m.test(outer[1]) ? outer[1].trim() : s;
+    }
+    const langPattern = '(?:json)?';
     const fenceRe = new RegExp('```' + langPattern + '\\s*([\\s\\S]*?)```', 'i');
     const fence = s.match(fenceRe);
     if (fence) {
@@ -125,7 +130,7 @@ export function unwrapCodeFence(rawText, { allowMarkdown = false } = {}) {
  */
 export function extractJsonObjectSlice(rawText, {
     tagName = 'wikicore_json',
-    includeExtendedThink = false,
+    includeExtendedThink = true,
     allowTruncated = false
 } = {}) {
     let s = String(rawText || '').trim();
@@ -146,7 +151,7 @@ export function extractJsonObjectSlice(rawText, {
 /** 容错解析 LLM 返回的单个 JSON 对象，失败返回 null（绝不抛异常）。 */
 export function parseJsonObjectFromLlm(rawText, {
     tagName = 'wikicore_json',
-    includeExtendedThink = false,
+    includeExtendedThink = true,
     fixTrailingArrayQuote = false
 } = {}) {
     let slice = extractJsonObjectSlice(rawText, {
@@ -155,13 +160,40 @@ export function parseJsonObjectFromLlm(rawText, {
         allowTruncated: false
     });
     if (!slice) return null;
-    if (fixTrailingArrayQuote) {
-        slice = slice.replace(/\]"\s*\}/g, ']}');
-    }
+    const parsed = tryParseModelJson(slice);
+    if (parsed && typeof parsed === 'object') return parsed;
+    if (!fixTrailingArrayQuote) return null;
+    return tryParseModelJson(slice.replace(/\]"\s*\}/g, ']}')) ?? null;
+}
+
+// 先按标准 JSON 读取。只在失败时清理字符串外的尾逗号，不补字段或猜测内容。
+export function tryParseModelJson(text) {
     try {
-        const parsed = JSON.parse(slice);
-        return parsed && typeof parsed === 'object' ? parsed : null;
+        return JSON.parse(text);
     } catch {
-        return null;
+        if (typeof text !== 'string' || !text.includes(',')) return undefined;
+    }
+    let start = 0;
+    let clean = '';
+    let quoted = false;
+    for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        if (quoted && ch === '\\') i++;
+        else if (ch === '"') quoted = !quoted;
+        else if (!quoted && ch === ',') {
+            let end = i + 1;
+            while (/\s/.test(text[end])) end++;
+            if (text[end] !== '}' && text[end] !== ']') continue;
+            const prefix = text.slice(start, i);
+            if (!prefix.trim() || /[\[{,]\s*$/.test(prefix)) return undefined;
+            clean += prefix;
+            start = i + 1;
+        }
+    }
+    if (!start) return undefined;
+    try {
+        return JSON.parse(clean + text.slice(start));
+    } catch {
+        return undefined;
     }
 }

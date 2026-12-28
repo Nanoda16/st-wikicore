@@ -82,6 +82,33 @@ export class SettingsStore {
         });
     }
 
+    // 探测不走此入口。密钥仍独立存储，任务只在用户明确指定时改绑。
+    async saveApiProfile({ id, key, ...profile }, tasks = []) {
+        if (!id || !profile.baseUrl || !profile.model) throw new Error('请先填写接口地址和模型 ID');
+        return this._enqueueWrite(async () => {
+            const current = this.state.api.profiles.find(p => p.id === id);
+            if (!current && !profile.kind) throw new Error('接口已删除');
+            const next = structuredClone(this.state);
+            const target = next.api.profiles.find(p => p.id === id);
+            if (target) {
+                if (profile.baseUrl !== target.baseUrl) target.cachedModels = [];
+                Object.assign(target, profile);
+            } else next.api.profiles.push({ id, ...profile });
+            for (const task of tasks) next.api.activeProfiles[task] = id;
+            const clean = stripSecretsDeep(next);
+            const previous = await this.getApiKey(id);
+            await this._writeKey(id, key);
+            try {
+                await this.storage.set('settings', SETTINGS_KEY, clean);
+            } catch (err) {
+                await this._writeKey(id, previous);
+                throw err;
+            }
+            this.state = clean;
+            this._notify();
+        });
+    }
+
     async setPath(path, value) {
         const parts = path.split('.');
         return await this.update((draft) => {
@@ -102,15 +129,16 @@ export class SettingsStore {
         return typeof val === 'string' ? val : '';
     }
 
+    async _writeKey(id, value) {
+        const key = String(value || '').trim();
+        if (key) await this.storage.set('secrets', 'apikey:' + id, key);
+        else await this.storage.del('secrets', 'apikey:' + id);
+    }
+
     async setApiKey(profileId, apiKey) {
         if (!profileId) return;
         await this._enqueueWrite(async () => {
-            const trimmed = String(apiKey || '').trim();
-            if (!trimmed) {
-                await this.storage.del('secrets', `apikey:${profileId}`);
-            } else {
-                await this.storage.set('secrets', `apikey:${profileId}`, trimmed);
-            }
+            await this._writeKey(profileId, apiKey);
             this._notify();
         });
     }

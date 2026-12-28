@@ -1,3 +1,4 @@
+import { createDrafts } from './drafts.js';
 // 页签 6：待审队列（红绿 Diff）、全库体检（wiki_lint + rp_lint + 小白X 冲突单）、版本时光机（<50ms 回滚）与 Obsidian .zip / 脱敏配置互通
 
 import { buildLegacyConflictChecklist, detectLegacyXiaoBaiXData } from '../migrate/cold-start.js';
@@ -144,11 +145,14 @@ export function createReviewHistoryTab(app) {
     let lastLintMeta = { vaultId: null, commitId: null, checkedAt: 0 };
     let dismissedIssueKeys = new Set();
     let lastExportArtifact = null; // { filename, blob, url, byteLength, fileCount, wikiCount, rawCount }
+    const drafts = createDrafts();
     let conflictState = { vaultId: null, byReviewId: new Map() };
 
     const issueKey = (iss) => `${iss?.severity || ''}|${iss?.code || ''}|${iss?.page_id || ''}|${String(iss?.detail || '').slice(0, 60)}`;
 
+    let generation = 0;
     return async function renderReviewHistory(container) {
+        const seq = ++generation;
         const settings = app.settingsStore.get();
         const revPolicy = settings.review.policy;
         const flags = settings.review.riskFlags;
@@ -169,6 +173,7 @@ export function createReviewHistoryTab(app) {
         }
 
         // 切换聊天记忆库后自动清空旧聊天的体检报告、忽略列表与冲突提示
+        if (seq !== generation) return;
         const curVaultId = head?.vaultId || app.vcs?.activeVaultId || null;
         if (lastLintMeta.vaultId && curVaultId && lastLintMeta.vaultId !== curVaultId) {
             lastLintReport = null;
@@ -249,6 +254,9 @@ export function createReviewHistoryTab(app) {
         const sortedReviews = [...qState.reviews].sort((a, b) => Number(a.floorRange?.[0] ?? 0) - Number(b.floorRange?.[0] ?? 0));
         const vault = app.vcs?.activeVaultId;
         const localReviews = sortedReviews.filter(r => vault && r.vaultId === vault);
+        const overlaps = rev => sortedReviews.some(other => other !== rev &&
+            other.floorRange?.[0] <= rev.floorRange?.[1] && other.floorRange?.[1] >= rev.floorRange?.[0]);
+        const covered = rev => rev.floorRange?.[0] <= (head?.compiledThrough || 0);
         let scrollToReviewId = '';
         if (localReviews.length > 1) {
             const btn = document.createElement('button');
@@ -262,6 +270,10 @@ export function createReviewHistoryTab(app) {
                 if (revSec.querySelector('.wc-diff-pick:not(:checked)') ||
                     [...revSec.querySelectorAll('.wc-diff-edit')].some(e => e.value !== e.defaultValue)) {
                     showToast('请先逐批合入或撤销已勾选/微调的修改'); return;
+                }
+                if (localReviews.some(r => overlaps(r) || covered(r))) {
+                    showToast('有区间重叠或已编译的批次，请逐批检查后合入', 'warn');
+                    return;
                 }
                 if (!window.confirm('按楼层顺序审批当前库的 ' + localReviews.length + ' 个完整批次？遇冲突保留该批及后续批次，不强制覆盖。')) return;
                 btn.disabled = true;
@@ -322,6 +334,8 @@ export function createReviewHistoryTab(app) {
 
             // 懒渲染：Diff 与全文编辑框只在用户展开这一条待审或点击定位冲突文件时才生成 DOM。
             // 以前一次性渲染全部待审的全部文件全文，囤十几条就能把手机页面拖死。
+            const draftKey = (path, type) => JSON.stringify([curVaultId, rev.id, path, type]);
+            const edits = [];
             let diffsRendered = false;
             const expandBtn = box.querySelector('[data-expand-diffs]');
             const ensureDiffsExpanded = () => {
@@ -342,6 +356,11 @@ export function createReviewHistoryTab(app) {
                             <textarea class="wc-textarea wc-textarea-mono wc-diff-edit" data-rel="${esc(d.relPath)}" hidden style="min-height:130px;">${esc(d.after)}</textarea>
                         </div>
                     `).join('');
+                    for (const field of list.querySelectorAll('.wc-diff-edit, .wc-diff-pick')) {
+                        const edit = drafts.bind(field, draftKey(field.dataset.rel, field.type));
+                        edits.push(edit);
+                        if (edit.restored) field.hidden = false;
+                    }
                     list.querySelectorAll('[data-toggle-edit]').forEach((btn) => {
                         btn.addEventListener('click', () => {
                             const idx = Number(btn.dataset.toggleEdit);
@@ -354,6 +373,9 @@ export function createReviewHistoryTab(app) {
                 if (expandBtn) expandBtn.textContent = '收起文件变更';
                 return list;
             };
+
+            if ([...availablePaths].some(path => drafts.has(draftKey(path, 'textarea')) ||
+                drafts.has(draftKey(path, 'checkbox')))) ensureDiffsExpanded();
 
             const mountConflictCard = (conflictEntry) => {
                 box.querySelector('.wc-conflict-card')?.remove();
@@ -404,6 +426,8 @@ export function createReviewHistoryTab(app) {
                     showToast('当前处于加载保护态，暂不可审批');
                     return;
                 }
+                if (covered(rev) &&
+                    !window.confirm('该区间已有编译结果，继续可能重新加入先前排除的内容。确认合入？')) return;
                 // 未展开 Diff 时传 null = 整批按三方合并合入；展开后才按勾选/微调合入
                 const checks = box.querySelectorAll('.wc-diff-pick');
                 let approvedMap = null;
@@ -427,6 +451,7 @@ export function createReviewHistoryTab(app) {
                     showToast(`批处理冲突，已在卡片顶部展示定位详情`);
                     return;
                 }
+                edits.forEach(edit => edit.clear());
                 conflictState.byReviewId.delete(rev.id);
                 app.syncStatus();
                 showToast(`已合入待审批次 ${rev.batchId}`);
@@ -439,6 +464,7 @@ export function createReviewHistoryTab(app) {
                     return;
                 }
                 await app.jobQueue.rejectReview(rev.id);
+                edits.forEach(edit => edit.clear());
                 conflictState.byReviewId.delete(rev.id);
                 app.syncStatus();
                 showToast(`已驳回 ${rev.batchId}`);
@@ -699,7 +725,7 @@ export function createReviewHistoryTab(app) {
 
         histSec.querySelectorAll('[data-del-commit]').forEach((b) => {
             b.addEventListener('click', async () => {
-                if (app.jobQueue.getState().isRunning || app.vcs.isWriting()) {
+                if (app.jobQueue.isRunning || app.vcs.isWriting()) {
                     showToast('编译或写入任务进行中，请暂停或完成后再删除备份', 'warn');
                     return;
                 }
@@ -728,7 +754,7 @@ export function createReviewHistoryTab(app) {
         `;
         histSec.appendChild(cleanBtn);
         cleanBtn.querySelector('#wc-clean-backups').addEventListener('click', async () => {
-            if (app.jobQueue.getState().isRunning || app.vcs.isWriting()) {
+            if (app.jobQueue.isRunning || app.vcs.isWriting()) {
                 showToast('编译或写入任务进行中，请暂停或完成后再清理备份与存储块', 'warn');
                 return;
             }
@@ -751,7 +777,7 @@ export function createReviewHistoryTab(app) {
             }
         });
         cleanBtn.querySelector('#wc-gc-blobs').addEventListener('click', async () => {
-            if (app.jobQueue.getState().isRunning || app.vcs.isWriting()) {
+            if (app.jobQueue.isRunning || app.vcs.isWriting()) {
                 showToast('编译或写入任务进行中，请暂停或完成后再执行 GC', 'warn');
                 return;
             }
@@ -774,11 +800,17 @@ export function createReviewHistoryTab(app) {
         });
         histSec.querySelectorAll('[data-rollback]').forEach((b) => {
             b.addEventListener('click', async () => {
-                if (app.jobQueue.getState().isRunning || app.vcs.isWriting()) {
+                if (app.jobQueue.isRunning || app.vcs.isWriting()) {
                     showToast('编译或写入任务进行中，请暂停或完成后再回滚', 'warn');
                     return;
                 }
                 try {
+                    const target = history.find(c => c.commitId === b.dataset.rollback);
+                    if (!target || head.commitId !== app.vcs.activeHeadCommitId) {
+                        showToast('版本已变化，请刷新后再回滚', 'warn');
+                        return;
+                    }
+                    if (!window.confirm(`回滚到 F${target.compiledThrough || 0}？当前历史中较新的 ${history.indexOf(target)} 笔提交将不再显示，相关隐藏楼层将恢复。`)) return;
                     const res = await app.vcs.checkoutCommit(b.dataset.rollback);
                     await app.persistMetadataPointer(app.vcs.buildMetadataPointer(res.commit));
                     const unhideRes = await app.jobQueue.unhideAfterRollback(res.commit);

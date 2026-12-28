@@ -1,6 +1,6 @@
 // OpenAI 兼容 API 客户端：直连、/models 拉取、连通测试、酒馆代理/Profile 复用、超时重试与可选 Embedding
 
-import { chatPolicy, nowMs, runChatAttempts, withRequestDeadline } from './request-lifecycle.js';
+import { isPermanentRequestError, chatPolicy, nowMs, runChatAttempts, withRequestDeadline } from './request-lifecycle.js';
 import { getPromptMetadata } from './st-preset-bridge.js';
 import {
     detectDecisionsVendor,
@@ -109,23 +109,18 @@ async function dispatchHttp({ url, method = 'GET', headers = {}, body = undefine
     return { status: res.status, text, json };
 }
 
-export async function fetchModels({ baseUrl, apiKey = '', useStProxy = false, timeoutMs = 20000, fetchImpl = fetchAtRequestTime }) {
+async function requestModelList(url, { apiKey, useStProxy, timeoutMs, signal, fetchImpl }) {
+    const headers = { Accept: 'application/json' };
+    if (apiKey) headers.Authorization = 'Bearer ' + apiKey;
+    const { json } = await dispatchHttp({ url, headers, useStProxy, timeoutMs, signal, fetchImpl });
+    if (hasModelError(json)) throw new Error('接口返回模型列表错误，请检查鉴权和地址');
+    return Array.isArray(json?.data) ? json.data : (Array.isArray(json?.models) ? json.models : []);
+}
+
+export async function fetchModels({ baseUrl, timeoutMs = 20000, ...options }) {
     const base = normalizeBaseUrl(baseUrl);
     if (!base) throw new Error('请先填写 API Base URL');
-
-    const headers = { Accept: 'application/json' };
-    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-
-    const { json } = await dispatchHttp({
-        url: `${base}/models`,
-        method: 'GET',
-        headers,
-        useStProxy,
-        timeoutMs,
-        fetchImpl
-    });
-
-    const list = Array.isArray(json?.data) ? json.data : (Array.isArray(json?.models) ? json.models : []);
+    const list = await requestModelList(base + '/models', { ...options, timeoutMs });
     const ids = list
         .map((item) => (typeof item === 'string' ? item : item?.id || item?.name))
         .filter(Boolean)
@@ -178,7 +173,10 @@ function checkCompletionEnvelope(text, response) {
         if (isInputContextLimitError({ code: response?.error?.code, message: response?.error?.message })) {
             throw Object.assign(new Error('接口返回输入上下文超限'), { code: 'context_length_exceeded' });
         }
-        throw Object.assign(new Error('接口返回上游错误信封'), { code: 'INVALID_MODEL_JSON' });
+        const { code, type, status } = response.error ?? {};
+        const permanent = [code, type, status, response.status, response.code, response.type,
+            response.message, response.error?.message].some(isPermanentRequestError);
+        throw Object.assign(new Error('接口返回上游错误信封'), { code: 'INVALID_MODEL_JSON', permanent });
     }
 }
 
@@ -327,6 +325,7 @@ export async function chatCompletionTurn({
     minMaxTokens = 512,
     taskType,
     checkReplyJson = false,
+    onRetry,
     presetApplied,
     presetEntryCount
 }) {
@@ -346,7 +345,7 @@ export async function chatCompletionTurn({
     };
     if (host) {
         const turn = await runChatAttempts({
-            meta, policy, signal, apiKey, checkReplyJson,
+            meta, policy, signal, apiKey, checkReplyJson, onRetry,
             send: trace => withRequestDeadline(policy.timeoutMs, signal, attemptSignal =>
                 sendHostCompletion(stContext || globalThis.window?.SillyTavern?.getContext?.(),
                     profile, messages, trace, attemptSignal))
@@ -361,7 +360,7 @@ export async function chatCompletionTurn({
     const headers = { 'Content-Type': 'application/json' };
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
     return runChatAttempts({
-        meta, policy, signal, apiKey, checkReplyJson,
+        meta, policy, signal, apiKey, checkReplyJson, onRetry,
         payload: buildChatPayload({ profile, minMaxTokens, messages, responseFormatJson, tools, toolChoice }),
         send: async (trace, payload) => {
             const response = await dispatchHttp({
@@ -382,126 +381,59 @@ export async function chatCompletion(options) {
     return turn.content;
 }
 
-export async function testEmbeddingConnection({ baseUrl, apiKey = '', model, useStProxy = false, timeoutMs = 25000, fetchImpl = fetchAtRequestTime }) {
-    const base = normalizeBaseUrl(baseUrl);
-    if (!base) throw new Error('请先填写 API Base URL');
+// 连通测试、单条与批量请求共用发送和索引还原。兼容只接受字符串的网关。
+async function requestEmbeddings({ profile, apiKey, input, useStProxy, timeoutMs, signal, fetchImpl }) {
+    const batch = Array.isArray(input);
+    const vectors = Array(batch ? input.length : 1).fill(null);
+    const base = normalizeBaseUrl(profile?.baseUrl);
+    if (!base || !profile?.model) return { vectors };
+    const headers = { 'Content-Type': 'application/json' };
+    if (apiKey) headers.Authorization = 'Bearer ' + apiKey;
+    const { json } = await dispatchHttp({
+        url: base + '/embeddings', method: 'POST', headers, body: { model: profile.model, input },
+        useStProxy, signal, fetchImpl,
+        timeoutMs: timeoutMs > 0 ? timeoutMs : Number(profile.timeoutMs ?? (batch ? 30000 : 20000))
+    });
+    if (hasModelError(json)) throw new Error('向量接口返回错误，请检查鉴权、模型与请求参数');
+    const items = Array.isArray(json?.data) ? json.data : [];
+    for (const [i, item] of items.entries()) {
+        const index = batch && Number.isInteger(item?.index) ? item.index : i;
+        const vector = item?.embedding;
+        if (index >= 0 && index < vectors.length && Array.isArray(vector) && vector.length) {
+            vectors[index] = new Float32Array(vector);
+        }
+    }
+    return { vectors, modelUsed: json?.model || profile.model };
+}
+
+export async function testEmbeddingConnection({ baseUrl, model, timeoutMs = 25000, ...options }) {
+    if (!normalizeBaseUrl(baseUrl)) throw new Error('请先填写 API Base URL');
     if (!model) throw new Error('请先选择或填写向量模型 ID');
-
-    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    const headers = { 'Content-Type': 'application/json' };
-    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-
-    const { json } = await dispatchHttp({
-        url: `${base}/embeddings`,
-        method: 'POST',
-        headers,
-        body: {
-            model,
-            input: 'ping'
-        },
-        useStProxy,
-        timeoutMs,
-        fetchImpl
+    const start = nowMs();
+    const { vectors, modelUsed } = await requestEmbeddings({
+        ...options, profile: { baseUrl, model }, input: 'ping', timeoutMs
     });
-
-    const latencyMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
-    const vec = json?.data?.[0]?.embedding;
-    if (!Array.isArray(vec) || vec.length === 0) {
-        throw new Error('接口已返回 200，但未在 data[0].embedding 中找到合法向量数组');
-    }
-
-    return {
-        ok: true,
-        latencyMs,
-        dim: vec.length,
-        modelUsed: json?.model || model
-    };
+    if (!vectors[0]) throw new Error('接口已返回 200，但未在 data[0].embedding 中找到合法向量数组');
+    return { ok: true, latencyMs: Math.round(nowMs() - start), dim: vectors[0].length, modelUsed };
 }
 
-export async function createEmbedding({
-    profile,
-    apiKey = '',
-    input,
-    useStProxy = false,
-    timeoutMs = 0,
-    signal = null,
-    fetchImpl = fetchAtRequestTime
-}) {
-    const base = normalizeBaseUrl(profile?.baseUrl);
-    if (!base || !profile?.model) return null;
-
-    const headers = { 'Content-Type': 'application/json' };
-    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-
-    const { json } = await dispatchHttp({
-        url: `${base}/embeddings`,
-        method: 'POST',
-        headers,
-        body: { model: profile.model, input },
-        useStProxy,
-        timeoutMs: timeoutMs > 0 ? timeoutMs : Number(profile.timeoutMs ?? 20000),
-        signal,
-        fetchImpl
-    });
-
-    const vec = json?.data?.[0]?.embedding;
-    return Array.isArray(vec) && vec.length > 0 ? new Float32Array(vec) : null;
+export async function createEmbedding(options) {
+    const { vectors } = await requestEmbeddings(options);
+    return vectors[0];
 }
 
-export async function createEmbeddingsBatch({
-    profile,
-    apiKey = '',
-    inputs = [],
-    useStProxy = false,
-    timeoutMs = 0,
-    signal = null,
-    fetchImpl = fetchAtRequestTime
-}) {
-    const list = Array.isArray(inputs) ? inputs.map((x) => String(x || '')) : [];
-    if (list.length === 0) return [];
-    if (list.length === 1) {
-        const single = await createEmbedding({ profile, apiKey, input: list[0], useStProxy, timeoutMs, signal, fetchImpl });
-        return [single];
-    }
-
-    const base = normalizeBaseUrl(profile?.baseUrl);
-    if (!base || !profile?.model) return list.map(() => null);
-
-    const headers = { 'Content-Type': 'application/json' };
-    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-    const effTimeout = timeoutMs > 0 ? timeoutMs : Number(profile.timeoutMs ?? 30000);
-
+export async function createEmbeddingsBatch({ inputs, ...options }) {
+    const list = Array.isArray(inputs) ? inputs.map(x => String(x ?? '')) : [];
+    if (!list.length) return [];
+    if (list.length === 1) return [await createEmbedding({ ...options, input: list[0] })];
+    const timeoutMs = options.timeoutMs > 0 ? options.timeoutMs : Number(options.profile?.timeoutMs ?? 30000);
     try {
-        const { json } = await dispatchHttp({
-            url: `${base}/embeddings`,
-            method: 'POST',
-            headers,
-            body: { model: profile.model, input: list },
-            useStProxy,
-            timeoutMs: effTimeout,
-            signal,
-            fetchImpl
-        });
-        const items = Array.isArray(json?.data) ? json.data : [];
-        const out = new Array(list.length).fill(null);
-        for (let i = 0; i < items.length; i++) {
-            const item = items[i];
-            const idx = typeof item?.index === 'number' ? item.index : i;
-            if (idx >= 0 && idx < out.length && Array.isArray(item?.embedding) && item.embedding.length > 0) {
-                out[idx] = new Float32Array(item.embedding);
-            }
-        }
-        return out;
+        return (await requestEmbeddings({ ...options, timeoutMs, input: list })).vectors;
     } catch (err) {
-        // 部分兼容网关不支持数组 batch input，遇到 400/422 时优雅回退为逐条请求
-        if (err?.status === 400 || err?.status === 422) {
-            const out = [];
-            for (const text of list) {
-                out.push(await createEmbedding({ profile, apiKey, input: text, useStProxy, timeoutMs: effTimeout, signal, fetchImpl }));
-            }
-            return out;
-        }
-        throw err;
+        if (![400, 422].includes(err?.status) || options.signal?.aborted) throw err;
+        const out = [];
+        for (const input of list) out.push(await createEmbedding({ ...options, timeoutMs, input }));
+        return out;
     }
 }
 
@@ -511,6 +443,7 @@ export async function fetchDecisionModels({
     apiKey = '',
     useStProxy = false,
     timeoutMs = 15000,
+    signal = null,
     fetchImpl = fetchAtRequestTime
 } = {}) {
     const raw = String(baseUrl || '').trim().replace(/\/+$/, '');
@@ -528,22 +461,10 @@ export async function fetchDecisionModels({
         modelsUrl = /\/v1$/i.test(origin) ? `${origin}/models` : `${origin}/v1/models`;
     }
 
-    const headers = { Accept: 'application/json' };
-    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-
-    const { json } = await dispatchHttp({
-        url: modelsUrl,
-        method: 'GET',
-        headers,
-        useStProxy,
-        timeoutMs,
-        fetchImpl
-    });
-
-    const rawList = Array.isArray(json?.data) ? json.data : (Array.isArray(json?.models) ? json.models : []);
+    const rawList = await requestModelList(modelsUrl, { apiKey, useStProxy, timeoutMs, signal, fetchImpl });
     const mapped = rawList
         .map((m) => {
-            const id = String(m?.id || m?.name || '').trim();
+            const id = String(typeof m === 'string' ? m : m?.id || m?.name || '').trim();
             if (!id) return null;
             const outMods = Array.isArray(m?.architecture?.output_modalities) ? m.architecture.output_modalities : [];
             const isDecisionMod = outMods.includes('decisions') || /decision|decider|jev|kev|clef|d1/i.test(id);
@@ -560,13 +481,12 @@ export async function fetchDecisionModels({
         })
         .filter(Boolean);
 
-    const decisionOnly = mapped.filter((m) => m.isDecisionMod);
-    const finalList = decisionOnly.length > 0 ? decisionOnly : mapped;
-    finalList.sort((a, b) => {
+    // 模型名只作为排序提示，兼容网关返回的自定义别名仍可选择。
+    return mapped.sort((a, b) => {
+        if (a.isDecisionMod !== b.isDecisionMod) return a.isDecisionMod ? -1 : 1;
         if (a.isFree !== b.isFree) return a.isFree ? -1 : 1;
         return a.id.localeCompare(b.id);
     });
-    return finalList;
 }
 
 // 按端点记忆已协商成功的 Decisions 上下文字段名（input / state），避免每次遇到 400/422 都重复探测
@@ -637,7 +557,7 @@ export async function callGeminiDecisions({
         });
     };
 
-    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const t0 = nowMs();
     let json = null;
     try {
         const resp = await sendWithField(preferredField, effTimeout);
@@ -645,7 +565,7 @@ export async function callGeminiDecisions({
         decisionsContextFieldCache.set(cacheKey, preferredField);
     } catch (err) {
         const altField = preferredField === 'state' ? 'input' : 'state';
-        const elapsed = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
+        const elapsed = nowMs() - t0;
         const remain = effTimeout - elapsed;
         if (!signal?.aborted && remain >= 800 && isDecisionsSchemaFieldError(err)) {
             const resp = await sendWithField(altField, remain);
@@ -684,12 +604,13 @@ export async function callGeminiDecisionsBatched({
     if (entries.length === 0) {
         return { answers: {}, usage: null, vendor: detectDecisionsVendor(baseUrl, model), batches: 0 };
     }
-    const deadline = (typeof performance !== 'undefined' ? performance.now() : Date.now()) + Math.max(800, Number(timeoutMs || 4500));
+    const deadline = nowMs() + Math.max(800, Number(timeoutMs || 4500));
     const batchCap = Math.max(8, Math.floor(Number(maxQuestionsPerBatch) || 48));
 
     const runChunk = async (chunkEntries, depth) => {
-        const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-        const remainMs = Math.max(800, Math.round(deadline - now));
+        const now = nowMs();
+        const remainMs = Math.round(deadline - now);
+        if (depth && remainMs < 800) throw Object.assign(new Error('决策请求超时'), { code: 'WIKI_REQUEST_TIMEOUT' });
         const chunkQuestions = Object.fromEntries(chunkEntries);
         try {
             return await callGeminiDecisions({
@@ -749,9 +670,10 @@ export async function testGeminiDecisionsConnection({
     model = 'gemini-decision-1',
     useStProxy = false,
     timeoutMs = 15000,
+    signal = null,
     fetchImpl = fetchAtRequestTime
 }) {
-    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const t0 = nowMs();
     const res = await callGeminiDecisions({
         baseUrl,
         apiKey,
@@ -765,9 +687,10 @@ export async function testGeminiDecisionsConnection({
         },
         useStProxy,
         timeoutMs,
+        signal,
         fetchImpl
     });
-    const latencyMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
+    const latencyMs = Math.round(nowMs() - t0);
     const rawPing = res.answers?.ping;
     const prob = Number(typeof rawPing === 'number' ? rawPing : (rawPing?.noul ?? rawPing?.probability ?? rawPing?.yes));
     if (!Number.isFinite(prob)) {

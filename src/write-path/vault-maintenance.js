@@ -54,6 +54,8 @@ export async function runExclusiveVaultTask(queue, initialLabel, { allowNested =
     const isStillSameContext = () => queue._isSameChatAndVault(targetVaultId, targetChatId);
 
     const prevRunning = queue.isRunning;
+    const prevVault = queue.runningVaultId;
+    queue.runningVaultId = targetVaultId;
     const prevAbort = queue._abortController;
     const localAbort = new AbortController();
     queue.isRunning = true;
@@ -70,6 +72,7 @@ export async function runExclusiveVaultTask(queue, initialLabel, { allowNested =
         });
     } finally {
         queue._abortController = prevAbort || null;
+        queue.runningVaultId = prevVault;
         queue.isRunning = allowNested ? prevRunning : false;
         queue.activeTaskLabel = '';
         queue.activeTaskProgress = 0;
@@ -329,7 +332,7 @@ export async function executeArcCompilationPass(queue, { episodesPerArc = null, 
     if (!(await queue.settingsStore.hasConfiguredApi())) {
         throw new Error('整卷归档需要副模型 API，请先在 API 页签配好再结卷');
     }
-    const extractProfile = queue.settingsStore.getProfileForTask('polish') || queue.settingsStore.getProfileForTask('extract');
+    const extractProfile = queue.settingsStore.getProfileForTask('polish');
     const apiKey = await queue.settingsStore.getApiKey(extractProfile?.id);
     const nextFiles = { ...files };
     const report = [];
@@ -853,7 +856,7 @@ async function runPortraitPass(queue, gate, {
         if (!(await queue.settingsStore.hasConfiguredApi())) {
             throw new Error('人物画像综合刷新需要副模型 API，请先在 API 页签配好再运行');
         }
-        profile = queue.settingsStore.getProfileForTask('polish') || queue.settingsStore.getProfileForTask('extract');
+        profile = queue.settingsStore.getProfileForTask('polish');
         apiKey = await queue.settingsStore.getApiKey(profile?.id);
     }
 
@@ -1151,7 +1154,7 @@ async function runPortraitPass(queue, gate, {
                     pendingReport.push(item);
                     pendingDirtyPaths.add(rp);
                     queue.activeTaskProgress = Math.round((completedCount / targetPaths.length) * 100);
-                    queue._pushLog(`[画像综合] ${res.title} 已刷新（${res.updatedSections.join('/')}，未兑现约定 ${res.synth.open_promises.length} 条）`);
+                    queue._pushLog(`[画像综合] ${res.title} 已刷新（${res.updatedSections.join('/') || '基础资料'}，未兑现约定 ${res.synth.open_promises.length} 条）`);
                     emitProgress({
                         phase: 'done',
                         index: idx,
@@ -1254,7 +1257,7 @@ export async function executeTimelineOrganizePass(queue, {
         if (!(await queue.settingsStore.hasConfiguredApi())) {
             throw new Error('时间线梳理需要副模型 API，请先在 API 页签配好再运行');
         }
-        profile = queue.settingsStore.getProfileForTask('polish') || queue.settingsStore.getProfileForTask('extract');
+        profile = queue.settingsStore.getProfileForTask('polish');
         apiKey = await queue.settingsStore.getApiKey(profile?.id);
     }
 

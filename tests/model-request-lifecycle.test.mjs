@@ -11,10 +11,24 @@ import { DecisionRouter } from '../src/read-path/decision-router.js';
 import { formatAttemptLabel } from '../src/ui/tab-api.js';
 import {
     chatCompletion, chatCompletionTurn, testConnection, clearRequestDiagnostics,
+    fetchModels, fetchDecisionModels, createEmbeddingsBatch, testEmbeddingConnection, testDecisionsConnection,
     getRecentRequestDiagnostics as recent, formatDiagnosticsForCopy
 } from '../src/write-path/api-client.js';
 
 beforeEach(clearRequestDiagnostics);
+
+test('HTTP 200 鉴权失败不重复发送，暂时性错误仍可恢复', async () => {
+    for (const [type, attempts] of [['auth_error', 1], ['server_error', 2]]) {
+        let calls = 0;
+        const request = chatCompletion({
+            profile: { ...profile, retries: 2 }, messages,
+            fetchImpl: async () => Response.json(++calls === 1 ? { error: { type } } : completion('ok'))
+        });
+        if (attempts === 1) await assert.rejects(request, { code: 'INVALID_MODEL_JSON' });
+        else assert.equal(await request, 'ok');
+        assert.equal(calls, attempts);
+    }
+});
 
 const messages = [{ role: 'user', content: '私密文本' }];
 const profile = { model: 'local', baseUrl: 'https://example.invalid', retries: 0 };
@@ -205,6 +219,7 @@ test('429 退避中止立刻退出，无额外请求或遗留监听器', { timeo
     assert.equal(calls, 1);
     assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
     assert.deepEqual(recent().map(item => [item.httpStatus, item.action]), [[429, 'cancelled']]);
+    assert.match(formatAttemptLabel(recent()[0]), /已取消/);
 });
 
 test('决策通道重用绑定解析；同模型切换宿主 Profile 后不返回旧缓存', async () => {
@@ -269,4 +284,49 @@ test('直连测试保留非 JSON 提醒，HTTP 200 错误信封不再误报成�
     }), { code: 'INVALID_MODEL_JSON' });
     assert.equal(recent()[0].outcome, 'envelope');
     assert.doesNotMatch(formatDiagnosticsForCopy(), /私密文本/);
+});
+
+test('外部 AbortError 允许按预算重试，用户取消仍直接停止', async () => {
+    let calls = 0;
+    const reply = await chatCompletion({
+        profile: { ...profile, retries: 1 }, messages,
+        fetchImpl: async () => {
+            if (!calls++) throw new DOMException('upstream', 'AbortError');
+            return Response.json(completion('ok'));
+        }
+    });
+    assert.equal(reply, 'ok');
+    assert.equal(calls, 2);
+});
+
+test('模型列表、向量和专化决策测试响应取消信号，不发出已取消请求', async () => {
+    let sent = 0;
+    const options = { ...profile, signal: AbortSignal.abort(), fetchImpl: async () => { sent++; } };
+    for (const request of [fetchModels, fetchDecisionModels, testEmbeddingConnection, testDecisionsConnection]) {
+        await assert.rejects(request(options), { name: 'AbortError' });
+    }
+    assert.equal(sent, 0);
+});
+
+test('向量测试与批量请求共用协议，按索引复位，数组不受支持时回退单条', async () => {
+    const inputs = ['甲', '乙'];
+    const fetchImpl = async (_, init) => {
+        const { input } = JSON.parse(init.body);
+        if (Array.isArray(input)) return new Response('', { status: 422 });
+        return Response.json({ data: [{ embedding: [input.length, inputs.indexOf(input)] }] });
+    };
+    assert.equal((await testEmbeddingConnection({ ...profile, fetchImpl })).dim, 2);
+    const fallback = await createEmbeddingsBatch({ profile, inputs, fetchImpl });
+    assert.deepEqual(fallback.map(v => [...v]), [[1, 0], [1, 1]]);
+    const ordered = await createEmbeddingsBatch({ profile, inputs, fetchImpl: async () =>
+        Response.json({ data: [{ index: 1, embedding: [2] }, { index: 0, embedding: [1] }] }) });
+    assert.deepEqual(ordered.map(v => [...v]), [[1], [2]]);
+});
+
+test('决策列表不因模型别名缺少关键词而隐藏可选项', async () => {
+    const models = await fetchDecisionModels({
+        baseUrl: profile.baseUrl,
+        fetchImpl: async () => Response.json({ models: ['my-alias', { id: 'decision-test' }] })
+    });
+    assert.deepEqual(models.map(m => m.id), ['decision-test', 'my-alias']);
 });

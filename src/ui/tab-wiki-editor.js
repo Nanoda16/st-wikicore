@@ -1,3 +1,5 @@
+import { diffFileSnapshots } from '../write-path/file-diffs.js';
+import { createDrafts } from './drafts.js';
 // 页签 2：Wiki 知识库编辑器（分类筛选、WASM 混合检索分数、卡片表单/源码双模编辑、双链跳转、原楼层浮窗、小节/整页锁、重命名与合并）
 
 import {
@@ -162,8 +164,21 @@ function renderPreviewHtml(markdown) {
     return out.join('\n') || '<p class="wc-muted">暂无正文内容</p>';
 }
 
+export function mergeManualEdit(original, edited, latest) {
+    const result = { ...latest };
+    for (const { relPath, status } of diffFileSnapshots(original, edited)) {
+        if (latest[relPath] !== original[relPath] && latest[relPath] !== edited[relPath]) {
+            throw new Error('文件已有更新，请核对后再保存：' + relPath);
+        }
+        if (status === 'removed') delete result[relPath];
+        else result[relPath] = edited[relPath];
+    }
+    return result;
+}
+
 export function createWikiEditorTab(app) {
     let activeCategory = 'entities';
+    let displayedVault;
     let searchQuery = '';
     let selectedRelPath = '';
     let editorMode = 'card'; // 'card' | 'source' | 'preview'
@@ -242,6 +257,8 @@ export function createWikiEditorTab(app) {
         if (synthBtn) synthBtn.disabled = Boolean(st?.running);
         if (!slot) return;
         const html = buildProfileStatusHtml(vaultId);
+        if (slot.dataset.rendered === html) return;
+        slot.dataset.rendered = html;
         slot.innerHTML = html;
         slot.hidden = !html;
         slot.querySelector('[data-wiki-profile-stop]')?.addEventListener('click', () => {
@@ -390,6 +407,7 @@ export function createWikiEditorTab(app) {
     }
 
     function openItemDetailModal({
+        saveManualEdit, selectedRelPath,
         container,
         files,
         parsed,
@@ -456,7 +474,7 @@ export function createWikiEditorTab(app) {
             bullets[idx] = preservedCite && !/cite:/i.test(edited) ? `${edited}${preservedCite}` : edited;
             sec.content = formatSectionBullets(bullets);
             const nextFiles = { ...files, [selectedRelPath]: serializePageMarkdown(parsed) };
-            await saveManualEdit(nextFiles, `修改条目：${fm.title}##${sec.heading}`);
+            if (!await saveManualEdit(nextFiles, `修改条目：${fm.title}##${sec.heading}`)) return;
             itemDialog.close();
             showToast('条目已更新', 'ok');
             onDone();
@@ -473,7 +491,7 @@ export function createWikiEditorTab(app) {
                 nfItems.push(`[${label.trim()}] ${moved}`);
                 nfSec.content = formatSectionBullets(nfItems);
                 const nextFiles = { ...files, [selectedRelPath]: serializePageMarkdown(parsed) };
-                await saveManualEdit(nextFiles, `移入非事实区：${fm.title}`);
+                if (!await saveManualEdit(nextFiles, `移入非事实区：${fm.title}`)) return;
                 itemDialog.close();
                 showToast('已移入非事实记录区', 'ok');
                 onDone();
@@ -503,7 +521,7 @@ export function createWikiEditorTab(app) {
                     [selectedRelPath]: serializePageMarkdown(parsed),
                     [target.relPath]: serializePageMarkdown(targetPage)
                 };
-                await saveManualEdit(nextFiles, `条目转交：${fm.title} -> ${target.name}`);
+                if (!await saveManualEdit(nextFiles, `条目转交：${fm.title} -> ${target.name}`)) return;
                 itemDialog.close();
                 showToast(`已转交给 ${target.name}`, 'ok');
                 onDone();
@@ -526,7 +544,7 @@ export function createWikiEditorTab(app) {
                     });
                     if (pinRes.changed && pinRes.result?.target) {
                         const target = pinRes.result.target;
-                        await saveManualEdit(nextFiles, `${target.pinned ? '置顶' : '取消置顶'}待办：${fm.title}`);
+                        if (!await saveManualEdit(nextFiles, `${target.pinned ? '置顶' : '取消置顶'}待办：${fm.title}`)) return;
                         itemDialog.close();
                         showToast(target.pinned ? '已置顶，不再自动休眠' : '已取消置顶', 'ok');
                         onDone();
@@ -535,7 +553,7 @@ export function createWikiEditorTab(app) {
                     bullets[idx] = /\[置顶\]/.test(movedLine) ? movedLine.replace(/\[置顶\]\s*/g, '') : `[置顶] ${movedLine}`;
                     sec.content = formatSectionBullets(bullets);
                     nextFiles[selectedRelPath] = serializePageMarkdown(parsed);
-                    await saveManualEdit(nextFiles, `切换待办置顶：${fm.title}`);
+                    if (!await saveManualEdit(nextFiles, `切换待办置顶：${fm.title}`)) return;
                     itemDialog.close();
                     showToast('已更新置顶标记', 'ok');
                     onDone();
@@ -562,7 +580,7 @@ export function createWikiEditorTab(app) {
                     }
                     nextFiles[selectedRelPath] = serializePageMarkdown(parsed);
                 }
-                await saveManualEdit(nextFiles, `${nextStatus === 'expired' ? '标为作废' : '手动核销'}：${fm.title}`);
+                if (!await saveManualEdit(nextFiles, `${nextStatus === 'expired' ? '标为作废' : '手动核销'}：${fm.title}`)) return;
                 itemDialog.close();
                 showToast(toastMsg, 'ok');
                 onDone();
@@ -592,7 +610,7 @@ export function createWikiEditorTab(app) {
             const curFloor = Number(headCommit?.compiledThrough || fm.updated_through || 0);
             revealSecretInPage(parsed, { bulletIndex: idx, floor: curFloor });
             const nextFiles = { ...files, [selectedRelPath]: serializePageMarkdown(parsed) };
-            await saveManualEdit(nextFiles, `核销已曝光秘密：${fm.title}`, files);
+            if (!await saveManualEdit(nextFiles, `核销已曝光秘密：${fm.title}`)) return;
             itemDialog.close();
             showToast('秘密已核销并转入已知事实', 'ok');
             onDone();
@@ -602,7 +620,7 @@ export function createWikiEditorTab(app) {
             bullets.splice(idx, 1);
             sec.content = formatSectionBullets(bullets);
             const nextFiles = { ...files, [selectedRelPath]: serializePageMarkdown(parsed) };
-            await saveManualEdit(nextFiles, `删除条目：${fm.title}##${sec.heading}`, files);
+            if (!await saveManualEdit(nextFiles, `删除条目：${fm.title}##${sec.heading}`)) return;
             itemDialog.close();
             showToast('已删除条目');
             onDone();
@@ -611,21 +629,18 @@ export function createWikiEditorTab(app) {
         if (!itemDialog.open) itemDialog.showModal();
     }
 
-    async function saveManualEdit(nextFiles, summary, prevFiles = null) {
-        if (typeof app.commitFilesMutation === 'function') {
+    async function commitEdit(head, baseFiles, nextFiles, summary) {
+        if (app.commitFilesMutation) {
             await app.commitFilesMutation({
-                prevFiles,
-                filesMap: nextFiles,
-                summary,
-                source: 'manual-edit'
+                prevFiles: baseFiles, filesMap: nextFiles, summary, source: 'manual-edit',
+                expectedHeadId: head.commitId, expectedVaultId: head.vaultId
             });
             return;
         }
-        const head = await app.vcs.getHeadCommit();
-        const baseFiles = prevFiles || (head ? await app.vcs.readTreeFiles(head.tree) : {});
         await commitVaultTransaction({
             vcs: app.vcs,
             baseHead: head,
+            onHeadConflict: 'throw',
             baseFiles,
             nextFiles,
             reconcileLedger: {
@@ -651,11 +666,23 @@ export function createWikiEditorTab(app) {
         });
     }
 
+    const drafts = createDrafts();
     let renderSeq = 0;
 
     async function renderWikiEditor(container, payload = null) {
         const mySeq = ++renderSeq;
+        if (displayedVault !== app.vcs.activeVaultId) {
+            displayedVault = app.vcs.activeVaultId;
+            selectedRelPath = searchQuery = '';
+            navHistory.length = 0;
+            checkedPaths.clear();
+            expandedSections.clear();
+            batchMode = false;
+            mobileView = 'list';
+            savedListScrollTop = 0;
+        }
         const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+        const restoreFocus = activeEl && container.contains(activeEl) && activeEl.id;
         const hadSearchFocus = Boolean(activeEl && activeEl.id === 'wc-wiki-search' && container.contains(activeEl));
         const selStart = hadSearchFocus ? activeEl.selectionStart : null;
         const selEnd = hadSearchFocus ? activeEl.selectionEnd : null;
@@ -727,14 +754,15 @@ export function createWikiEditorTab(app) {
         } else if (searchQuery.trim() && main) {
             const sr = main.search(searchQuery.trim(), 30, {});
             listItems = (sr.hits || [])
-                .filter((h) => matchesCategory(h.category))
+                .filter(h => matchesCategory(h.category) && (h.bm25_score > 0 ||
+                    [h.title, h.summary, files[h.rel_path]].some(text => text?.toLowerCase().includes(searchQuery.trim().toLowerCase()))))
                 .map((h) => ({
                     relPath: h.rel_path,
                     pageId: h.page_id,
                     title: h.title,
                     category: h.category,
                     summary: h.summary,
-                    scoreLabel: `BM25 ${h.bm25_score.toFixed(1)}`
+                    scoreLabel: h.bm25_score > 0 ? `BM25 ${h.bm25_score.toFixed(1)}` : '文本匹配'
                 }));
         } else {
             listItems = allWikiPages
@@ -765,14 +793,30 @@ export function createWikiEditorTab(app) {
         const prevItem = curListIdx > 0 ? listItems[curListIdx - 1] : null;
         const nextItem = curListIdx >= 0 && curListIdx + 1 < listItems.length ? listItems[curListIdx + 1] : null;
 
-        container.innerHTML = '';
-
         // 外层包裹：窄屏时按 list / detail 两级切换，彻底消除嵌套滚动与误触切换词条
         const rootWrap = document.createElement('div');
         rootWrap.className = 'wc-wiki-shell';
         rootWrap.dataset.mobileView = (mobileView === 'detail' && selectedRelPath && !batchMode) ? 'detail' : 'list';
 
         const currentVaultId = head?.vaultId || app.vcs.activeVaultId || '';
+        const draftKey = JSON.stringify([currentVaultId, selectedRelPath]);
+        const pagePath = selectedRelPath;
+        // 用渲染时的快照计算改动，只将改动应用到最新版本。
+        async function saveManualEdit(edited, summary) {
+            try {
+                const latest = await app.vcs.getHeadCommit();
+                if (!latest || latest.vaultId !== currentVaultId || app.vcs.activeVaultId !== currentVaultId) {
+                    throw new Error('聊天已切换，未保存修改');
+                }
+                const current = latest.commitId === head.commitId ? files : await app.vcs.readTreeFiles(latest.tree);
+                await commitEdit(latest, current, mergeManualEdit(files, edited, current), summary);
+                return true;
+            } catch (err) {
+                showToast(err.message, 'warn');
+                renderWikiEditor(container);
+                return false;
+            }
+        }
         const profileStatusHtml = buildProfileStatusHtml(currentVaultId);
         const profileRunning = Boolean(currentVaultId && getProfileRunState(currentVaultId)?.running);
 
@@ -781,7 +825,7 @@ export function createWikiEditorTab(app) {
         topBar.className = 'wc-section wc-wiki-topbar';
         topBar.innerHTML = `
             <div class="wc-row">
-                <input class="wc-input wc-grow" type="search" id="wc-wiki-search" placeholder="检索词条 / 别名 / 剧情关键词（直连 wikicore.wasm）" value="${esc(searchQuery)}" />
+                <input class="wc-input wc-grow" type="search" id="wc-wiki-search" placeholder="搜索词条、别名或剧情" value="${esc(searchQuery)}" />
                 <button type="button" class="wc-btn" id="wc-new-page-btn">+ 新建词条</button>
                 <button type="button" class="wc-btn" id="wc-batch-mode-btn" aria-pressed="${batchMode}">${batchMode ? '退出批量' : '批量管理'}</button>
                 <button type="button" class="wc-btn wc-btn-primary" id="wc-synth-profiles-btn" ${profileRunning ? 'disabled' : ''}>刷新过时</button>
@@ -912,7 +956,7 @@ export function createWikiEditorTab(app) {
                 if (!window.confirm(`确定删除所选 ${targets.length} 条吗？（一次提交完成，可在时光机回滚恢复）`)) return;
                 const nextFiles = { ...files };
                 targets.forEach((rp) => { delete nextFiles[rp]; });
-                await saveManualEdit(nextFiles, `批量删除 ${targets.length} 条：${targets.slice(0, 3).join('、')}${targets.length > 3 ? ' 等' : ''}`);
+                if (!await saveManualEdit(nextFiles, `批量删除 ${targets.length} 条：${targets.slice(0, 3).join('、')}${targets.length > 3 ? ' 等' : ''}`)) return;
                 if (targets.includes(selectedRelPath)) selectedRelPath = '';
                 checkedPaths.clear();
                 showToast(`已批量删除 ${targets.length} 条`);
@@ -971,7 +1015,7 @@ export function createWikiEditorTab(app) {
             pane.innerHTML = '<div class="wc-muted">请从左侧选择一个词条，或点击右上角“新建词条”。</div>';
             layout.appendChild(pane);
             rootWrap.appendChild(layout);
-            container.appendChild(rootWrap);
+            container.replaceChildren(rootWrap);
             ensureProfileSubscription(container, currentVaultId);
             updateProfileStatusSlot(container, currentVaultId);
             return;
@@ -1113,8 +1157,8 @@ export function createWikiEditorTab(app) {
             }
             toolbar.querySelector('#wc-page-lock-btn').addEventListener('click', async () => {
                 setPageLocked(parsed, !pageLocked);
-                const nextFiles = { ...files, [selectedRelPath]: serializePageMarkdown(parsed) };
-                await saveManualEdit(nextFiles, `${!pageLocked ? '锁定' : '解锁'}整页：${parsed.frontmatter.title}`);
+                const nextFiles = { ...files, [pagePath]: serializePageMarkdown(parsed) };
+                if (!await saveManualEdit(nextFiles, `${!pageLocked ? '锁定' : '解锁'}整页：${parsed.frontmatter.title}`)) return;
                 showToast(!pageLocked ? '已锁定整页（AI 将跳过任何改写）' : '已解除整页锁定');
                 renderWikiEditor(container);
             });
@@ -1127,8 +1171,8 @@ export function createWikiEditorTab(app) {
             delRawBtn.addEventListener('click', async () => {
                 if (!window.confirm(`确认删除原始存档「${selectedRelPath}」？\n重复切分产生的多余切片可在此清理；已抽取入库的事实不会因此消失。删除是一笔提交，可在时光机回滚。`)) return;
                 const nextFiles = { ...files };
-                delete nextFiles[selectedRelPath];
-                await saveManualEdit(nextFiles, `删除原始存档：${selectedRelPath}`);
+                delete nextFiles[pagePath];
+                if (!await saveManualEdit(nextFiles, `删除原始存档：${selectedRelPath}`)) return;
                 selectedRelPath = '';
                 showToast('已删除原始存档');
                 renderWikiEditor(container);
@@ -1143,7 +1187,7 @@ export function createWikiEditorTab(app) {
             pane.appendChild(rawBox);
             layout.appendChild(pane);
             rootWrap.appendChild(layout);
-            container.appendChild(rootWrap);
+            container.replaceChildren(rootWrap);
             ensureProfileSubscription(container, currentVaultId);
             updateProfileStatusSlot(container, currentVaultId);
             return;
@@ -1211,16 +1255,16 @@ export function createWikiEditorTab(app) {
             aliasBlock.querySelectorAll('[data-del-alias]').forEach((btn) => {
                 btn.addEventListener('click', () => {
                     fm.aliases.splice(Number(btn.dataset.delAlias), 1);
-                    const nextFiles = { ...files, [selectedRelPath]: serializePageMarkdown(parsed) };
-                    saveManualEdit(nextFiles, `删除别名：${fm.title}`).then(() => renderWikiEditor(container));
+                    const nextFiles = { ...files, [pagePath]: serializePageMarkdown(parsed) };
+                    saveManualEdit(nextFiles, `删除别名：${fm.title}`).then(saved => saved && renderWikiEditor(container));
                 });
             });
             aliasBlock.querySelector('#wc-add-alias-btn').addEventListener('click', async () => {
                 const val = aliasBlock.querySelector('#wc-new-alias').value.trim();
                 if (!val) return;
                 if (!fm.aliases.includes(val)) fm.aliases.push(val);
-                const nextFiles = { ...files, [selectedRelPath]: serializePageMarkdown(parsed) };
-                await saveManualEdit(nextFiles, `添加别名 ${val} -> ${fm.title}`);
+                const nextFiles = { ...files, [pagePath]: serializePageMarkdown(parsed) };
+                if (!await saveManualEdit(nextFiles, `添加别名 ${val} -> ${fm.title}`)) return;
                 renderWikiEditor(container);
             });
             pane.appendChild(aliasBlock);
@@ -1310,8 +1354,8 @@ export function createWikiEditorTab(app) {
 
                 secDiv.querySelector('[data-sec-lock]').addEventListener('click', async () => {
                     setSectionLocked(parsed, sec.heading, !sec.locked);
-                    const nextFiles = { ...files, [selectedRelPath]: serializePageMarkdown(parsed) };
-                    await saveManualEdit(nextFiles, `${sec.locked ? '锁定' : '解锁'}小节：${fm.title}##${sec.heading}`);
+                    const nextFiles = { ...files, [pagePath]: serializePageMarkdown(parsed) };
+                    if (!await saveManualEdit(nextFiles, `${sec.locked ? '锁定' : '解锁'}小节：${fm.title}##${sec.heading}`)) return;
                     showToast(sec.locked ? `已锁定小节「${sec.heading}」` : `已解锁小节「${sec.heading}」`);
                     renderWikiEditor(container);
                 });
@@ -1321,8 +1365,8 @@ export function createWikiEditorTab(app) {
                     if (!text || !text.trim()) return;
                     bullets.push(text.trim());
                     sec.content = formatSectionBullets(bullets);
-                    const nextFiles = { ...files, [selectedRelPath]: serializePageMarkdown(parsed) };
-                    await saveManualEdit(nextFiles, `编辑小节：${fm.title}##${sec.heading}`);
+                    const nextFiles = { ...files, [pagePath]: serializePageMarkdown(parsed) };
+                    if (!await saveManualEdit(nextFiles, `编辑小节：${fm.title}##${sec.heading}`)) return;
                     renderWikiEditor(container);
                 });
 
@@ -1336,6 +1380,7 @@ export function createWikiEditorTab(app) {
                 secDiv.querySelectorAll('[data-open-detail]').forEach((row) => {
                     const trigger = () => {
                         openItemDetailModal({
+                            saveManualEdit, selectedRelPath: pagePath,
                             container,
                             files,
                             parsed,
@@ -1359,6 +1404,8 @@ export function createWikiEditorTab(app) {
                 pane.appendChild(secDiv);
             }
 
+            const metaDrafts = [...metaBlock.querySelectorAll('textarea, select')].map(field =>
+                drafts.bind(field, draftKey + field.id));
             const saveBar = document.createElement('div');
             saveBar.className = 'wc-row';
             saveBar.innerHTML = `
@@ -1368,12 +1415,13 @@ export function createWikiEditorTab(app) {
                 <button type="button" class="wc-btn wc-btn-danger" id="wc-delete-page-btn">删除词条</button>
             `;
             saveBar.querySelector('#wc-card-save-meta').addEventListener('click', async () => {
+                if (!metaDrafts.every(d => d.canSave())) return;
                 fm.summary = metaBlock.querySelector('#wc-card-summary').value.replace(/\r?\n+/g, ' ').trim();
                 fm.status = metaBlock.querySelector('#wc-card-status').value;
                 const tierSel = metaBlock.querySelector('#wc-card-tier');
                 if (tierSel) fm.tier = tierSel.value;
-                const nextFiles = { ...files, [selectedRelPath]: serializePageMarkdown(parsed) };
-                await saveManualEdit(nextFiles, `更新词条元数据：${fm.title}`);
+                if (!await saveManualEdit({ ...files, [pagePath]: serializePageMarkdown(parsed) }, `更新词条元数据：${fm.title}`)) return;
+                metaDrafts.forEach(d => d.clear());
                 showToast('已保存并生成快照', 'ok');
                 renderWikiEditor(container);
             });
@@ -1383,10 +1431,10 @@ export function createWikiEditorTab(app) {
                 if (!newTitle || !newTitle.trim() || newTitle.trim() === oldTitle) return;
                 try {
                     const renamed = renameEntityPage(files, {
-                        sourceRelPath: selectedRelPath,
+                        sourceRelPath: pagePath,
                         newTitle: newTitle.trim()
                     });
-                    await saveManualEdit(renamed.nextFiles, `重命名词条：${renamed.oldTitle} → ${renamed.newTitle}`, files);
+                    if (!await saveManualEdit(renamed.nextFiles, `重命名词条：${renamed.oldTitle} → ${renamed.newTitle}`)) return;
                     selectedRelPath = renamed.newRelPath;
                     showToast(`已重命名并修复全库双链`);
                     renderWikiEditor(container);
@@ -1404,10 +1452,10 @@ export function createWikiEditorTab(app) {
                 }
                 try {
                     const merged = mergeEntityPages(files, {
-                        sourceRelPath: selectedRelPath,
+                        sourceRelPath: pagePath,
                         targetRelPath: targetMeta.rel_path
                     });
-                    await saveManualEdit(merged.nextFiles, `合并词条：${merged.srcTitle} → ${merged.dstTitle}`);
+                    if (!await saveManualEdit(merged.nextFiles, `合并词条：${merged.srcTitle} → ${merged.dstTitle}`)) return;
                     if (merged.srcTitle && merged.dstTitle && merged.srcTitle !== merged.dstTitle) {
                         await app.settingsStore.update((d) => {
                             const list = Array.isArray(d.prompts.canonicalAliases) ? d.prompts.canonicalAliases : [];
@@ -1428,8 +1476,8 @@ export function createWikiEditorTab(app) {
             saveBar.querySelector('#wc-delete-page-btn').addEventListener('click', async () => {
                 if (!window.confirm(`确认删除词条「${fm.title}」？（可在时光机回滚恢复）`)) return;
                 const nextFiles = { ...files };
-                delete nextFiles[selectedRelPath];
-                await saveManualEdit(nextFiles, `删除词条：${fm.title}`);
+                delete nextFiles[pagePath];
+                if (!await saveManualEdit(nextFiles, `删除词条：${fm.title}`)) return;
                 selectedRelPath = '';
                 mobileView = 'list';
                 showToast('已删除词条');
@@ -1442,6 +1490,7 @@ export function createWikiEditorTab(app) {
             ta.className = 'wc-textarea wc-textarea-mono';
             ta.style.minHeight = '360px';
             ta.value = rawContent;
+            const sourceDraft = drafts.bind(ta, draftKey + 'source');
 
             const actions = document.createElement('div');
             actions.className = 'wc-row';
@@ -1450,8 +1499,9 @@ export function createWikiEditorTab(app) {
             saveBtn.className = 'wc-btn wc-btn-primary';
             saveBtn.textContent = '保存源码并生成快照';
             saveBtn.addEventListener('click', async () => {
-                const nextFiles = { ...files, [selectedRelPath]: ta.value };
-                await saveManualEdit(nextFiles, `源码编辑：${selectedRelPath}`);
+                if (!sourceDraft.canSave()) return;
+                if (!await saveManualEdit({ ...files, [pagePath]: ta.value }, `源码编辑：${pagePath}`)) return;
+                sourceDraft.clear();
                 showToast('源码已保存');
                 renderWikiEditor(container);
             });
@@ -1503,10 +1553,13 @@ export function createWikiEditorTab(app) {
 
         layout.appendChild(pane);
         rootWrap.appendChild(layout);
-        container.appendChild(rootWrap);
+        container.replaceChildren(rootWrap);
         ensureProfileSubscription(container, currentVaultId);
         updateProfileStatusSlot(container, currentVaultId);
 
+        if (restoreFocus && !hadSearchFocus && document.activeElement === document.body) {
+            container.querySelector('#' + CSS.escape(restoreFocus))?.focus({ preventScroll: true });
+        }
         // 异步重绘完成后再恢复搜索框焦点与光标位置，彻底防止手机端和桌面端输入时频繁失焦
         if (hadSearchFocus) {
             const refreshedSearch = container.querySelector('#wc-wiki-search');

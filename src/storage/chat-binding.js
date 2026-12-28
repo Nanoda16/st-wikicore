@@ -97,7 +97,7 @@ export function createChatBinding({
             }
             // 无指针且 0 楼时暂不抢建空库，等待首条消息与元数据稳定；若已有残缺指针则立即交由保护态处理
             if (!later.chat.length && !hasWikicorePointer(later.meta)) {
-                return report('loading', '等待首条消息及聊天元数据加载完成，暂不建立空库。');
+                return report('loading', '等待首条消息及聊天元数据加载完成，暂不建立空库。', true, 'empty-chat');
             }
             owner = later;
             try {

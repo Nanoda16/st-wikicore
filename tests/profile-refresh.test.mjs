@@ -1,4 +1,16 @@
 import assert from 'node:assert/strict';
+import { parseSynthesisResult, applySynthesisToPage } from '../src/write-path/profile-synthesizer.js';
+
+test('画像仅在模型明确返回空数组时清空旧约定', () => {
+    const old = '# 甲\n\n## 未兑现约定\n- [F5] 归还账簿';
+    for (const open_promises of [undefined, null, '错误', [{}], []]) {
+        const synth = parseSynthesisResult(JSON.stringify({ status: 'alive', open_promises }), 10);
+        const result = applySynthesisToPage(old, synth);
+        const clear = Array.isArray(open_promises) && !open_promises.length;
+        assert.equal(result.markdown.includes('归还账簿'), !clear);
+        assert.equal(result.updatedSections.includes('未兑现约定'), clear);
+    }
+});
 import test from 'node:test';
 
 import {
@@ -536,6 +548,11 @@ test('getBacklogStatus 精准区分阈值未到、慢副模型等待、待审阻
     assert.equal(sSlow.code, 'waiting_slow_api');
     assert.ok(sSlow.waitingSeconds >= 11);
     assert.match(sSlow.reason, /公益站/);
+    queue._activeApiMeta.retry = { status: 429, until: Date.now() + 3000, retry: 1, maxRetries: 2 };
+    assert.match((await queue.getBacklogStatus(msgs)).reason, /接口限流.*秒后重试（1\/2）/);
+    assert.match(queue.getState().activeApiMeta.reason, /接口限流/);
+    queue._activeApiMeta.retry = null;
+    assert.match(queue.getState().activeApiMeta.reason, /公益站/);
     queue._activeApiMeta = null;
 
     // 3. 待审批次阻挡自动编译
@@ -546,7 +563,7 @@ test('getBacklogStatus 精准区分阈值未到、慢副模型等待、待审阻
     queue.reviews = [];
 
     // 4. 达到本轮自动追赶上限
-    queue._lastCatchupLimitReached = { vaultId: 'vault-1', reachedAt: Date.now(), limit: 2 };
+    queue._lastCatchupLimitReached = { vaultId: 'vault-1', compiledThrough: 20 };
     const sCap = await queue.getBacklogStatus(msgs);
     assert.equal(sCap.code, 'catchup_limit_reached');
     assert.equal(sCap.needsCatchup, true);
@@ -618,4 +635,12 @@ test('requestIntervalSec 起始间隔与 maxManualBatch 手动上限均生效', 
     assert.equal(res.report.length, 2);
     assert.equal(starts.length, 2);
     assert.ok(starts[1] - starts[0] >= 65, `期望起始间隔 >=65ms，实际 ${starts[1] - starts[0]}ms`);
+});
+
+test('截断补出的空数组不清空约定，缺失状态不覆盖人物生死', () => {
+    const old = '---\nstatus: dead\n---\n# 甲\n## 未兑现约定\n- 归还账簿';
+    const synth = parseSynthesisResult('{"summary":"甲","open_promises":[');
+    const { markdown } = applySynthesisToPage(old, synth);
+    assert.match(markdown, /归还账簿/);
+    assert.match(markdown, /status: dead/);
 });

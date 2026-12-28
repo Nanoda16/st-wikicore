@@ -387,10 +387,13 @@ export async function bootstrapWikiCoreApp({
             clearTimeout(retryTimer);
             retryTimer = null;
             app.sendStatusBar?.reset();
-            const res = await binding.request();
+            agentTab.stop();
+            const loading = binding.request();
+            if (['runner', 'wiki', 'agent', 'review', 'injection'].includes(app.workspace?.activeTab)) app.workspace.refreshActiveTab();
+            const res = await loading;
             if (myGen !== chatBindGen) return {status:'stale-superseded'};
             const msgs = getMessages();
-            if (res.status === 'loading' && retryCount++ < 5) {
+            if (res.status === 'loading' && res.code !== 'empty-chat' && retryCount++ < 5) {
                 retryTimer = setTimeout(() => app.handleChatChanged({retry:true}).catch(console.error), 750);
             }
             needsColdStart = res.status === 'needs-cold-start';
@@ -446,6 +449,7 @@ export async function bootstrapWikiCoreApp({
     };
 
     // 4. 挂载原生 <dialog> 工作台与 6 大功能页签
+    const agentTab = createAgentTab(app);
     const workspace = new WorkspaceDialog({
         settingsStore,
         tabRenderers: {
@@ -455,7 +459,7 @@ export async function bootstrapWikiCoreApp({
             prompts: createPromptsTab(app),
             injection: guardVaultTab(app, createInjectionTab(app), { mode: 'banner' }),
             review: guardVaultTab(app, createReviewHistoryTab(app), { mode: 'banner' }),
-            agent: guardVaultTab(app, createAgentTab(app), { mode: 'block' }),
+            agent: guardVaultTab(app, agentTab, { mode: 'block' }),
             guide: createGuideTab(app)
         }
     });
@@ -504,6 +508,7 @@ export async function bootstrapWikiCoreApp({
             }
             return;
         }
+        if (ev?.type === 'failed' && !ev.otherBusy) showToast('编译未完成，请查看概览调度中的失败原因', 'danger');
         scheduleUiRefresh();
     });
     vcs.subscribe(() => {

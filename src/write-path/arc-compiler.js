@@ -167,7 +167,7 @@ stage: 'arc'
 
 // 清洗归档模型回文：去 <think|thinking|thought> 推理段与 ``` 围栏，取正文。
 export function cleanArcText(rawText) {
-    const stripped = stripReasoningTags(rawText);
+    const stripped = stripReasoningTags(rawText, { includeExtended: true });
     return unwrapCodeFence(stripped, { allowMarkdown: true });
 }
 

@@ -5,6 +5,7 @@ export function formatHeaderLoadBadge(status) {
     if (!status.blocked) return '';
     if (status.status === 'recovery-required') return '待恢复';
     if (status.status === 'save-failed') return '指针未确认';
+    if (status.code === 'empty-chat') return '等待首条消息';
     if (status.status === 'loading') return '加载保护中';
     return '未绑定';
 }
@@ -61,7 +62,11 @@ function createRecoveryCard(app, status, { mode = 'block' } = {}) {
     const detail = document.createElement('p');
     detail.className = 'wc-muted';
 
-    if (status?.status === 'recovery-required') {
+    if (status?.code === 'empty-chat') {
+        title.textContent = '这是一个新聊天';
+        lead.textContent = '发送第一条消息后，WikiCore 会重新检查聊天并准备记忆库。';
+        detail.textContent = '现在可以先设置接口和提示约束。';
+    } else if (status?.status === 'recovery-required') {
         title.textContent = '记忆库未能完整载入，已进入保护模式';
         lead.textContent = '你的本地记忆数据通常仍在，系统已原样保留当前聊天指针，不会覆盖或新建空库。';
         detail.textContent = status.message || '请先尝试重新读取当前聊天；若仍失败，可前往备份与恢复或展开本地库诊断。';
@@ -83,7 +88,7 @@ function createRecoveryCard(app, status, { mode = 'block' } = {}) {
     const retryBtn = document.createElement('button');
     retryBtn.type = 'button';
     retryBtn.className = 'wc-btn wc-btn-primary wc-btn-sm';
-    retryBtn.textContent = '重新读取当前聊天';
+    retryBtn.textContent = status?.status === 'save-failed' ? '重试保存指针' : '重新读取当前聊天';
 
     const backupBtn = document.createElement('button');
     backupBtn.type = 'button';
@@ -146,9 +151,15 @@ function createRecoveryCard(app, status, { mode = 'block' } = {}) {
 export function guardVaultTab(app, renderer, options = {}) {
     const mode = options?.mode === 'banner' ? 'banner' : 'block';
     let liveMount = null;
+    let mountedVault;
 
     const guarded = (panel, payload) => {
         const status = app.getChatLoadStatus?.();
+        const vault = app.vcs?.activeVaultId;
+        if (!status?.blocked && liveMount && mountedVault === vault && liveMount.parentNode === panel && panel.childElementCount === 1) {
+            return renderer(liveMount, payload);
+        }
+        mountedVault = vault;
         if (status?.blocked) {
             const card = createRecoveryCard(app, status, { mode });
             if (mode === 'block') {

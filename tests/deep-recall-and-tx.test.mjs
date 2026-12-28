@@ -1471,3 +1471,9 @@ test('统一事务提交器：活跃库已切换到另一 vaultId 时拒绝提�
 });
 
 
+
+test('模型输出统一忽略扩展思考与尾逗号，保留字符串里的标点', () => {
+    const raw = '<think_nya>{draft}</think_nya>{"items":[{"text":"原文,} 和 ,]",},],}';
+    assert.deepEqual(parseJsonObjectFromLlm(raw), { items: [{ text: '原文,} 和 ,]' }] });
+    assert.equal(parseJsonObjectFromLlm('{"items":[,]}'), null);
+});

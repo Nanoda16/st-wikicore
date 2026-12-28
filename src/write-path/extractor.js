@@ -4,7 +4,7 @@ import { DEFAULT_PROMPTS, DEFAULT_STRIP_TAGS, LOCKED_EXTRACTION_SCHEMA, resolveE
 import { hash8 } from '../storage/mini-vcs.js';
 import { createFloorSpace, isCompilableMessage } from '../engine/floors.js';
 import {
-    extractTaggedBlock, getContentRefusalError, hasChangesetStructure, hasModelError, stripReasoningTags, unwrapCodeFence
+    extractTaggedBlock, getContentRefusalError, hasChangesetStructure, hasModelError, stripReasoningTags, tryParseModelJson, unwrapCodeFence
 } from '../engine/llm-output.js';
 import { loadOrBootstrapLedger, normalizeAuditDecisionStatus, selectLoopsForAudit } from '../engine/loop-ledger.js';
 import { parsePageMarkdown, parseSectionBullets, stripWikiCite } from '../engine/markdown-ast.js';
@@ -372,7 +372,7 @@ export function buildExtractionMessages({ rawBatch, batchId, entityIndex, settin
 }
 
 function extractJsonObjectText(rawText) {
-    const clean = unwrapCodeFence(stripReasoningTags(extractTaggedBlock(rawText)));
+    const clean = unwrapCodeFence(stripReasoningTags(extractTaggedBlock(rawText), { includeExtended: true }));
     if (/^[{\["]/.test(clean)) return clean;
     const first = clean.indexOf('{');
     return first < 0 ? clean : clean.slice(first);
@@ -385,18 +385,10 @@ function invalidModelJson(rawText) {
     ), { code: 'INVALID_MODEL_JSON' });
 }
 
-function tryParseJson(text) {
-    try {
-        return JSON.parse(text);
-    } catch {
-        return undefined;
-    }
-}
-
 function checkModelJson(rawText, parsed) {
     const refusal = getContentRefusalError(rawText, parsed);
     if (refusal) throw refusal;
-    return parsed;
+    return { value: parsed, repaired: false };
 }
 
 const CHANGESET_LIST_KEY_SET = new Set([
@@ -410,8 +402,12 @@ const BLOCKED_OR_ERROR_ROOT_KEYS = new Set([
 ]);
 
 /** 只补齐根对象和数组。未闭合的子对象按最后一个完整边界舍弃。 */
-export function repairTruncatedJson(rawText, { allowLossy = true } = {}) {
-    const original = tryParseJson(rawText);
+export function repairTruncatedJson(rawText, options) {
+    return readModelResult(rawText, options).value;
+}
+
+export function readModelResult(rawText, { allowLossy = true } = {}) {
+    const original = tryParseModelJson(rawText);
     if (original !== undefined) return checkModelJson(rawText, original);
     const s = extractJsonObjectText(rawText);
     if (!s) {
@@ -419,7 +415,7 @@ export function repairTruncatedJson(rawText, { allowLossy = true } = {}) {
             code: 'EMPTY_MODEL_RESPONSE'
         });
     }
-    const parsed = tryParseJson(s);
+    const parsed = tryParseModelJson(s);
     if (parsed !== undefined) return checkModelJson(rawText, parsed);
     if (!s.startsWith('{')) throw getContentRefusalError(s) || invalidModelJson(rawText);
 
@@ -435,7 +431,7 @@ export function repairTruncatedJson(rawText, { allowLossy = true } = {}) {
             if (ch === '\\') i++;
             else if (ch === '"') {
                 if (closers.length === 1 && expectingKey) {
-                    rootKey = tryParseJson(s.slice(stringStart, i + 1));
+                    rootKey = tryParseModelJson(s.slice(stringStart, i + 1));
                     hasErrorKey ||= rootKey === 'error';
                     expectingKey = false;
                 }
@@ -452,7 +448,7 @@ export function repairTruncatedJson(rawText, { allowLossy = true } = {}) {
             if (ch !== closers.at(-1)) throw invalidModelJson(rawText);
             closers.pop();
             if (closers.length === 0) {
-                const complete = tryParseJson(s.slice(0, i + 1));
+                const complete = tryParseModelJson(s.slice(0, i + 1));
                 if (complete !== undefined) return checkModelJson(rawText, complete);
                 throw invalidModelJson(rawText);
             }
@@ -471,11 +467,11 @@ export function repairTruncatedJson(rawText, { allowLossy = true } = {}) {
     const openBlockedContainer = Boolean(rootKey && BLOCKED_OR_ERROR_ROOT_KEYS.has(rootKey) && closers.length > 1);
     const canClose = stringStart < 0 && closers.slice(1).every((ch) => ch === ']');
     const openRootArray = closers[1] === ']';
-    const closed = canClose ? tryParseJson(s + closers.reverse().join('')) : undefined;
+    const closed = canClose ? tryParseModelJson(s + closers.reverse().join('')) : undefined;
     const lossyTruncated = closed === undefined;
     const discardedField = lossyTruncated ? rootKey : '';
     const discardedBlockedKey = Boolean(discardedField && BLOCKED_OR_ERROR_ROOT_KEYS.has(discardedField));
-    const repaired = closed ?? (boundary && tryParseJson(s.slice(0, boundary.end) + boundary.suffix));
+    const repaired = closed ?? (boundary && tryParseModelJson(s.slice(0, boundary.end) + boundary.suffix));
     checkModelJson(rawText, repaired);
     const truncatedListKey = CHANGESET_LIST_KEY_SET.has(discardedField)
         ? discardedField
@@ -484,7 +480,7 @@ export function repairTruncatedJson(rawText, { allowLossy = true } = {}) {
     if (!repaired || !Object.keys(repaired).length || hasErrorKey || discardedBlockedKey || openBlockedContainer || truncatedRootKeyName || lostTruncatedList || (lossyTruncated && !allowLossy)) {
         throw invalidModelJson(rawText);
     }
-    return repaired;
+    return { value: repaired, repaired: true };
 }
 
 function hasRequiredEntityOpFields({ entity, op, value, target, event_id }) {
@@ -514,7 +510,7 @@ function hasRequiredEntityOpFields({ entity, op, value, target, event_id }) {
     }
 }
 
-export function parseAndValidateChangeset(rawText, fallbackBatchId = '', { allowLossy = true } = {}) {
+export function parseAndValidateChangeset(rawText, fallbackBatchId = '', { allowLossy = true, ignoredFields } = {}) {
     const obj = typeof rawText === 'string'
         ? repairTruncatedJson(rawText, { allowLossy })
         : rawText;
@@ -709,6 +705,13 @@ export function parseAndValidateChangeset(rawText, fallbackBatchId = '', { allow
     );
     if (lostList || partialLoss || (!hasValidList && !changeset.episode_summary && !changeset.story_time.start && !changeset.story_time.end)) {
         throw invalidModelJson(raw);
+    }
+    // 只有实际存在未消费的非空记录列表时才请用户检查，允许仅含事件或空批次。
+    if (ignoredFields) {
+        for (const [key, value] of Object.entries(obj)) {
+            if (!Object.hasOwn(changeset, key) && Array.isArray(value) &&
+                value.some(item => item && typeof item === 'object')) ignoredFields.add(key);
+        }
     }
     return changeset;
 }

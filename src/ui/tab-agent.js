@@ -1,6 +1,7 @@
 // 页签：Wiki 维护助手（Agent）——完整对话式核查/修正工作台
 // 布局：顶栏 1 行会话与权限控制 + 独立带边框对话消息窗（空态引导 + 气泡流 + 内联工具轨迹 + 实时工作气泡）+ 待确认卡片 + 贴底输入栏
 
+import { createLintAwareToolRunner, formatLintReviewProgress, lintReviewRemaining } from '../agent/lint-review.js';
 import { classifyApiProfile } from '../config/defaults.js';
 import { findOverlappingRawPaths } from '../engine/raw-slice.js';
 import { commitVaultTransaction } from '../write-path/vault-transaction.js';
@@ -430,7 +431,8 @@ function createVaultAgent(app, vaultId) {
                     </div>
                 ` : ''}
 
-                ${(lastHitMaxRounds && !busy) ? `
+                ${session?.lintReview ? `<div class="wc-muted" style="padding:4px">体检核查：${formatLintReviewProgress(session.lintReview)}；待处理或无法核实项仍保留。</div>` : ''}
+                ${((lastHitMaxRounds || lintReviewRemaining(session?.lintReview)) && !busy) ? `
                     <div class="wc-row" style="justify-content:flex-end;margin-bottom:4px;">
                         <button type="button" class="wc-btn wc-btn-sm wc-btn-primary" data-agent="continue-turn">接着继续执行</button>
                     </div>
@@ -654,14 +656,19 @@ function createVaultAgent(app, vaultId) {
                     : (s.protocol === 'fallback' && s.protocolProfileId === activeProfile?.id ? 'fallback' : 'native');
 
                 tools.setPermission(cfg.permission || 'ask');
+                const runTool = createLintAwareToolRunner({
+                    review: s.lintReview, tools, storage: app.storage,
+                    getHead: () => app.vcs.getHeadCommit(), getVaultId: () => app.vcs.activeVaultId,
+                    persistSession: () => persistSession(s)
+                });
                 const turnRes = await runAgentTurn({
                     session: s,
                     userText: text,
                     callModel,
                     tools: {
-                        run(...args) {
+                        run(name, args) {
                             startedTools = true;
-                            return tools.run(...args);
+                            return runTool(name, args);
                         }
                     },
                     maxRounds: Number(cfg.maxRounds ?? 32),
@@ -734,12 +741,13 @@ function createVaultAgent(app, vaultId) {
             if (busy) {
                 paint(container);
                 const input = container.querySelector('[data-agent="input"]');
-                if (input) input.value = promptText;
-                showToast('维护助手正在处理上一条任务，已把体检清单填入输入框');
+                if (input && !payload.lintReview) input.value = promptText;
+                if (payload.lintReview) showToast('维护助手正在处理上一条任务，请结束后重新移交体检清单');
+                else showToast('维护助手正在处理上一条任务，已填入输入框');
                 return;
             }
             const cur = currentSession();
-            if (payload.newSession && cur && cur.messages.length > 0) {
+            if (payload.newSession && cur && (cur.messages.length > 0 || cur.lintReview)) {
                 const s = createAgentSession(payload.title || '体检问题核查');
                 sessions.unshift(s);
                 currentId = s.id;
@@ -747,6 +755,11 @@ function createVaultAgent(app, vaultId) {
             } else if (cur && cur.messages.length === 0 && payload.title) {
                 cur.title = payload.title;
                 await persistSession(cur);
+            }
+            if (payload.lintReview && payload.lintReview.vaultId === vaultId) {
+                const active = currentSession();
+                active.lintReview = payload.lintReview;
+                await persistSession(active);
             }
             const api = paint(container);
             if (payload.autoSend && vaultId === app.vcs.activeVaultId) {

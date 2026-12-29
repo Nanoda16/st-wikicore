@@ -9,6 +9,7 @@ import {
 import { loadOrBootstrapLedger, normalizeAuditDecisionStatus, selectLoopsForAudit } from '../engine/loop-ledger.js';
 import { parsePageMarkdown, parseSectionBullets, stripWikiCite } from '../engine/markdown-ast.js';
 import { composeMessagesWithStPreset } from './st-preset-bridge.js';
+import { normalizeEntityName, normalizeEntityNames } from '../engine/entity-name.js';
 
 export const VALID_REALITIES = new Set([
     'fact',
@@ -355,6 +356,7 @@ export function buildExtractionMessages({ rawBatch, batchId, entityIndex, settin
         '楼层标题中的用户输入和模型回复仅表示消息来源。只按正文识别人物及其身份，不把来源标签当作人物，不猜测尚未揭示的设定。',
         '严格返回单个合法 JSON 对象，不输出解释文字或多余围栏；若前置指令触发思考过程，最终 JSON 必须完整放入 <wikicore_json>...</wikicore_json> 标签内。',
         '字段约束：\n1. set_status 只允许 alive / dead / missing / sealed，禁止写入剧情句子。\n2. 人物的 set_state 中 field 固定选用 状态 / 身体状况 / 所在地 / 目标 / 进度，只记本批结束时仍持续成立的状态，不记一次性瞬时动作。\n3. set_relation 对照实体简表，关系明显深化或改变时更新为本批结束时的真实关系。\n4. 角色定下新承诺发 add_promise，可标 scope 为 immediate、arc 或 long_term；对照【当前未回收伏笔与本批待核查约定】在 loop_audit 中逐项按原 id 表态：仍有效填 keep，有推进填 progressed，已兑现或已揭晓填 resolved，因剧情转向作废失效填 expired；也可通过 resolve_promise 或 foreshadowing_ops 的 resolve / expire 及时核销。\n5. 角色新隐藏的心事或暗中行动发 add_secret；对照实体简表中「当前秘密」，若旧秘密已曝光或坦白发 reveal_secret 转入已知事实；若心事随阶段演变发 evolve_secret，target 填旧秘密关键词，value 填演变后的新秘密；若因和解或境遇改变自行消解无需公开曝光发 retire_secret，target 填旧秘密关键词静默归档。\n6. 对照实体简表中「当前认知」，若旧认知已过时或被新消息修正，发 update_hearsay 替换或 retire_hearsay 移除已失效的旧认知，避免过期判断长期滞留。\n7. 当人物某条明确旧伤痊愈、阵营转变或长期状态被新事实彻底推翻时，可发 supersede_fact 并在 value 填入足以唯一指向该单条旧事实的精准关键词，严禁填宽泛通用词。\n8. 不为无名群体或一次性路人建 new_entities。\n9. 所有 floor 填原文标题中的绝对楼层号，禁止填批内相对序号。',
+        '实体名称字段统一填裸正名或别名（例如 空银子），包括 name、entity、actors、witnesses、active_cast、locations；不要填 Markdown [[双链]]。正文摘要和事实描述可以正常包含双链。',
         '按场景记录可独立核对的人物互动。即使玩家角色缺席，也要把有意义的对话、共同经历和关系转折写成独立事件。共同动作的双方均填 actors，摘要写明双方姓名、动作和结果。只旁观的人填 witnesses。幕摘要中的关键人物互动也需有对应的 events 条目及来源楼层。若楼层正文顶部带有 [外部时间标记：...]，视为该楼剧情时间锚点，优先用于填写 story_time 与事件时间坐标。',
         '非人物实体不止一句摘要：new_entities.summary 只用于索引。首次或再次出现有明确细节时，为每项重要细节单独输出 entity_ops，entity 填正名，category 必须填 location、item、faction 或 lore，field 填简短维度名。静态设定走 op=set_core 写入核心设定，如地点的布局、方位与陈设，物品的外观、材质、数量与用途，势力的成员、层级与规则，设定的条件与限制。动态变化走 op=set_state 写入当前状态，如物品归属变更、损坏或失窃，地点损毁、封锁或搬迁，势力解散、结盟或掌权更替。value 应基于本批原文做客观凝练的要点提取，保留方位、陈设、数量、归属、文献出处和专名，严禁脑补原文未提及的内容。请对照实体简表中该非人物实体已有的核心设定与现状，已有且未变化的要点不重复写入，有新增细节或状态变更时再输出。优先满足本局自定义重点 customRules。不为每一维凑数，不把猜测、梦境或他人传言当事实。先核实该细节确属 entity，场景切换后不沿用上一地点；省略主语时结合紧邻前文核实归属，不能核实时不写。多个同类实体同楼出现时逐项核对，不因共现就混挂。用户括号中的场外设定纠偏不是角色动作，应以纠偏后的世界事实为准。',
         '底层 JSON Schema 契约：',
@@ -529,6 +531,8 @@ export function parseAndValidateChangeset(rawText, fallbackBatchId = '', { allow
     const isValidOptionalScalar = (v) => v === undefined || v === null || typeof v === 'string' || (typeof v === 'number' && Number.isFinite(v));
     const asText = (v) => (typeof v === 'string' ? v.trim() : (typeof v === 'number' && Number.isFinite(v) ? String(v) : ''));
     const toStrArr = (v) => (Array.isArray(v) ? v.map((x) => asText(x)).filter(Boolean) : []);
+    const asName = (v) => normalizeEntityName(asText(v));
+    const toNameArr = (v) => normalizeEntityNames(toStrArr(v));
 
     const events = Array.isArray(obj.events)
         ? obj.events
@@ -550,8 +554,8 @@ export function parseAndValidateChangeset(rawText, fallbackBatchId = '', { allow
                     reality,
                     temporal,
                     story_time: storyTime,
-                    actors: toStrArr(e.actors),
-                    witnesses: toStrArr(e.witnesses),
+                    actors: toNameArr(e.actors),
+                    witnesses: toNameArr(e.witnesses),
                     summary: e.summary.trim(),
                     importance: Math.min(5, Math.max(1, Number(e.importance) || 3))
                 };
@@ -584,12 +588,12 @@ export function parseAndValidateChangeset(rawText, fallbackBatchId = '', { allow
     const entity_ops = Array.isArray(obj.entity_ops)
         ? obj.entity_ops
             .filter((op) => op && typeof op === 'object'
-                && asText(op.entity) && asText(op.op)
+                && asName(op.entity) && asText(op.op)
                 && [op.category, op.field, op.target, op.from, op.scope, op.value, op.event_id, op.eventId].every(isValidOptionalScalar))
             .map((op) => {
                 const rawCategory = asText(op.category).toLowerCase();
                 return {
-                    entity: asText(op.entity),
+                    entity: asName(op.entity),
                     category: VALID_CATEGORIES.has(rawCategory) ? rawCategory : 'character',
                     op: normEntityOp(op.op),
                     field: asText(op.field),
@@ -610,9 +614,9 @@ export function parseAndValidateChangeset(rawText, fallbackBatchId = '', { allow
             .map((ne) => {
                 const rawCategory = asText(ne.category).toLowerCase();
                 return {
-                    name: asText(ne.name),
+                    name: asName(ne.name),
                     category: VALID_CATEGORIES.has(rawCategory) ? rawCategory : 'lore',
-                    aliases: toStrArr(ne.aliases),
+                    aliases: toNameArr(ne.aliases),
                     summary: asText(ne.summary),
                     first_floor: Number(ne.first_floor) || 0
                 };
@@ -663,7 +667,7 @@ export function parseAndValidateChangeset(rawText, fallbackBatchId = '', { allow
         ? obj.conflicts.map((c) => (typeof c === 'string'
             ? { entity: '', floor: 0, detail: c.trim() }
             : {
-                entity: asText(c?.entity),
+                entity: asName(c?.entity),
                 floor: Number(c?.floor) || 0,
                 detail: asText(c?.detail ?? c?.message)
             })).filter((c) => c.detail)
@@ -675,9 +679,9 @@ export function parseAndValidateChangeset(rawText, fallbackBatchId = '', { allow
             start: asText(obj.story_time?.start),
             end: asText(obj.story_time?.end)
         },
-        locations: toStrArr(obj.locations),
+        locations: toNameArr(obj.locations),
         episode_summary: asText(obj.episode_summary),
-        active_cast: toStrArr(obj.active_cast),
+        active_cast: toNameArr(obj.active_cast),
         events,
         entity_ops,
         new_entities,

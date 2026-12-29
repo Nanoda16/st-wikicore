@@ -1,6 +1,7 @@
 // 正名/别名/强制正名映射确定性多模匹配器
 
 import { normalizePageId } from '../engine/vault-manager.js';
+import { normalizeEntityName } from '../engine/entity-name.js';
 
 // 过于泛化的 2 字通用称呼停用词：防止 AI 自动塞进 aliases 的泛称（如「少女」「少年」「老板」）导致无关实体误触发本轮点名
 const GENERIC_ALIAS_STOPWORDS = new Set([
@@ -76,13 +77,25 @@ export class AliasMatcher {
             }
         };
 
+        // 旧坏名仅作为兼容读取回退，不覆盖已存在的裸正名。引用仍使用真实 page_id。
+        const pageIdsByName = new Map();
+        for (const p of pagesList || []) {
+            if (!p || p.category === '_meta') continue;
+            const rawTitle = String(p.title || p.page_id || '').trim();
+            const title = normalizeEntityName(rawTitle);
+            const pageId = p.page_id || normalizePageId(rawTitle);
+            if (!title || !pageId) continue;
+            const key = title.toLowerCase();
+            if (rawTitle === title || !pageIdsByName.has(key)) pageIdsByName.set(key, pageId);
+        }
+
         // 1. 用户强制正名映射表优先
         for (const row of canonicalAliases || []) {
-            const alias = String(row?.alias || '').trim();
-            const canonical = String(row?.canonical || '').trim();
+            const alias = normalizeEntityName(row?.alias);
+            const canonical = normalizeEntityName(row?.canonical);
             if (!alias || !canonical) continue;
             this._canonicalMap.set(alias.toLowerCase(), canonical);
-            const pid = normalizePageId(canonical);
+            const pid = pageIdsByName.get(canonical.toLowerCase()) || normalizePageId(canonical);
             if (alias.length === 1) {
                 addSingleChar(alias, pid, canonical, 2);
                 continue;
@@ -99,9 +112,11 @@ export class AliasMatcher {
         // 2. 全库页面的 title 与 aliases（排除 _meta 枢纽页）
         for (const p of pagesList || []) {
             if (!p || p.category === '_meta') continue;
-            const title = String(p.title || p.page_id || '').trim();
-            const pid = p.page_id || normalizePageId(title);
+            const rawTitle = String(p.title || p.page_id || '').trim();
+            const title = normalizeEntityName(rawTitle);
+            const pid = p.page_id || normalizePageId(rawTitle);
             if (!title || !pid) continue;
+            const titlePriority = rawTitle === title ? 3 : 2.5;
 
             const addTerm = (t, priority) => {
                 const clean = String(t || '').trim();
@@ -119,12 +134,12 @@ export class AliasMatcher {
             };
 
             if (title.length === 1) {
-                addSingleChar(title, pid, title, 3);
+                addSingleChar(title, pid, title, titlePriority);
             } else {
-                addTerm(title, 3);
+                addTerm(title, titlePriority);
             }
             for (const a of p.aliases || []) {
-                const cleanAlias = String(a || '').trim();
+                const cleanAlias = normalizeEntityName(a);
                 if (!cleanAlias || GENERIC_ALIAS_STOPWORDS.has(cleanAlias)) continue;
                 addTerm(cleanAlias, 2);
                 if (!this._canonicalMap.has(cleanAlias.toLowerCase())) {
@@ -139,7 +154,7 @@ export class AliasMatcher {
     }
 
     resolveCanonical(name) {
-        const clean = String(name || '').trim();
+        const clean = normalizeEntityName(name);
         if (!clean) return '';
         return this._canonicalMap.get(clean.toLowerCase()) || clean;
     }

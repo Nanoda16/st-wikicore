@@ -10,6 +10,7 @@ import {
     serializePageMarkdown
 } from '../engine/markdown-ast.js';
 import { normalizePageId } from '../engine/vault-manager.js';
+import { normalizeEntityName } from '../engine/entity-name.js';
 import { commitVaultTransaction } from '../write-path/vault-transaction.js';
 import { esc } from './dom-utils.js';
 
@@ -42,7 +43,7 @@ export function parseAliasesInput(rawAliases) {
     const result = [];
     for (const item of rawList) {
         if (typeof item !== 'string') continue;
-        const cleaned = item.trim().normalize('NFKC');
+        const cleaned = normalizeEntityName(item.trim().normalize('NFKC'));
         if (!cleaned) continue;
         const key = normalizePageId(cleaned);
         if (!key || seen.has(key)) continue;
@@ -82,9 +83,10 @@ function inferCategoryFromPath(relPath) {
     return '';
 }
 
-function normalizeLookupKey(raw) {
-    const s = String(raw ?? '').trim().normalize('NFKC');
-    return s ? normalizePageId(s) : '';
+export function normalizeLookupKey(raw) {
+    const name = normalizeEntityName(String(raw ?? '').trim().normalize('NFKC'));
+    // 路径的末段也可能是历史误写的 [[标题]].md。
+    return name ? normalizeEntityName(normalizePageId(name)) : '';
 }
 
 /**
@@ -182,7 +184,7 @@ export function findConflictingEntity(filesMap, name, aliases = []) {
 /** 校验并规整新建词条字段，供弹窗手动新建与维护助手 create_page 工具共用。 */
 export function validateNewPageInput(args = {}) {
     const category = typeof args?.category === 'string' ? args.category.trim() : '';
-    const title = typeof args?.title === 'string' ? args.title.trim().normalize('NFKC') : '';
+    const title = typeof args?.title === 'string' ? normalizeEntityName(args.title.trim().normalize('NFKC')) : '';
     const summary = typeof args?.summary === 'string' ? args.summary.trim() : '';
     const body = args?.body === undefined || args?.body === null ? '' : args.body;
 

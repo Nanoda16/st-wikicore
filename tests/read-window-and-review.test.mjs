@@ -1024,3 +1024,77 @@ test('recovery-required 保护态 ZIP 导入：取消或切聊零写入，确认
         assert.equal(host.querySelector('[data-recovery-export-note]'), null);
     });
 });
+
+test('真实 WASM 全库体检 + UI 一键移交超过15项，助手核实后复检不再默认勾选，修改对应页后重新出现', async (t) => {
+    const { createLintAwareToolRunner, listLintReview } = await import('../src/agent/lint-review.js');
+    const { WikiAgentTools, runAgentTurn, createAgentSession } = await import('../src/agent/wiki-agent.js');
+    const storage = new MemoryStorageAdapter();
+    const vm = new VaultManager();
+    await vm.init();
+    t.after(() => vm.dispose());
+    const vcs = new MiniVCS(storage, vm);
+    await vcs.initializeNewVault();
+    const seed = await vcs.getActiveFiles();
+    for(let i=1;i<=23;i++) {
+        seed['wiki/lore/体检页'+i+'.md'] = `---\ntitle: 体检页${i}\ncategory: lore\nsummary: 测试页 \n---\n## 摘要\n- 提及尚未建库的 [[体检缺失目标${i}]]\n`;
+    }
+    await vcs.createCommit({filesMap:seed,summary:'体检测试库'});
+    await withFakeDom(async () => {
+        let payload = null;
+        const app = {
+            storage, vcs, vaultManager:vm,
+            settingsStore:{get:()=>createDefaultSettings(),setPath:async()=>{}},
+            getMessages:()=>[],getChatMetadata:()=>({}),
+            workspace:{selectTab:(tab, opts)=>{assert.equal(tab,'agent');payload=opts.payload;}}
+        };
+        const host = new FakeElement('div');
+        const render = createReviewHistoryTab(app);
+        await render(host);
+        await host.querySelector('#wc-run-lint-btn').dispatchClick();
+        const n = host.querySelectorAll('.wc-lint-pick:checked').length;
+        assert.ok(n >= 23, '真实 lint 至少应选出23条断链问题');
+        await host.querySelector('#wc-lint-send-agent').dispatchClick();
+        assert.equal(payload.lintReview.items.length,n);
+        const initial=payload.lintReview.items.find(i=>i.issue.code==='BROKEN_LINK'&&i.id>15);
+        assert.ok(initial,'第15条后的真问题必须进入队列');
+        assert.match(listLintReview(payload.lintReview,{offset:initial.id-1}).text,new RegExp('#'+initial.id+' '));
+        // actual native Agent harness with structured tools and real VaultManager-backed page read
+        const s=createAgentSession('体检');
+        s.lintReview=payload.lintReview;
+        const tools=new WikiAgentTools({
+            getVaultId:()=>vcs.activeVaultId,
+            vaultManager:vm.mainVault,
+            getHeadFiles:()=>vcs.getActiveFiles(),
+            permission:'readonly'
+        });
+        const run=createLintAwareToolRunner({review:s.lintReview, tools, storage,
+            getVaultId:()=>vcs.activeVaultId,getHead:()=>vcs.getHeadCommit(),
+            persistSession:async()=>storage.set('agent_sessions',s.id,s)});
+        const actions=[
+            {name:'list_lint_issues',args:{offset:initial.id-1}},
+            {name:'read_page',args:{page:initial.issue.page_id}},
+            {name:'record_lint_review',args:{id:initial.id,outcome:'no_change',reason:'仅提及非必要独立词条；保留，不虚构关联'}}
+        ];
+        let call=0;
+        await runAgentTurn({session:s,userText:payload.prompt,initialProtocol:'native',tools:{run},
+            callModel:async (_messages,opts)=>{
+                assert.ok(opts.tools.some(t=>t.function.name==='record_lint_review'));
+                return call<actions.length?{toolCalls:[actions[call++]]}:'已核实本项';
+            }});
+        assert.equal(s.lintReview.decisions[initial.id]?.outcome,'no_change');
+        // New render/scan, like returning to the workspace after assistant execution.
+        await host.querySelector('#wc-run-lint-btn').dispatchClick();
+        assert.equal(host.querySelectorAll('.wc-lint-pick:checked').length,n-1);
+        const show=host.querySelector('#wc-show-reviewed');
+        assert.ok(show);
+        await show.dispatchClick();
+        assert.match(host.textContent,/仅提及非必要独立词条/);
+        await host.querySelector('#wc-show-reviewed').dispatchClick();
+        const p=Object.keys(initial.pageHashes)[0];
+        await vcs.createCommit({filesMap:{...seed,[p]:seed[p]+'\n- 新增相关事实\n'},summary:'相关词条更新'});
+        await render(host);
+        await host.querySelector('#wc-run-lint-btn').dispatchClick();
+        assert.equal(host.querySelectorAll('.wc-lint-pick:checked').length,n);
+        assert.equal(host.querySelector('#wc-show-reviewed'),null);
+    });
+});

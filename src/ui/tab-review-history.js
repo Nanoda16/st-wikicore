@@ -1,3 +1,5 @@
+import { createLintReview, getCurrentLintReviews, lintIssueKey, loadLintReviews, removeLintReview } from '../agent/lint-review.js';
+import { extractRawFloorRange } from '../agent/wiki-agent.js';
 import { createDrafts } from './drafts.js';
 // 页签 6：待审队列（红绿 Diff）、全库体检（wiki_lint + rp_lint + 小白X 冲突单）、版本时光机（<50ms 回滚）与 Obsidian .zip / 脱敏配置互通
 
@@ -37,28 +39,29 @@ function renderLineDiff(before, after) {
     return rows.join('') || '<div class="wc-diff-line wc-muted">（仅空白或顺序微调）</div>';
 }
 
-export function buildLintAgentPrompt(issues = [], { maxItems = 15 } = {}) {
+export function buildLintAgentPrompt(issues = [], { paged = false } = {}) {
     const picked = (Array.isArray(issues) ? issues : []).filter(Boolean);
     if (!picked.length) return '';
-    const slice = picked.slice(0, maxItems);
     const lines = [
         '请帮我逐条核查以下全库体检发现的问题，先用工具读取对应词条，必要时查对应楼层原文核实后再按当前权限修改：',
-        '- 孤立词条或零入链：若核实为一次性路人或重复碎片页，直接调用 delete_page 删除；若是有效词条，在相关人物或事件页补上 [[双链]] 引用。',
-        '- 长期未更新或关系滞后：对照后续楼层原文核实最新关系，更新文案时务必同步把末尾的楼层号更新为最新核实楼层。',
+        '- 孤立词条或零入链：若核实确实无用或重复碎片，按权限删除；只有存在事实依据的关联才补双链。合理的孤立词条可核实为无需修改，不要为消除体检提示凭空补链。',
+        '- 双链误写为词条名称不代表它是无用页：先核对实际词条与裸名同名页的事实、来源和别名，再使用百科的重命名/合并入口，未确认时记录待处理；不要仅凭名称删页。',
+        '- 长期未更新或关系滞后：对照后续楼层原文核实最新关系；确有新证据才修改关系或更新时间，关系仍正确可记录无需修改，不要凭空改楼层。',
         '- 断链、死人复活或设定冲突：先查原文确认事实，再修正词条。',
         '',
         '待核查清单：'
     ];
-    slice.forEach((iss, i) => {
+    if (paged) {
+        lines.push(`共 ${picked.length} 项，完整清单已绑定本次会话，请调用 list_lint_issues 分页读取，并逐条使用 record_lint_review 记下真实结论。`);
+        return lines.join('\n');
+    }
+    picked.forEach((iss, i) => {
         const sev = iss.severity || 'WARNING';
         const code = iss.code || 'ISSUE';
         const page = iss.page_id || '未知词条';
         const detail = String(iss.detail || '').trim();
         lines.push(`${i + 1}. [${sev}][${code}] 词条「${page}」：${detail}`);
     });
-    if (picked.length > slice.length) {
-        lines.push(`（以上展示前 ${slice.length} 条，共选中 ${picked.length} 条；处理完这批后请汇总已修改与需保留的条目）`);
-    }
     return lines.join('\n');
 }
 
@@ -148,7 +151,8 @@ export function createReviewHistoryTab(app) {
     const drafts = createDrafts();
     let conflictState = { vaultId: null, byReviewId: new Map() };
 
-    const issueKey = (iss) => `${iss?.severity || ''}|${iss?.code || ''}|${iss?.page_id || ''}|${String(iss?.detail || '').slice(0, 60)}`;
+    const issueKey = lintIssueKey;
+    let showReviewed = false;
 
     let generation = 0;
     return async function renderReviewHistory(container) {
@@ -179,6 +183,7 @@ export function createReviewHistoryTab(app) {
             lastLintReport = null;
             lastLintMeta = { vaultId: null, commitId: null, checkedAt: 0 };
             dismissedIssueKeys = new Set();
+            showReviewed = false;
         }
         if (conflictState.vaultId && curVaultId && conflictState.vaultId !== curVaultId) {
             conflictState = { vaultId: curVaultId, byReviewId: new Map() };
@@ -479,10 +484,26 @@ export function createReviewHistoryTab(app) {
         const lintSec = document.createElement('section');
         lintSec.className = 'wc-section';
         const rawLintIssues = lastLintReport?.issues || [];
-        const lintIssues = rawLintIssues.filter((iss) => !dismissedIssueKeys.has(issueKey(iss)));
-        const visibleErrCount = lintIssues.filter((iss) => iss.severity === 'ERROR').length;
-        const visibleWarnCount = lintIssues.filter((iss) => iss.severity === 'WARNING').length;
-        const visibleInfoCount = lintIssues.filter((iss) => iss.severity === 'INFO').length;
+        const records = lastLintReport && head?.vaultId
+            ? await loadLintReviews(app.storage, head.vaultId) : {};
+        let currentFilesPromise;
+        const reviewed = await getCurrentLintReviews(rawLintIssues, records, {
+            tree: head?.tree || {},
+            readRawRange: async (startFloor, endFloor, { includeRawTags }) => extractRawFloorRange({
+                files: await (currentFilesPromise ||= app.vcs.getActiveFiles()),
+                liveMessages: app.getMessages(), floorOffset: head?.floorOffset || 0,
+                stripTags: app.settingsStore.get()?.prompts?.stripTags,
+                startFloor, endFloor, includeRawTags
+            })
+        });
+        if (seq !== generation || (head?.vaultId && head.vaultId !== app.vcs.activeVaultId)) return;
+        const reviewedCount = rawLintIssues.filter(iss => reviewed.has(issueKey(iss))).length;
+        const lintIssues = rawLintIssues.filter((iss) => !dismissedIssueKeys.has(issueKey(iss))
+            && (showReviewed || !reviewed.has(issueKey(iss))));
+        const pendingIssues = lintIssues.filter(iss => !reviewed.has(issueKey(iss)));
+        const visibleErrCount = pendingIssues.filter((iss) => iss.severity === 'ERROR').length;
+        const visibleWarnCount = pendingIssues.filter((iss) => iss.severity === 'WARNING').length;
+        const visibleInfoCount = pendingIssues.filter((iss) => iss.severity === 'INFO').length;
         const defaultPickedCount = visibleErrCount + visibleWarnCount;
         const lintOutdated = Boolean(lastLintReport && head?.commitId && lastLintMeta.commitId && lastLintMeta.commitId !== head.commitId);
         const checkedTimeStr = lastLintMeta.checkedAt
@@ -508,6 +529,7 @@ export function createReviewHistoryTab(app) {
                         <span class="wc-tag ${visibleErrCount ? 'wc-tag-danger' : 'wc-tag-ok'}">ERROR ${visibleErrCount}</span>
                         <span class="wc-tag ${visibleWarnCount ? 'wc-tag-warn' : ''}">WARNING ${visibleWarnCount}</span>
                         <span class="wc-tag">INFO ${visibleInfoCount}</span>
+                        ${reviewedCount ? `<button type="button" class="wc-btn wc-btn-sm" id="wc-show-reviewed">已核实无需修改 ${reviewedCount} · ${showReviewed ? '收起' : '查看'}</button>` : ''}
                         ${checkedTimeStr ? `<span class="wc-muted" style="font-size:12px;">检查于 ${esc(checkedTimeStr)}</span>` : ''}
                     </div>
                     ${lintIssues.length ? `
@@ -532,17 +554,19 @@ export function createReviewHistoryTab(app) {
                         </thead>
                         <tbody>
                             ${lintIssues.map((iss, idx) => {
-                                const autoCheck = iss.severity === 'ERROR' || iss.severity === 'WARNING' || defaultPickedCount === 0;
+                                const checked = reviewed.get(issueKey(iss));
+                                const autoCheck = !checked && (iss.severity === 'ERROR' || iss.severity === 'WARNING' || defaultPickedCount === 0);
                                 return `
                                     <tr>
                                         <td data-label="选中"><input type="checkbox" class="wc-lint-pick" data-lint-idx="${idx}" ${autoCheck ? 'checked' : ''} aria-label="选中第 ${idx + 1} 条体检问题" /></td>
                                         <td data-label="级别"><span class="wc-tag ${iss.severity === 'ERROR' ? 'wc-tag-danger' : (iss.severity === 'WARNING' ? 'wc-tag-warn' : '')}">${esc(iss.severity)}</span></td>
                                         <td data-label="代码" class="wc-mono">${esc(iss.code)}</td>
                                         <td data-label="词条"><button type="button" class="wc-wikilink" data-lint-jump="${esc(iss.page_id)}">${esc(iss.page_id)}</button></td>
-                                        <td data-label="详情">${esc(iss.detail)}</td>
+                                        <td data-label="详情">${esc(iss.detail)}${checked ? `<div class="wc-muted">已核实：${esc(checked.reason)}</div>` : ''}</td>
                                         <td data-label="操作">
                                             <div class="wc-row" style="gap:4px;">
                                                 <button type="button" class="wc-btn wc-btn-sm" data-lint-one-agent="${idx}">交给助手</button>
+                                                ${checked ? `<button type="button" class="wc-btn wc-btn-sm" data-lint-unreview="${idx}">撤销核实</button>` : ''}
                                                 <button type="button" class="wc-btn wc-btn-sm wc-btn-ghost" data-lint-dismiss="${idx}">忽略</button>
                                             </div>
                                         </td>
@@ -554,6 +578,17 @@ export function createReviewHistoryTab(app) {
                 </div>
             ` : '<div class="wc-muted">点击右侧按钮执行图谱体检、RP 逻辑体检与旧摘要对照核查，发现的问题可直接交给维护助手核实修改。</div>'}
         `;
+        lintSec.querySelector('#wc-show-reviewed')?.addEventListener('click', async () => {
+            showReviewed = !showReviewed;
+            await renderReviewHistory(container);
+        });
+        lintSec.querySelectorAll('[data-lint-unreview]').forEach(btn => btn.addEventListener('click', async () => {
+            const selected = lintIssues[Number(btn.dataset.lintUnreview)];
+            if (selected && curVaultId === app.vcs.activeVaultId) {
+                await removeLintReview(app.storage, curVaultId, issueKey(selected));
+                await renderReviewHistory(container);
+            }
+        }));
         lintSec.querySelector('#wc-clear-lint-btn')?.addEventListener('click', () => {
             lastLintReport = null;
             lastLintMeta = { vaultId: null, commitId: null, checkedAt: 0 };
@@ -565,6 +600,10 @@ export function createReviewHistoryTab(app) {
             if (!app.vaultManager.mainVault) return;
             const headNow = await app.vcs.getHeadCommit();
             const curFiles = await app.vcs.getActiveFiles();
+            if (headNow?.vaultId !== app.vcs.activeVaultId || headNow?.commitId !== app.vcs.activeHeadCommitId) {
+                showToast('体检过程中知识库已变化，请重新执行');
+                return;
+            }
             // 体检前确保使用独立最新影子索引，避免内存中残留已修改前的旧页面或旧链接关系
             const freshVault = app.vaultManager.createStagingVault();
             let combined;
@@ -599,7 +638,7 @@ export function createReviewHistoryTab(app) {
                 checkedAt: Date.now()
             };
             showToast(`体检完成：${combined.error_count} 错误 / ${combined.warning_count} 警告 / ${combined.info_count} 提示`);
-            renderReviewHistory(container);
+            await renderReviewHistory(container);
         });
         lintSec.querySelectorAll('[data-lint-dismiss]').forEach((btn) => {
             btn.addEventListener('click', () => {
@@ -624,6 +663,7 @@ export function createReviewHistoryTab(app) {
         lintSec.querySelectorAll('.wc-lint-pick').forEach((cb) => {
             cb.addEventListener('change', syncLintSendLabel);
         });
+        syncLintSendLabel();
         lintSec.querySelector('#wc-lint-toggle-all')?.addEventListener('click', () => {
             const cbs = [...lintSec.querySelectorAll('.wc-lint-pick')];
             const allChecked = cbs.length > 0 && cbs.every((c) => c.checked);
@@ -635,13 +675,18 @@ export function createReviewHistoryTab(app) {
                 showToast('请先勾选至少一条体检问题');
                 return;
             }
-            const prompt = buildLintAgentPrompt(items);
+            if (lintOutdated || curVaultId !== app.vcs.activeVaultId) {
+                showToast('体检快照已过时，请先重新全库体检');
+                return;
+            }
+            const prompt = buildLintAgentPrompt(items, { paged: true });
+            const lintReview = createLintReview(items, { vaultId: curVaultId, head });
             const title = items.length === 1
                 ? `核查：${String(items[0].page_id || items[0].code || '体检项').slice(0, 14)}`
                 : `体检核查 (${items.length}项)`;
             app.workspace.selectTab('agent', {
                 payload: {
-                    prompt,
+                    prompt, lintReview,
                     autoSend,
                     newSession: true,
                     title

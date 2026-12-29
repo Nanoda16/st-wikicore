@@ -1,4 +1,6 @@
-import { normalizePageId } from '../engine/vault-manager.js';
+import { LINT_REVIEW_TOOLS, lintReviewInstruction } from './lint-review.js';
+import { sha256HexSync } from '../storage/mini-vcs.js';
+import { normalizeEntityName } from '../engine/entity-name.js';
 // Wiki 维护助手（Agent Harness）：权限受限在查、改 Wiki 内容范围内的对话助手。
 // 用法示例：「核对某角色页里的人际关系，对照 F90-F130 原文，写错了就改」。
 // 协议：统一使用 JSON 动作协议，每轮输出纯文本或 {"tool":"...","args":{...}}。
@@ -10,6 +12,7 @@ import {
     buildNewPageMarkdown,
     findConflictingEntity,
     normalizeEntryBullets,
+    normalizeLookupKey,
     validateNewPageInput
 } from '../ui/create-page-dialog.js';
 import { stripReasoningTags, unwrapCodeFence } from '../engine/llm-output.js';
@@ -274,7 +277,7 @@ if (obj && typeof obj.tool === 'string') return { tool: obj.tool, args: obj.args
 return null;
 }
 
-export const AGENT_WRITE_TOOLS = Object.freeze(['create_page', 'replace_text', 'edit_section', 'delete_bullets', 'delete_page']);
+export const AGENT_WRITE_TOOLS = Object.freeze(['create_page', 'replace_text', 'edit_section', 'delete_bullets', 'delete_page', 'record_lint_review']);
 
 /**
 * 工具执行器：deps 由宿主注入。
@@ -304,7 +307,11 @@ if (!vm ||!pageRef) return null;
 const pages = (vm.listPages() || []).map((x) => ({ ...x, relPath: x.relPath || x.rel_path || '' }));
         const ref = String(pageRef || '').trim();
         if (!ref) return null;
-        return pages.find((x) => x.title === ref || x.relPath === ref || x.id === ref)
+        const name = normalizeEntityName(ref);
+        return pages.find((x) => x.relPath === ref)
+            || pages.find((x) => x.title === name)
+            || pages.find((x) => x.title === ref || x.id === ref || x.page_id === ref)
+            || pages.find((x) => x.title && normalizeEntityName(x.title) === name)
             || pages.find((x) => x.title && (ref.includes(x.title) || x.title.includes(ref)))
             || null;
 }
@@ -348,11 +355,11 @@ async _createPage(args) {
     if (this.deps.getVaultId && !vault) return {ok:false,text:'当前 Wiki 尚未加载，请先打开或编译 Wiki'};
     const files = await this._headFiles();
     if (vault !== this.deps.getVaultId?.()) return {ok:false,text:'当前 Wiki 已切换，请重新创建'};
-    const checkKeys = new Set([title, ...aliases].map((v) => normalizePageId(v.normalize('NFKC'))).filter(Boolean));
+    const checkKeys = new Set([title, ...aliases].map(normalizeLookupKey).filter(Boolean));
     const pendingDup = this.pendingWrites.find((p) => {
         if (p.tool !== 'create_page') return false;
         const pNames = [p.pageTitle, ...(p.args?.aliases ? (Array.isArray(p.args.aliases) ? p.args.aliases : String(p.args.aliases).split(/[,，]/)) : [])];
-        return pNames.some((n) => checkKeys.has(normalizePageId(String(n || '').normalize('NFKC'))));
+        return pNames.some((n) => checkKeys.has(normalizeLookupKey(n)));
     })?.preview;
     const duplicate = createConflict(files, title, aliases) || pendingDup;
     if (duplicate) return { ok:false, text:`未创建：${duplicate}` };
@@ -395,6 +402,7 @@ async _readPage(args) {
         const content = this._latestContentFor(page.relPath, files) ?? '';
         if (!content) return { ok: false, text: `页面「${page.title}」暂时读不到内容` };
 
+        const reviewEvidence = { path: page.relPath, hash: sha256HexSync(content) };
         const sectionName = String(args.section || '').trim();
         const offset = Math.max(0, Math.floor(Number(args.offset) || 0));
 
@@ -414,7 +422,7 @@ async _readPage(args) {
                 ? `\n…（已显示 ${offset}–${offset + slice.length} / 共 ${body.length} 字，可用 offset=${offset + slice.length} 或 grep_page 续读）`
                 : '';
             return {
-                ok: true,
+                ok: true, reviewEvidence,
                 text: `# ${page.title} · ## ${sec.heading}（${page.relPath}，共 ${body.length} 字）\n\n${slice}${tailHint}`
             };
         }
@@ -434,10 +442,10 @@ async _readPage(args) {
             const tailHint = hasMore
                 ? `\n…（已显示 ${offset}–${offset + slice.length} / 共 ${content.length} 字；请用 read_page(section="小节名")、offset=${offset + slice.length} 或 grep_page 精读其余部分）`
                 : '';
-            return { ok: true, text: `${header}${slice}${tailHint}` };
+            return { ok: true, reviewEvidence, text: `${header}${slice}${tailHint}` };
         }
 
-        return { ok: true, text: `# ${page.title}（${page.relPath}）\n\n${content}` };
+        return { ok: true, reviewEvidence, text: `# ${page.title}（${page.relPath}）\n\n${content}` };
     }
 
     async _grepPage(args) {
@@ -482,15 +490,17 @@ if (!this.deps.readRawRange) return { ok: false, text: '当前环境读不到原
 const text = await this.deps.readRawRange(start, end, { includeRawTags });
 if (!text) return { ok: false, text: `F${start}-F${end} 没有可读的原始记录`};
 const s = String(text);
+const range = `raw:F${start}-F${end}${includeRawTags ? ':tags' : ''}`;
+const reviewEvidence = { range, start, end, includeRawTags, hash: sha256HexSync(s) };
 if (offset > 0 || s.length > TOOL_RESULT_BUDGET) {
 const slice = s.slice(offset, offset + TOOL_RESULT_BUDGET);
 const hasMore = offset + slice.length < s.length;
 const tail = hasMore
 ? `\n…（已显示 ${offset}–${offset + slice.length} / 共 ${s.length} 字，可用 read_raw(startFloor=${start}, endFloor=${end}, offset=${offset + slice.length}) 续读或缩小楼层范围）`
 : '';
-return { ok: true, text: `${slice}${tail}` };
+return { ok: true, reviewEvidence, text: `${slice}${tail}` };
 }
-return { ok: true, text: s };
+return { ok: true, reviewEvidence, text: s };
 }
 
 /** 计算写入结果（不落盘）：返回 {files, preview} 或 {error}。 */
@@ -765,6 +775,7 @@ export async function runAgentTurn({
 }) {
     session.messages.push({ role: 'user', content: String(userText || ''), ts: Date.now() });
     const activities = [];
+    const availableTools = session.lintReview ? [...AGENT_OPENAI_TOOLS, ...LINT_REVIEW_TOOLS] : AGENT_OPENAI_TOOLS;
     const safeMaxRounds = Math.max(1, Math.min(120, Math.floor(Number(maxRounds) || AGENT_MAX_TOOL_ROUNDS)));
     let compactedCount = 0;
     let activeProtocol = initialProtocol === 'fallback' ? 'fallback' : 'native';
@@ -823,7 +834,7 @@ export async function runAgentTurn({
                 } else {
                     const nativeMsgs = buildAgentMessages(session, { protocol: 'native' });
                     if (retry === 0) {
-                        rawResp = await callModel(nativeMsgs, { signal, tools: AGENT_OPENAI_TOOLS });
+                        rawResp = await callModel(nativeMsgs, { signal, tools: availableTools });
                     } else {
                         note(`第 ${round + 1}/${safeMaxRounds} 步 · 工具调用格式被模型侧拦截，正在纠偏重试…`);
                         const retryMsgs = [
@@ -833,7 +844,7 @@ export async function runAgentTurn({
                                 content: '【系统纠偏】上一轮工具调用格式异常。请仅调用已声明的工具之一并确保参数均为合法 JSON；如无需再调工具，请直接输出最终中文答复。'
                             }
                         ];
-                        rawResp = await callModel(retryMsgs, { signal, tools: AGENT_OPENAI_TOOLS });
+                        rawResp = await callModel(retryMsgs, { signal, tools: availableTools });
                     }
                 }
                 callErr = null;
@@ -1086,7 +1097,7 @@ export function buildAgentMessages(session, { protocol = 'fallback' } = {}) {
     const isNative = protocol === 'native';
     const rawMsgs = [{
         role: 'system',
-        content: isNative ? AGENT_NATIVE_SYSTEM_PROMPT : AGENT_SYSTEM_PROMPT
+        content: (isNative ? AGENT_NATIVE_SYSTEM_PROMPT : AGENT_SYSTEM_PROMPT) + lintReviewInstruction(session?.lintReview)
     }];
     const list = session?.messages || [];
 

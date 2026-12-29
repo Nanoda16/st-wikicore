@@ -20,6 +20,7 @@ import {
 } from '../engine/markdown-ast.js';
 import { diffFileSnapshots } from './file-diffs.js';
 import { normalizePageId } from '../engine/vault-manager.js';
+import { normalizeEntityName, normalizeEntityNames } from '../engine/entity-name.js';
 import { parseRawSliceFloors } from '../engine/raw-slice.js';
 import {
     EVENT_LINKS_PATH,
@@ -531,12 +532,12 @@ export async function mergeChangeset({
     }
 
     const blacklist = new Set(
-        (settings?.prompts?.blacklist || []).map((x) => String(x || '').trim().toLowerCase()).filter(Boolean)
+        (settings?.prompts?.blacklist || []).map((x) => normalizeEntityName(x).toLowerCase()).filter(Boolean)
     );
     const canonicalMap = new Map();
     for (const row of settings?.prompts?.canonicalAliases || []) {
-        const a = String(row?.alias || '').trim().toLowerCase();
-        const c = String(row?.canonical || '').trim();
+        const a = normalizeEntityName(row?.alias).toLowerCase();
+        const c = normalizeEntityName(row?.canonical);
         if (a && c) canonicalMap.set(a, c);
     }
 
@@ -545,30 +546,37 @@ export async function mergeChangeset({
     const aliasToCanonicalTitle = new Map(canonicalMap);
     const existingLocationTitles = [];
     const nonPersonCategories = new Map();
+    const legacyWrappedTitlePaths = [];
     const detailCategories = new Set(['location', 'item', 'faction', 'lore']);
 
     for (const [relPath, md] of Object.entries(nextFiles)) {
         if (!relPath.startsWith('wiki/') || !relPath.endsWith('.md')) continue;
         const parsed = parsePageMarkdown(md);
         const pid = normalizePageId(relPath);
-        const title = parsed.frontmatter.title || pid;
+        const originalTitle = parsed.frontmatter.title || pid;
+        const title = normalizeEntityName(originalTitle);
         pageIdToPath.set(pid, relPath);
+        // 已有旧错误页仍可写入原路径；若同时有正名页，则正名页优先，绝不自动合并/删除旧页。
+        if (title && title !== originalTitle) legacyWrappedTitlePaths.push([normalizePageId(title), relPath]);
         aliasToCanonicalTitle.set(title.toLowerCase(), title);
         if (detailCategories.has(parsed.frontmatter.category)) nonPersonCategories.set(title, parsed.frontmatter.category);
         if (parsed.frontmatter.category === 'location') {
             existingLocationTitles.push(title);
         }
-        for (const a of parsed.frontmatter.aliases || []) {
+        for (const a of normalizeEntityNames(parsed.frontmatter.aliases)) {
             if (!aliasToCanonicalTitle.has(a.toLowerCase())) {
                 aliasToCanonicalTitle.set(a.toLowerCase(), title);
             }
         }
     }
+    for (const [pid, relPath] of legacyWrappedTitlePaths) {
+        if (pid && !pageIdToPath.has(pid)) pageIdToPath.set(pid, relPath);
+    }
     // 按长度降序优先匹配更具体的一级主地点
     existingLocationTitles.sort((a, b) => b.length - a.length);
 
     const resolveName = (raw, categoryHint = '') => {
-        const clean = String(raw || '').trim();
+        const clean = normalizeEntityName(raw);
         if (!clean) return '';
         const mapped = aliasToCanonicalTitle.get(clean.toLowerCase());
         if (mapped) return mapped;
@@ -609,13 +617,13 @@ export async function mergeChangeset({
     };
 
     const registerAliases = (title, aliases) => {
-        for (const alias of normalizeFrontmatterList(aliases)) {
+        for (const alias of normalizeEntityNames(aliases)) {
             const key = alias.toLowerCase();
             if (!aliasToCanonicalTitle.has(key)) aliasToCanonicalTitle.set(key, title);
         }
     };
 
-    const isBlacklisted = (name) => blacklist.has(String(name || '').trim().toLowerCase());
+    const isBlacklisted = (name) => blacklist.has(normalizeEntityName(name).toLowerCase());
 
     const protectedLogs = [];
     const changeLog = []; // 供待审 Diff 与风险分析使用
@@ -644,7 +652,7 @@ export async function mergeChangeset({
                 ? createCharacterTemplate({
                     title: name,
                     summary: meta.summary || `${name} 档案`,
-                    aliases: meta.aliases || [],
+                    aliases: normalizeEntityNames(meta.aliases).filter((alias) => alias !== name),
                     status: 'alive',
                     firstFloor: meta.first_floor || floorRange[0],
                     updatedThrough: floorRange[1]
@@ -653,7 +661,7 @@ export async function mergeChangeset({
                     title: name,
                     category,
                     summary: meta.summary || `${name} 词条`,
-                    aliases: meta.aliases || [],
+                    aliases: normalizeEntityNames(meta.aliases).filter((alias) => alias !== name),
                     firstFloor: meta.first_floor || floorRange[0],
                     updatedThrough: floorRange[1]
                 });
@@ -704,7 +712,7 @@ export async function mergeChangeset({
             protectedLogs.push(`整页已锁定，跳过新实体元数据合并：${entry.name}`);
             continue;
         }
-        const aliases = normalizeFrontmatterList([...entry.page.frontmatter.aliases, ne.name, ...(ne.aliases || [])]);
+        const aliases = normalizeEntityNames([...entry.page.frontmatter.aliases, ne.name, ...(ne.aliases || [])]);
         entry.page.frontmatter.aliases = Array.from(new Set(aliases.filter((alias) => alias !== entry.name)));
         registerAliases(entry.name, entry.page.frontmatter.aliases);
         if (!entry.page.frontmatter.summary && ne.summary) {
@@ -1232,15 +1240,17 @@ export async function mergeChangeset({
                 protectedLogs.push(`小节已锁定，跳过写入 [${entry.name}##未兑现约定]`);
                 continue;
             }
+            // 未重命名历史坏名页时，账本仍按实际存量标题寻址，不能另建裸名 owner 丢失约定投影。
+            const ledgerOwner = entry.page.frontmatter.title || entry.name;
             const alreadyOwned = ledger.items.some((x) =>
                 (x.status === 'open' || x.status === 'progressed' || x.status === 'dormant')
-                && x.owners.includes(entry.name)
+                && x.owners.includes(ledgerOwner)
                 && isSameLoopTopic(x.text, op.value)
             );
             upsertLoopItem(ledger, {
                 kind: 'promise',
                 scope: op.scope || '',
-                owners: [entry.name],
+                owners: [ledgerOwner],
                 text: op.value,
                 floor: fl,
                 cite: cite.trim()
@@ -1252,8 +1262,9 @@ export async function mergeChangeset({
         } else if (op.op === 'resolve_promise') {
             const query = op.value || op.target;
             const requestedId = String(op.event_id || '').trim().toLowerCase();
+            const ledgerOwner = entry.page.frontmatter.title || entry.name;
             const promise = !query && requestedId && ledger.items.find((item) =>
-                item.kind === 'promise' && item.id.toLowerCase() === requestedId && item.owners.includes(entry.name));
+                item.kind === 'promise' && item.id.toLowerCase() === requestedId && item.owners.includes(ledgerOwner));
             if (!query && !promise) continue;
             if (isSectionLocked(entry.page, '未兑现约定')) {
                 protectedLogs.push(`小节已锁定，跳过核销 [${entry.name}##未兑现约定]`);
@@ -1262,7 +1273,7 @@ export async function mergeChangeset({
             const closed = closeLoopItems(ledger, {
                 id: promise?.id,
                 queryText: query,
-                owner: entry.name,
+                owner: ledgerOwner,
                 status: 'resolved',
                 floor: fl,
                 cite: cite.trim()
@@ -1335,7 +1346,8 @@ export async function mergeChangeset({
             const locText = (changeset.locations || []).map((l) => {
                 const normLoc = resolveName(l, 'location');
                 const exists = pageIdToPath.has(normalizePageId(normLoc));
-                return exists ? (normLoc === l ? `[[${normLoc}]]` : `[[${normLoc}]]（${l}）`) : l;
+                const inputName = normalizeEntityName(l);
+                return exists ? (normLoc === inputName ? `[[${normLoc}]]` : `[[${normLoc}]]（${inputName}）`) : inputName;
             }).join('、') || '未知';
             const timeText = changeset.story_time?.end || changeset.story_time?.start || '延续前文';
             timeSec.content = formatSectionBullets([
@@ -1382,14 +1394,15 @@ export async function mergeChangeset({
             if (!relPath.startsWith('wiki/characters/') || !relPath.endsWith('.md') || relPath.endsWith('-archive.md')) continue;
             const cached = parsedCache.get(relPath) || parsePageMarkdown(nextFiles[relPath], { title: normalizePageId(relPath), category: 'character' });
             const title = String(cached?.frontmatter?.title || '').trim();
-            if (title) knownCharNames.push(title);
+            const name = normalizeEntityName(title);
+            if (name && pageIdToPath.get(normalizePageId(name)) === relPath) knownCharNames.push({ name, title });
         }
         const inferForeshadowOwners = (text) => {
             const raw = String(text || '');
             if (!raw) return [];
             const matched = [];
-            for (const name of knownCharNames) {
-                if (raw.includes(name) && !matched.includes(name)) matched.push(name);
+            for (const { name, title } of knownCharNames) {
+                if (raw.includes(name) && !matched.includes(title)) matched.push(title);
             }
             return matched.length > 0 && matched.length <= 2 ? matched : [];
         };
@@ -1475,7 +1488,7 @@ export async function mergeChangeset({
             locationLinkSet.add(normLoc);
             return `[[${normLoc}]]`;
         }
-        return l;
+        return normalizeEntityName(l);
     }).join('、') || '未记录';
     const relatedEntityLinks = [];
     for (const op of changeset.entity_ops || []) {
@@ -1729,12 +1742,9 @@ export function mergeEntityPages(filesMap = {}, { sourceRelPath = '', targetRelP
     const dstTitle = String(dstPage.frontmatter?.title || normalizePageId(targetRelPath)).trim();
 
     // 1. 合并 frontmatter.aliases 与 sources
-    const aliasSet = new Set(Array.isArray(dstPage.frontmatter.aliases) ? dstPage.frontmatter.aliases : []);
-    if (srcTitle && srcTitle !== dstTitle) aliasSet.add(srcTitle);
-    for (const a of srcPage.frontmatter.aliases || []) {
-        if (a && a !== dstTitle) aliasSet.add(String(a).trim());
-    }
-    dstPage.frontmatter.aliases = Array.from(aliasSet);
+    dstPage.frontmatter.aliases = normalizeEntityNames([
+        ...(dstPage.frontmatter.aliases || []), srcTitle, ...(srcPage.frontmatter.aliases || [])
+    ]).filter(alias => alias !== normalizeEntityName(dstTitle));
 
     const srcSet = new Set(Array.isArray(dstPage.frontmatter.sources) ? dstPage.frontmatter.sources : []);
     for (const s of srcPage.frontmatter.sources || []) {
@@ -1834,7 +1844,7 @@ export function mergeEntityPages(filesMap = {}, { sourceRelPath = '', targetRelP
  * 级联重写全库 [[双链]] 并同步迁移统一待办账本归属。
  */
 export function renameEntityPage(filesMap = {}, { sourceRelPath = '', newTitle = '' } = {}) {
-    const cleanNew = String(newTitle || '').trim();
+    const cleanNew = normalizeEntityName(newTitle);
     if (!sourceRelPath || !filesMap[sourceRelPath]) {
         throw new Error('待重命名的源词条不存在');
     }
@@ -1856,13 +1866,20 @@ export function renameEntityPage(filesMap = {}, { sourceRelPath = '', newTitle =
     }
 
     parsed.frontmatter.title = cleanNew;
-    if (!Array.isArray(parsed.frontmatter.aliases)) parsed.frontmatter.aliases = [];
-    if (oldTitle && !parsed.frontmatter.aliases.includes(oldTitle)) {
-        parsed.frontmatter.aliases.push(oldTitle);
+    // 正名纠正时，把引用包装视为格式而非一个别名；仅调整由旧模板生成的占位摘要。
+    const oldBareName = normalizeEntityName(oldTitle);
+    const aliases = normalizeEntityNames([...(parsed.frontmatter.aliases || []), oldBareName]);
+    parsed.frontmatter.aliases = aliases.filter((alias) => alias !== cleanNew);
+    if (oldBareName !== oldTitle && oldBareName === cleanNew) {
+        const suffix = parsed.frontmatter.category === 'character' ? ' 档案' : ' 词条';
+        if (parsed.frontmatter.summary === oldTitle + suffix) parsed.frontmatter.summary = cleanNew + suffix;
     }
 
     const oldArchiveRel = sourceRelPath.endsWith('.md') ? sourceRelPath.replace(/\.md$/, '-archive.md') : '';
     const newArchiveRel = newRelPath.endsWith('.md') ? newRelPath.replace(/\.md$/, '-archive.md') : '';
+    if (oldArchiveRel !== newArchiveRel && filesMap[oldArchiveRel] && filesMap[newArchiveRel]) {
+        throw new Error(`目标归档已存在（${newArchiveRel}），请先核对两份归档后再重命名`);
+    }
 
     const nextFiles = {};
     let rewrittenLinks = 0;

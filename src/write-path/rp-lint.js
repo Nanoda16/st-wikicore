@@ -2,6 +2,7 @@
 
 import { extractBulletFloor, parsePageMarkdown, parseSectionBullets } from '../engine/markdown-ast.js';
 import { normalizePageId } from '../engine/vault-manager.js';
+import { normalizeEntityName } from '../engine/entity-name.js';
 
 export function runRpLint({
     currentFiles = {},
@@ -22,6 +23,8 @@ export function runRpLint({
     const titleById = new Map();
     const aliasOwners = new Map(); // lowerAlias -> [{ pageId, title }]
     const aliasToPageId = new Map(); // lowerName -> pageId
+    const literalTitleKeys = new Set();
+    const wrappedTitleFallbacks = [];
 
     for (const [relPath, content] of Object.entries(nextFiles)) {
         if (!relPath.startsWith('wiki/') || !relPath.endsWith('.md')) continue;
@@ -29,6 +32,14 @@ export function runRpLint({
         const parsed = parsePageMarkdown(content);
         const fm = parsed.frontmatter;
         const title = fm.title || pid;
+        const bareName = normalizeEntityName(title);
+        if (['character', 'location', 'faction', 'item', 'lore'].includes(fm.category) && bareName && bareName !== title) {
+            wrappedTitleFallbacks.push([bareName.toLowerCase(), pid]);
+            addIssue('WARNING', 'ENTITY_TITLE_WIKILINK', pid,
+                `词条正名误写为双链「${title}」，实际路径 ${relPath}，裸正名应为「${bareName}」。请核对原页与同名页内容；独立页可在百科中重命名，重复页需保留并核对各自事实、别名与来源后处理，不要按名字直接删除。`);
+        } else {
+            literalTitleKeys.add(String(title).trim().toLowerCase());
+        }
         titleById.set(pid, title);
         aliasToPageId.set(String(title).trim().toLowerCase(), pid);
         if (fm.status) {
@@ -42,6 +53,11 @@ export function runRpLint({
             aliasOwners.get(key).push({ pageId: pid, title, alias: a });
             if (!aliasToPageId.has(key)) aliasToPageId.set(key, pid);
         }
+    }
+
+    // 与合并器一致：正常标题优先，旧坏名仅是未重命名时的回退（包括死亡状态核对）。
+    for (const [name, pid] of wrappedTitleFallbacks) {
+        if (!literalTitleKeys.has(name)) aliasToPageId.set(name, pid);
     }
 
     // 合入用户配置的强制正名别名表
@@ -106,7 +122,7 @@ export function runRpLint({
                 if (seenAny && !seenLater) continue;
             }
             addIssue('WARNING', 'STALE_RELATION', pid,
-                `人际关系「${bullet.slice(0, 40)}」停在 F${f}，但本页事实已到 F${maxFactFloor}，建议对照原文核实并同步更新末尾楼层号`);
+                `人际关系「${bullet}」停在 F${f}，但本页事实已到 F${maxFactFloor}，建议对照原文核实并同步更新末尾楼层号`);
         }
     }
 
@@ -163,7 +179,7 @@ export function runRpLint({
 
             if (ev.reality === 'fact') {
                 for (const actor of ev.actors || []) {
-                    const actorKey = String(actor || '').trim().toLowerCase();
+                    const actorKey = normalizeEntityName(actor).toLowerCase();
                     const pid = aliasToPageId.get(actorKey) || normalizePageId(actor);
                     const curStatus = statusById.get(pid) || prevStatusById.get(pid);
                     if (curStatus === 'dead') {

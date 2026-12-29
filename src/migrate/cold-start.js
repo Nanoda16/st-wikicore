@@ -1,5 +1,6 @@
 // 存量老档冷启动向导：探测小白X 已有总结卡片/锚点、预扫候选实体、生成对照线索与断点续跑批计划
 
+import { sha256HexSync } from '../storage/mini-vcs.js';
 import { padFloor } from '../write-path/extractor.js';
 import { isCompilableMessage } from '../engine/floors.js';
 
@@ -113,7 +114,7 @@ export function buildLegacyConflictChecklist(legacyCards = [], vaultFiles = {}) 
         .map(([, v]) => v)
         .join('\n');
 
-    for (const card of legacyCards.slice(0, 50)) {
+    for (const card of legacyCards) {
         const hasDeathKeyword = /死亡|身亡|陨落|去世|战死/.test(card.text);
         const hasDreamKeyword = /梦境|噩梦|幻觉|误以为|传闻|谎称/.test(card.text);
         if (hasDeathKeyword || hasDreamKeyword) {
@@ -122,6 +123,7 @@ export function buildLegacyConflictChecklist(legacyCards = [], vaultFiles = {}) 
                 code: 'LEGACY_CARD_CHECK',
                 page_id: 'state',
                 line_number: card.floor || 0,
+                source_hash: sha256HexSync(card.text),
                 detail: `[小白X 对照线索 ${card.id}] 含${hasDeathKeyword ? '死亡/陨落' : ''}${hasDeathKeyword && hasDreamKeyword ? '与' : ''}${hasDreamKeyword ? '梦境/传闻' : ''}描述，请核对是否与原文事实一致：“${card.text.slice(0, 80)}”`
             });
         } else if (fullWikiText && card.text.length > 20 && !fullWikiText.includes(card.text.slice(0, 12))) {
@@ -130,6 +132,7 @@ export function buildLegacyConflictChecklist(legacyCards = [], vaultFiles = {}) 
                 code: 'LEGACY_CARD_UNMATCHED',
                 page_id: 'timeline',
                 line_number: card.floor || 0,
+                source_hash: sha256HexSync(card.text),
                 detail: `[小白X 对照线索 ${card.id}] 卡片描述尚未在当前 Wiki 中直接命中，建议核查：“${card.text.slice(0, 70)}”`
             });
         }

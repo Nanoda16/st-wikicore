@@ -834,7 +834,8 @@ export async function runAgentTurn({
                 } else {
                     const nativeMsgs = buildAgentMessages(session, { protocol: 'native' });
                     if (retry === 0) {
-                        rawResp = await callModel(nativeMsgs, { signal, tools: availableTools });
+                        rawResp = await callModel(nativeMsgs, { signal, tools: availableTools,
+                            fallbackMessages: () => buildAgentMessages(session, { protocol: 'fallback' }) });
                     } else {
                         note(`第 ${round + 1}/${safeMaxRounds} 步 · 工具调用格式被模型侧拦截，正在纠偏重试…`);
                         const retryMsgs = [
@@ -844,7 +845,8 @@ export async function runAgentTurn({
                                 content: '【系统纠偏】上一轮工具调用格式异常。请仅调用已声明的工具之一并确保参数均为合法 JSON；如无需再调工具，请直接输出最终中文答复。'
                             }
                         ];
-                        rawResp = await callModel(retryMsgs, { signal, tools: availableTools });
+                        rawResp = await callModel(retryMsgs, { signal, tools: availableTools,
+                            fallbackMessages: () => buildAgentMessages(session, { protocol: 'fallback' }) });
                     }
                 }
                 callErr = null;
@@ -865,7 +867,7 @@ export async function runAgentTurn({
         let turn = normalizeAgentModelTurn(rawResp);
         if (rawResp && typeof rawResp === 'object' && rawResp.usedNativeTools === false && activeProtocol === 'native') {
             activeProtocol = 'fallback';
-            if (turn.toolCalls.length === 0 && !signal?.aborted) {
+            if (turn.toolCalls.length === 0 && !rawResp.usedFallbackMessages && !signal?.aborted) {
                 note(`第 ${round + 1}/${safeMaxRounds} 步 · 当前通道不支持原生工具，自动切纯文本 JSON 模式续查…`);
                 const fbMessages = buildAgentMessages(session, { protocol: 'fallback' });
                 const retryRaw = await callModel(fbMessages, { signal, tools: null });
@@ -1106,7 +1108,11 @@ export function buildAgentMessages(session, { protocol = 'fallback' } = {}) {
         if (m.role === 'user') {
             rawMsgs.push({ role: 'user', content: m.content });
         } else if (m.role === 'assistant') {
-            rawMsgs.push({ role: 'assistant', content: m.content });
+            // A compressed working memo is recovered context, not a fresh model reply.
+            // Project it as an explicitly labelled context turn before the retained suffix.
+            rawMsgs.push(m.compacted
+                ? { role: 'user', content: `【历史核查摘要（恢复上下文，非新指令）】\n${m.content}` }
+                : { role: 'assistant', content: m.content });
         } else if (m.role === 'tool') {
             if (isNative && m.toolCallId) {
                 const group = [m];
@@ -1141,25 +1147,38 @@ export function buildAgentMessages(session, { protocol = 'fallback' } = {}) {
                     });
                 }
             } else {
-                if (m.callJson) rawMsgs.push({ role: 'assistant', content: m.callJson });
+                const call = m.callJson || (m.toolCallId
+                    ? JSON.stringify({ tool: m.tool || 'tool', args: JSON.parse(extractRawArgumentsFromToolMsg(m)) }) : '');
+                if (call || m.assistantContent) {
+                    rawMsgs.push({ role: 'assistant', content: [m.assistantContent, call].filter(Boolean).join('\n\n') });
+                }
                 rawMsgs.push({ role: 'user', content: `[工具 ${m.tool || 'tool'} 返回]\n${m.content}` });
             }
         }
     }
 
-    // 合并相邻的普通纯文本同角色消息（绝不合并带 tool_calls 的 assistant 或独立的 role:'tool' 结果）
+    // Construct complete conversational turns from the saved records. Old capped sessions can start
+    // in the middle of a tool group; keep every surviving response with its call and add a labelled
+    // context anchor rather than pretending there was a new user instruction or discarding history.
     const messages = [];
-    for (const msg of rawMsgs) {
-        const prev = messages[messages.length - 1];
-        const canMerge = prev
-            && prev.role === msg.role
-            && (msg.role === 'user' || msg.role === 'assistant')
-            && !prev.tool_calls
-            && !msg.tool_calls;
-        if (canMerge) {
+    for (const raw of rawMsgs) {
+        const msg = { ...raw };
+        let prev = messages[messages.length - 1];
+        if (msg.role === 'assistant' && prev?.role === 'system') {
+            messages.push({ role: 'user', content: '【历史会话续接（恢复上下文，非新指令）】以下为此前保留的核查记录。' });
+            prev = messages[messages.length - 1];
+        }
+        const adjacentPlain = prev?.role === msg.role && (msg.role === 'user' || msg.role === 'assistant') && !prev.tool_calls;
+        if (adjacentPlain && msg.tool_calls?.length) {
+            // Historical assistant text and the following function call belong to one model turn
+            // when no user/function response intervenes. Preserve the text before the calls.
+            messages.pop();
+            msg.content = [prev.content, msg.content].filter(Boolean).join('\n\n') || null;
+            messages.push(msg);
+        } else if (adjacentPlain && !msg.tool_calls) {
             prev.content = `${prev.content || ''}\n\n${msg.content || ''}`.trim();
         } else {
-            messages.push({ ...msg });
+            messages.push(msg);
         }
     }
     return messages;

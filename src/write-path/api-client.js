@@ -315,6 +315,7 @@ export async function chatCompletionTurn({
     messages,
     responseFormatJson = false,
     tools = null,
+    fallbackMessages = null,
     toolChoice = 'auto',
     connectionMode = 'direct',
     stContext = null,
@@ -360,7 +361,7 @@ export async function chatCompletionTurn({
     const headers = { 'Content-Type': 'application/json' };
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
     return runChatAttempts({
-        meta, policy, signal, apiKey, checkReplyJson, onRetry,
+        meta, policy, signal, apiKey, checkReplyJson, onRetry, fallbackMessages,
         payload: buildChatPayload({ profile, minMaxTokens, messages, responseFormatJson, tools, toolChoice }),
         send: async (trace, payload) => {
             const response = await dispatchHttp({

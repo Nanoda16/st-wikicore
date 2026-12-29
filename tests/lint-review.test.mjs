@@ -100,7 +100,7 @@ test('真实 Agent 工具入口：完整队列越过15，已核实元数据持�
     assert.match(buildAgentMessages(session,{protocol:'native'})[0].content,/完整|共 37 项/);
 });
 
-test('126 项在真实 Agent 单轮32步限制、提前汇报、API失败及会话重载后继续，不受200条对话缓存影响', async (t) => {
+test('126 项在真实 Agent 单轮32步限制、提前汇报、API失败及会话重载后继续，兼容旧版200条对话缓存影响', async (t) => {
     const { lintReviewProgress, formatLintReviewProgress } = await import('../src/agent/lint-review.js');
     const { createAgentTab, recordTurnFailure } = await import('../src/ui/tab-agent.js');
     const all = Array.from({length:126},(_,i)=>({
@@ -114,7 +114,7 @@ test('126 项在真实 Agent 单轮32步限制、提前汇报、API失败及会�
     session.vaultId = head.vaultId;
     session.lintReview = createLintReview(all,{vaultId:head.vaultId,head});
     const save = async () => {
-        // Mirror UI persistSession, which trims conversation history but not the independent checklist.
+        // Reproduce old beta.2's record-count cap on reloaded sessions; newer versions preserve the full transcript.
         if(session.messages.length>200) session.messages=session.messages.slice(-200);
         await storage.set('agent_sessions',session.id,JSON.parse(JSON.stringify(session)));
     };

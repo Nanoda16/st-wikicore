@@ -55,6 +55,14 @@ export function recordTurnFailure(session, text, err, startedTools) {
     session.failure = { retryText: retryable ? text : '', error: String(err?.message || err) };
 }
 
+// Keep the transcript intact. User-configured token compaction in the harness is the only
+// history reduction; a record-count cap could cut a native tool turn in half.
+export async function persistAgentSession(storage, session, vaultId) {
+    session.vaultId = vaultId;
+    session.updatedAt = Date.now();
+    await storage.set('agent_sessions', session.id, session);
+}
+
 export function createAgentTab(app) {
     let view;
     const render = (container, payload) => {
@@ -203,20 +211,15 @@ function createVaultAgent(app, vaultId) {
         sessionsLoaded = true;
     }
 
-    async function persistSession(session) {
-        session.vaultId = vaultId;
-        session.updatedAt = Date.now();
-        if (session.messages.length > 200) {
-            session.messages = session.messages.slice(-200);
-        }
-        await app.storage.set('agent_sessions', session.id, session);
+    function persistSession(session) {
+        return persistAgentSession(app.storage, session, vaultId);
     }
 
     function currentSession() {
         return sessions.find((s) => s.id === currentId) || null;
     }
 
-    async function callModel(messages, { signal = null, tools = null } = {}) {
+    async function callModel(messages, { signal = null, tools = null, fallbackMessages = null } = {}) {
         const settings = app.settingsStore.get();
         const profile = app.settingsStore.getProfileForTask('polish', settings.agent?.profileId);
         if (!profile) throw new Error('还没有配置副模型 API（去「接口连接」页签配置）');
@@ -228,7 +231,7 @@ function createVaultAgent(app, vaultId) {
             apiKey,
             messages,
             responseFormatJson: false,
-            tools,
+            tools, fallbackMessages,
             connectionMode: settings.api.connectionMode,
             stContext: app.getStContext ? app.getStContext() : (app.jobQueue?.stContextProvider ? app.jobQueue.stContextProvider() : null),
             useStProxy: settings.api.useStProxy,

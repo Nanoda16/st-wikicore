@@ -111,11 +111,12 @@ function recovery(kind, err, payload, retry, maxRetries) {
 
 let requestSequence = 0;
 
-export async function runChatAttempts({ meta, policy, payload, signal, apiKey, checkReplyJson, onRetry, send }) {
+export async function runChatAttempts({ meta, policy, payload, signal, apiKey, checkReplyJson, onRetry, fallbackMessages = null, send }) {
     const started = nowMs();
     const requestId = ++requestSequence;
     const { timeoutMs, maxRetries } = policy;
     let retry = 0;
+    let usedFallbackMessages = false;
     for (let attempt = 1; ; attempt++) {
         if (signal?.aborted) throw cancelReason(signal);
         const t0 = nowMs();
@@ -139,10 +140,17 @@ export async function runChatAttempts({ meta, policy, payload, signal, apiKey, c
             if (result.finishReason === 'length') record('truncated', '输出达到长度上限截断');
             else if (result.jsonValid === false) record('non_json', '返回非纯 JSON');
             else record('ok', '');
-            return result;
+            return usedFallbackMessages ? { ...result, usedFallbackMessages: true } : result;
         } catch (err) {
             const kind = failureKind(err, signal);
-            const plan = recovery(kind, err, payload, retry, maxRetries);
+            let plan = recovery(kind, err, payload, retry, maxRetries);
+            // Native history cannot be sent to a no-tools endpoint. The conversational caller
+            // supplies its canonical textual projection for capability negotiation.
+            const hasFallback = typeof fallbackMessages === 'function' || Array.isArray(fallbackMessages);
+            if (plan.action === 'downgrade' && payload?.tools && !hasFallback &&
+                payload.messages?.some(m => m.role === 'tool' || m.tool_calls?.length)) {
+                plan = { action: 'stop' };
+            }
             trace.httpStatus ??= err?.status ?? err?.cause?.status;
             let summary = summaries[kind];
             if (kind === 'timeout') {
@@ -157,6 +165,10 @@ export async function runChatAttempts({ meta, policy, payload, signal, apiKey, c
             if (plan.action === 'stop') throw err;
             if (plan.action === 'downgrade') {
                 const { response_format, tools, tool_choice, ...fallback } = payload;
+                if (tools && hasFallback) {
+                    fallback.messages = typeof fallbackMessages === 'function' ? fallbackMessages() : fallbackMessages;
+                    usedFallbackMessages = true;
+                }
                 payload = fallback;
                 continue;
             }

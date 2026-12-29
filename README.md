@@ -1,6 +1,6 @@
 # ST-WikiCore
 
-[v1.6.0-beta.1 更新日志](CHANGELOG.md) · 测试分支 `beta`
+[v1.6.0 更新日志](CHANGELOG.md) · 正式分支 `main`
 
 面向 SillyTavern 与手机端 TauriTavern 超长线角色扮演的纯前端 LLM Wiki 长期记忆扩展。
 
